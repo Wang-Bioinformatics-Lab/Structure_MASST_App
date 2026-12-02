@@ -173,7 +173,10 @@ settings. A search started on these pages is stored in the session and reused
 while its input and settings stay the same.
 
 Once a page shows molecules, "Add to existing" next to its Run button adds the
-next search's molecules to them instead of replacing them, as next to "Get
-Available Spectra". What a page shows is kept in the session folder
+next search's molecules to them instead of replacing them, each as a molecule of
+its own, as in a batch search: a search for one structure is named after what was
+typed into the name field (otherwise Input_query), and a name another search
+already uses gets a number (Input_query_2). Repeating a search - the sliders do -
+only refreshes its own molecules. What a page shows is kept in the session folder
 (`geomasst_matches.json`, `lifemasst/matches.json`); the last search run from it
 separately (`geomasst_search.json`, `lifemasst/search.json`).

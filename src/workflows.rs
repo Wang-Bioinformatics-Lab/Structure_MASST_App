@@ -1023,32 +1023,72 @@ pub struct StoredMatches {
     pub key: String,
     pub query_table: Table,
     pub results: IndexMap<String, Table>,
+    /// molecule name -> the search it came from ("<search>:<name in that search>")
+    #[serde(default)]
+    pub origins: IndexMap<String, String>,
 }
 
-/// The current matches plus a new search's ("Add to existing"): its molecules are
-/// added, and a molecule already there gets the new rows as well. Adding the same
-/// search again changes nothing, so a page can repeat a run - the sliders do -
-/// without piling up copies.
-pub fn add_matches(cur: StoredMatches, query_table: &Table, results: &IndexMap<String, Table>) -> StoredMatches {
-    let dedup = |mut t: Table| {
-        let mut seen = HashSet::new();
-        t.rows.retain(|r| seen.insert(serde_json::to_string(r).unwrap_or_default()));
-        t
-    };
-    let qt = if cur.query_table.columns.is_empty() {
-        query_table.clone()
-    } else {
-        dedup(Table::concat(&[&cur.query_table, query_table]))
-    };
-    let mut res = cur.results;
-    for (name, t) in results {
-        let merged = match res.get(name) {
-            Some(prev) if !prev.columns.is_empty() => dedup(Table::concat(&[prev, t])),
-            _ => t.clone(),
+/// A page's molecules after a run: these replace what it showed.
+pub fn new_matches(query_table: Table, results: IndexMap<String, Table>, origin: &str) -> StoredMatches {
+    let origins = results.keys().map(|n| (n.clone(), format!("{origin}:{n}"))).collect();
+    StoredMatches { key: String::new(), query_table, results, origins }
+}
+
+/// "Add to existing": the new molecules join the current ones as molecules of their
+/// own, as in a batch search - a name another search already uses gets a number
+/// (Input_query_2). The same search again (`origin` and name) only refreshes its own
+/// molecule, so repeating a run - the sliders do - never duplicates anything.
+pub fn add_matches(cur: StoredMatches, query_table: &Table, results: &IndexMap<String, Table>, origin: &str) -> StoredMatches {
+    let mut out = cur;
+    let mut qt = query_table.clone();
+    for (name, table) in results {
+        let id = format!("{origin}:{name}");
+        let target = match out.origins.iter().find(|(_, o)| **o == id) {
+            Some((existing, _)) => existing.clone(),
+            None => (1..)
+                .map(|i| if i == 1 { name.clone() } else { format!("{name}_{i}") })
+                .find(|n| !out.results.contains_key(n))
+                .unwrap_or_else(|| name.clone()),
         };
-        res.insert(name.clone(), merged);
+        let mut t = table.clone();
+        if target != *name {
+            rename_molecule(&mut qt, &mut t, name, &target);
+        }
+        out.results.insert(target.clone(), t);
+        out.origins.insert(target, id);
     }
-    StoredMatches { key: String::new(), query_table: qt, results: res }
+    let mut merged = if out.query_table.columns.is_empty() { qt } else { Table::concat(&[&out.query_table, &qt]) };
+    let mut seen = HashSet::new();
+    merged.rows.retain(|r| seen.insert(serde_json::to_string(r).unwrap_or_default()));
+    out.query_table = merged;
+    out.key = String::new();
+    out
+}
+
+/// A molecule's new name, in its query rows and in its matches.
+fn rename_molecule(query_table: &mut Table, matches: &mut Table, from: &str, to: &str) {
+    if let Some(c) = query_table.col("name") {
+        for r in query_table.rows.iter_mut() {
+            if value_to_string(&r[c]).trim() == from {
+                r[c] = json!(to);
+            }
+        }
+    }
+    let n = matches.len();
+    matches.set_column("query_name", vec![json!(to); n]);
+}
+
+/// A search for one structure is called Input_query; named after what was typed
+/// into the name field, when something was, it reads as a molecule on the map and
+/// the tree.
+fn name_typed_search(input: &SearchInput, query_table: &mut Table, results: &mut IndexMap<String, Table>) {
+    let typed = sanitize_batch_name(input.name_query.trim(), Flavor::Shortcut);
+    if typed.is_empty() || results.len() != 1 || !results.contains_key("Input_query") || results.contains_key(&typed) {
+        return;
+    }
+    let mut t = results.shift_remove("Input_query").unwrap_or_default();
+    rename_molecule(query_table, &mut t, "Input_query", &typed);
+    results.insert(typed, t);
 }
 
 /// Names of the molecules a page currently shows, from its stored matches.
@@ -1313,14 +1353,15 @@ pub async fn stored_shortcut_search(
     p: &RawSearchParams,
     output_folder: &Path,
     store: &Path,
-) -> Result<(Table, IndexMap<String, Table>)> {
+) -> Result<(Table, IndexMap<String, Table>, String)> {
     let key = search_key(input, p, upload.as_ref());
     if let Some(m) = read_matches(store).filter(|m| m.key == key) {
-        return Ok((m.query_table, m.results));
+        return Ok((m.query_table, m.results, key));
     }
-    let (query_table, results) = shortcut_search(app, ctx, input, upload, p, output_folder).await?;
-    write_matches(store, &StoredMatches { key, query_table: query_table.clone(), results: results.clone() })?;
-    Ok((query_table, results))
+    let (mut query_table, mut results) = shortcut_search(app, ctx, input, upload, p, output_folder).await?;
+    name_typed_search(input, &mut query_table, &mut results);
+    write_matches(store, &StoredMatches { key: key.clone(), query_table: query_table.clone(), results: results.clone(), ..Default::default() })?;
+    Ok((query_table, results, key))
 }
 
 // ---------------------------------------------------------------------------
@@ -1523,7 +1564,7 @@ pub async fn lifemasst_setup(app: Arc<AppState>, session: SessionRef, ctx: JobCt
         bail!("No valid tables to process for LifeMASST.");
     }
     // the matches themselves, so a LifeMASST run can apply stricter thresholds
-    write_matches(&dir.join("lifemasst").join(MATCHES), &StoredMatches { key: String::new(), query_table: input, results: tables })?;
+    write_matches(&dir.join("lifemasst").join(MATCHES), &new_matches(input, tables, "structuremasst"))?;
     let mut s = session.lock().await;
     s.data.lifemasst_prepared_source = Some("structuremasst".into());
     s.save()?;
@@ -1651,10 +1692,10 @@ pub async fn lifemasst_run(app: Arc<AppState>, session: SessionRef, ctx: JobCtx,
     let store = dir.join(MATCHES);
     let mut stats = Value::Null;
     if let Some(search) = &p.search {
-        let (query_table, results) = stored_shortcut_search(&app, &ctx, &search.input, upload, &search.raw, &session_dir, &dir.join(SEARCH)).await?;
+        let (query_table, results, key) = stored_shortcut_search(&app, &ctx, &search.input, upload, &search.raw, &session_dir, &dir.join(SEARCH)).await?;
         let current = match read_matches(&store) {
-            Some(cur) if p.append => add_matches(cur, &query_table, &results),
-            _ => StoredMatches { key: String::new(), query_table, results },
+            Some(cur) if p.append => add_matches(cur, &query_table, &results, &key),
+            _ => new_matches(query_table, results, &key),
         };
         write_matches(&store, &current)?;
         if !p.append {
@@ -1805,33 +1846,33 @@ pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: G
     ensure_ready(&app, &ctx, "geomasst", false).await?;
     let session_dir = session.lock().await.dir.clone();
     // the molecules to add: a search from this page, or this session's results
-    let (query_table, results) = if p.source == "search" {
+    let (query_table, results, origin) = if p.source == "search" {
         let search = p.search.as_ref().ok_or_else(|| anyhow!("Enter a name, SMILES/SMARTS, class or USI to search for."))?;
         let store = session_dir.join(format!("geomasst_{SEARCH}"));
-        let (query_table, results) = stored_shortcut_search(&app, &ctx, &search.input, upload, &search.raw, &session_dir, &store).await?;
+        let (query_table, results, key) = stored_shortcut_search(&app, &ctx, &search.input, upload, &search.raw, &session_dir, &store).await?;
         if concat_results(&results).0.is_empty() {
             bail!("No raw-data matches for that search.");
         }
-        (query_table, results)
+        (query_table, results, key)
     } else {
         let s = session.lock().await;
         let all = s.data.raw_results.clone().unwrap_or_default();
         let qt = s.data.query_table.clone().unwrap_or_default();
         let name = p.name.clone().unwrap_or_else(|| ALL_MOLECULES.into());
         if name == ALL_MOLECULES {
-            (qt, all)
+            (qt, all, "structuremasst".to_string())
         } else {
             let t = all.get(&name).cloned().ok_or_else(|| anyhow!("No results for {name}"))?;
             let c = qt.col("name");
             let idx: Vec<usize> = (0..qt.len()).filter(|&r| c.map(|c| value_to_string(&qt.rows[r][c]).trim() == name).unwrap_or(false)).collect();
-            (qt.take_rows(&idx), IndexMap::from([(name.clone(), t)]))
+            (qt.take_rows(&idx), IndexMap::from([(name.clone(), t)]), "structuremasst".to_string())
         }
     };
     // with "Add to existing", what was mapped before as well
     let store = session_dir.join(GEO_MATCHES);
     let current = match read_matches(&store) {
-        Some(cur) if p.append => add_matches(cur, &query_table, &results),
-        _ => StoredMatches { key: String::new(), query_table, results },
+        Some(cur) if p.append => add_matches(cur, &query_table, &results, &origin),
+        _ => new_matches(query_table, results, &origin),
     };
     write_matches(&store, &current)?;
     let results = current.results;
@@ -1988,26 +2029,45 @@ mod tests {
         assert_ne!(search_key(&input, &raw, Some(&up(b"name,smiles\na,C"))), search_key(&input, &raw, Some(&up(b"name,smiles\na,CC"))));
         let dir = std::env::temp_dir().join(format!("sm_matches_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let m = StoredMatches { key: "k".into(), query_table: Table::default(), results: IndexMap::from([("x".to_string(), Table::default())]) };
+        let m = StoredMatches { key: "k".into(), results: IndexMap::from([("x".to_string(), Table::default())]), ..Default::default() };
         write_matches(&dir.join(MATCHES), &m).unwrap();
         assert_eq!(read_matches(&dir.join(MATCHES)).unwrap().key, "k");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn adding_a_search_to_the_current_matches() {
+    fn added_searches_become_molecules_of_their_own() {
         let qt = |n: &str| t(&["name", "query"], vec![vec![json!(n), json!("C")]]);
-        let m = |rows: Vec<&str>| t(&["USI", "Cosine"], rows.into_iter().map(|u| vec![json!(u), json!(0.9)]).collect());
-        let cur = StoredMatches { key: "k".into(), query_table: qt("caffeine"), results: IndexMap::from([("caffeine".to_string(), m(vec!["a", "b"]))]) };
-        let added = add_matches(cur, &qt("theobromine"), &IndexMap::from([("theobromine".to_string(), m(vec!["c"]))]));
-        assert_eq!(added.results.keys().collect::<Vec<_>>(), ["caffeine", "theobromine"]);
-        assert_eq!(added.query_table.len(), 2);
-        // the same search again: nothing changes (the sliders repeat runs)
-        let again = add_matches(added.clone(), &qt("theobromine"), &IndexMap::from([("theobromine".to_string(), m(vec!["c"]))]));
-        assert_eq!((again.query_table.len(), again.results["theobromine"].len(), again.results["caffeine"].len()), (2, 1, 2));
-        // a molecule already there gets the new rows too
-        let more = add_matches(again, &qt("caffeine"), &IndexMap::from([("caffeine".to_string(), m(vec!["b", "d"]))]));
-        assert_eq!(more.results["caffeine"].column_values("USI"), [json!("a"), json!("b"), json!("d")]);
+        let m = |n: &str, rows: Vec<&str>| t(&["USI", "Cosine", "query_name"], rows.into_iter().map(|u| vec![json!(u), json!(0.9), json!(n)]).collect());
+        let one = |n: &str, rows: Vec<&str>| IndexMap::from([(n.to_string(), m(n, rows))]);
+        let first = new_matches(qt("Input_query"), one("Input_query", vec!["a", "b"]), "s1");
+        // another search for one structure is called Input_query as well: it gets a name of its own
+        let added = add_matches(first, &qt("Input_query"), &one("Input_query", vec!["c"]), "s2");
+        assert_eq!(added.results.keys().collect::<Vec<_>>(), ["Input_query", "Input_query_2"]);
+        assert_eq!(added.results["Input_query_2"].column_values("query_name"), [json!("Input_query_2")]);
+        assert_eq!(added.query_table.column_values("name"), [json!("Input_query"), json!("Input_query_2")]);
+        // the same search again (the sliders repeat runs): nothing changes
+        let again = add_matches(added, &qt("Input_query"), &one("Input_query", vec!["c"]), "s2");
+        assert_eq!(again.results.keys().collect::<Vec<_>>(), ["Input_query", "Input_query_2"]);
+        assert_eq!((again.query_table.len(), again.results["Input_query_2"].len()), (2, 1));
+        let first_again = add_matches(again, &qt("Input_query"), &one("Input_query", vec!["a", "b"]), "s1");
+        assert_eq!(first_again.results.keys().collect::<Vec<_>>(), ["Input_query", "Input_query_2"]);
+        assert_eq!(first_again.results["Input_query"].len(), 2);
+        // a batch adds each of its molecules
+        let batch = IndexMap::from([("caffeine".to_string(), m("caffeine", vec!["d"])), ("theobromine".to_string(), m("theobromine", vec!["e"]))]);
+        let more = add_matches(first_again, &t(&["name", "query"], vec![vec![json!("caffeine"), json!("C")], vec![json!("theobromine"), json!("C")]]), &batch, "s3");
+        assert_eq!(more.results.keys().collect::<Vec<_>>(), ["Input_query", "Input_query_2", "caffeine", "theobromine"]);
+    }
+
+    #[test]
+    fn a_typed_name_names_a_single_structure_search() {
+        let input: SearchInput = serde_json::from_value(json!({"smiles": "C", "name_query": " theo bromine! "})).unwrap();
+        let mut qt = t(&["name", "query"], vec![vec![json!("Input_query"), json!("C")]]);
+        let mut res = IndexMap::from([("Input_query".to_string(), t(&["USI", "query_name"], vec![vec![json!("u"), json!("Input_query")]]))]);
+        name_typed_search(&input, &mut qt, &mut res);
+        assert_eq!(res.keys().collect::<Vec<_>>(), ["theo_bromine"]);
+        assert_eq!(qt.column_values("name"), [json!("theo_bromine")]);
+        assert_eq!(res["theo_bromine"].column_values("query_name"), [json!("theo_bromine")]);
     }
 
     fn raw_params(v: Value) -> RawSearchParams {
