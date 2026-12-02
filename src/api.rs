@@ -102,6 +102,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/lifemasst/status", get(lifemasst_status))
         .route("/api/lifemasst/run", post(lifemasst_run).layer(axum::extract::DefaultBodyLimit::max(upload_limit)))
         .route("/api/geomasst", post(geomasst).layer(axum::extract::DefaultBodyLimit::max(upload_limit)))
+        .route("/api/geomasst/status", get(geomasst_status))
         .route("/api/files/{*path}", get(session_file))
         // The session travels in a header, so one address (e.g. /api/state) answers
         // differently per session: the browser must not keep these answers, or Back
@@ -467,6 +468,7 @@ async fn lifemasst_status(Sess(_, s): Sess) -> ApiResult<Json<Value>> {
         tree_heatmap: dir.join("tree_heatmap.html").exists(),
         metadata: workflows::read_tsv(&dir.join("merged_metadata.tsv")),
         wikidata_matches: dir.join("wikidata_matches.tsv").exists(),
+        current: workflows::current_molecules(&dir.join(workflows::MATCHES)),
     };
     Ok(Json(serde_json::to_value(status)?))
 }
@@ -480,6 +482,12 @@ async fn lifemasst_run(State(app): State<Arc<AppState>>, Sess(sid, s): Sess, mp:
     let app2 = app.clone();
     let id = app.jobs.spawn(&sid, "lifemasst", move |ctx| workflows::lifemasst_run(app2, s, ctx, p, upload));
     Ok(Json(json!({"job": id})))
+}
+
+/// The molecules GeoMASST maps now (what "Add to existing" adds to).
+async fn geomasst_status(Sess(_, s): Sess) -> ApiResult<Json<Value>> {
+    let dir = s.lock().await.dir.clone();
+    Ok(Json(json!({"current": workflows::current_molecules(&dir.join(workflows::GEO_MATCHES))})))
 }
 
 async fn geomasst(State(app): State<Arc<AppState>>, Sess(sid, s): Sess, mp: Multipart) -> ApiResult<Json<Value>> {

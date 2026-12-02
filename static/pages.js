@@ -48,6 +48,21 @@ function strictnessPanel(stats, current, onApply) {
   return { el, disable: (v) => { s.disabled = v; p.disabled = v; } };
 }
 
+// "Add to existing" next to a Run button, as next to "Get Available Spectra":
+// shown once the page has molecules (current), and ticked or not as it was.
+function appendToggle() {
+  const box = h("span");
+  let on = false;
+  const show = (current) => {
+    box.replaceChildren();
+    if (!current || !current.length) return;
+    const names = current.length > 4 ? current.slice(0, 4).join(", ") + ", …" : current.join(", ");
+    box.append(h("label", { class: "check", title: `Molecules searched here are added to the ones shown now (${names}), rather than replacing them.` },
+      h("input", { type: "checkbox", checked: on, onchange: (e) => { on = e.target.checked; } }), "Add to existing"));
+  };
+  return { box, show, checked: () => on && box.childNodes.length > 0 };
+}
+
 function header(main, title, text) {
   main.append(h("h1", {}, title));
   if (text) main.append(h("p", {}, text));
@@ -139,7 +154,7 @@ async function lifePage(main) {
     main.append(msg("info", "LifeMASST input has already been prepared from StructureMASST for this session. Simply select a tree from the dropdown and hit Run LifeMASST!"));
     const body = h("div", { class: "body" });
     // a link with a structure to search opens it
-    fresh = h("details", { class: "expander", open: SMA.linkHas("input") }, h("summary", {}, "Discard StructureMASST results and start fresh."), body);
+    fresh = h("details", { class: "expander", open: SMA.linkHas("input") }, h("summary", {}, "Search from here"), body);
     main.append(fresh);
     controls = searchControls(body, "lm");
   } else {
@@ -157,6 +172,8 @@ async function lifePage(main) {
     message, rest);
 
   const runBtn = h("button", { type: "button" }, "Run LifeMASST");
+  const lifeAppend = appendToggle();
+  lifeAppend.show(status.current);
   const runStatus = h("div");
   const strictBox = h("div");
   const results = h("div");
@@ -165,7 +182,7 @@ async function lifePage(main) {
     h("div", { class: "row" },
       h("div", { class: "col" }, h("label", { class: "field", title: "Only show tree nodes where the StructureMASST flexible match is at least this specific. 'No minimum' includes all matches, even kingdom-level propagated hits." }, "Minimum StructureMASST match specificity"), specSel),
       h("div", { class: "col" }), h("div", { class: "col" }), h("div", { class: "col" })),
-    restBody, h("div", { class: "btn-row" }, runBtn), runStatus, strictBox, results);
+    restBody, h("div", { class: "btn-row" }, runBtn, lifeAppend.box), runStatus, strictBox, results);
   await prepPanel(restBody, "lifemasst", { log: false });
 
   const update = () => {
@@ -213,6 +230,7 @@ async function lifePage(main) {
         const stats = v.result && v.result.strictness;
         panel = stats ? strictnessPanel(stats, strict, (next) => run(params, file, next)) : null;
         strictBox.replaceChildren(panel ? panel.el : "");
+        if (v.result) lifeAppend.show(v.result.current);
       }
       showResults(await api("/api/lifemasst/status"));
     } catch (e) {
@@ -229,7 +247,8 @@ async function lifePage(main) {
     // use the controls on this page when they hold an input (when the input came
     // from StructureMASST, only if "start fresh" is open)
     const useSearch = controls.hasInput() && (!fresh || fresh.open);
-    run({ tree: treeSel.value, min_specificity: specSel.value, search: useSearch ? controls.search() : null },
+    run({ tree: treeSel.value, min_specificity: specSel.value, search: useSearch ? controls.search() : null,
+      append: useSearch && lifeAppend.checked() },
       useSearch ? controls.file() : null, null);
   });
 }
@@ -299,7 +318,9 @@ async function geoPage(main) {
   const status = h("div");
   const strictBox = h("div");
   const mapBox = h("div");
-  main.append(h("div", { class: "btn-row" }, btn), status, strictBox, mapBox);
+  const geoAppend = appendToggle();
+  main.append(h("div", { class: "btn-row" }, btn, geoAppend.box), status, strictBox, mapBox);
+  api("/api/geomasst/status").then((st) => geoAppend.show(st.current)).catch(() => {});
 
   // one run: the parameters, the batch file, and thresholds from the sliders (strict)
   let panel = null;
@@ -317,6 +338,7 @@ async function geoPage(main) {
         const stats = v.result.strictness;
         panel = stats ? strictnessPanel(stats, strict, (next) => run(params, file, next)) : null;
         strictBox.replaceChildren(panel ? panel.el : "");
+        geoAppend.show(v.result.current);
       }
       showLog(status, v);
     } catch (e) {
@@ -333,9 +355,10 @@ async function geoPage(main) {
     mapBox.replaceChildren();
     if (source === SRC_SEARCH) {
       if (!controls.hasInput()) { status.replaceChildren(msg("warning", "Enter a name, SMILES/SMARTS, class or USI to search for.")); return; }
-      run({ source: "search", max_maps: searchSlider.value(), search: controls.search() }, controls.file(), null);
+      run({ source: "search", max_maps: searchSlider.value(), search: controls.search(), append: geoAppend.checked() },
+        controls.file(), null);
     } else {
-      run({ source: "results", name: nameSel.value, max_maps: resSlider.value() }, null, null);
+      run({ source: "results", name: nameSel.value, max_maps: resSlider.value(), append: geoAppend.checked() }, null, null);
     }
   });
 }
