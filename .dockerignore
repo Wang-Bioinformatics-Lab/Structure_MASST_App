@@ -2,8 +2,10 @@ temp
 log
 database*
 sessionoutput*
-work/work*
-work/work_env*
+# Nextflow's work directory and conda environments from before LifeMASST ran
+# without it (often several GB): never part of the image
+work
+.nextflow*
 external
 target
 static/ketcher

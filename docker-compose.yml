@@ -11,7 +11,7 @@ services:
       - ./logs:/app/logs:rw
       - ./database/:/app/database:ro
       - ./sessionoutput:/app/sessionoutput:rw
-      - ./work:/app/work:rw
+      # LifeMASST's and GeoMASST's prepared reference data lives under external/
       - ./external:/app/external:rw
     networks:
       - default

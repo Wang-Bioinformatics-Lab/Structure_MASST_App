@@ -28,7 +28,7 @@ __pycache__/
 *$py.class
 .env
 
-# nextflow
+# left by the Nextflow runs of earlier versions (LifeMASST no longer uses Nextflow)
 .nextflow.log*
 work/
 .nextflow/

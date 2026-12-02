@@ -960,9 +960,6 @@ def main():
     outroot = Path(args.outdir).resolve()
     outroot.mkdir(parents=True, exist_ok=True)
 
-    # LifeMASST path resolution: default to repo-root/work/{work,work_env}
-    # which is where Docker maps them (always outside the container).
-
     # Accumulated items for post-batch LifeMASST run
     lifemasst_items: list = []
 

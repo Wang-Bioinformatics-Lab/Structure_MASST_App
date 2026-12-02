@@ -70,6 +70,12 @@ Two environment variables matter for a local (non-docker) checkout:
 `external/LifeMASST/data/README.md` documents exactly what ships in git versus
 what is fetched, and why.
 
+With docker-compose the prepared reference data stays on the host in `external/`,
+which is mounted into the container, so it survives rebuilds. LifeMASST no longer
+uses Nextflow: the `work/` folder earlier versions mounted for Nextflow's work
+directory and conda environments (often several GB) is not used any more and can
+be deleted.
+
 ### Updating ReDU in the FASSTrecords database
 
 `bin/update_redu_table.py` replaces `redu_table` in the FASSTrecords database
