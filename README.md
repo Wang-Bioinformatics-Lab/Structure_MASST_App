@@ -180,3 +180,9 @@ already uses gets a number (Input_query_2). Repeating a search - the sliders do 
 only refreshes its own molecules. What a page shows is kept in the session folder
 (`geomasst_matches.json`, `lifemasst/matches.json`); the last search run from it
 separately (`geomasst_search.json`, `lifemasst/search.json`).
+
+An analogue search (modification search on) gets a bar of switches on the GeoMASST
+map, to try out ways of reading one before we settle on some: names for the mass
+shifts from their exact masses, a mass-shift spectrum above the maps, fading by
+score, only analogues found where the parent was, and colouring by kind of
+transformation or by the share of analogues at a site (see the GeoMASST README).
