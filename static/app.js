@@ -187,8 +187,9 @@ const PRESETS = [
     "Explore if matches to suspicious sample types are driven by different <em>query_spectrum_ids</em> than those for expected sample types."],
   [["inchikey_first_block", "Compound_Name", "UBERONBodyPartName", "NCBITaxonomy"],
     "After substructure or Tanimoto similarity searches, investigate if molecules differ by sample types."],
+  // only for modification (analogue) searches: only they mark matches as Modified
   [["Delta Mass", "Modified", "UBERONBodyPartName", "DOIDCommonName"],
-    "If modifications were enabled, explore if specific modifications differ by body part and disease (especially interesting for drugs)."],
+    "Explore if specific modifications differ by body part and disease (especially interesting for drugs)."],
 ];
 
 function downstreamButton(label, path, body, opts = {}) {
@@ -244,7 +245,8 @@ function renderResultTab(tab, name, table, resultFigId, multi) {
       plot(plotEl, await api("/api/results/sankey", { body: { name, cols } }), `plot_${resultFigId}`);
     } catch (e) { plotMsg.append(msg("error", e.message)); }
   };
-  for (const [vals, sub] of PRESETS) {
+  const presets = PRESETS.filter(([vals]) => !vals.includes("Modified") || table.columns.includes("Modified"));
+  for (const [vals, sub] of presets) {
     presetBox.append(h("div", { class: "preset-row" },
       h("div", { class: "preset-text" }, h("span", { class: "preset-title" }, vals.join(" → ")), h("span", { class: "preset-sub", html: sub })),
       h("button", { type: "button", onclick: () => {
