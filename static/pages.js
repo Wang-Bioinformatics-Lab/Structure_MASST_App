@@ -9,6 +9,45 @@ const { StructureInput, LibraryOptions, RawOptions, logProgress, showLog, prepPa
 // permission (allowfullscreen), not a sandbox flag; the GeoMASST map uses it.
 const SANDBOX = "allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads";
 
+// Sliders for stricter matches than the search returned - it cannot add what the
+// search did not find, so the weakest match found is the lowest setting. While a
+// slider moves, the page counts the matched samples kept; on release, onApply
+// rebuilds the outcome. stats: {score: "Cosine" | ..., pairs: [[score, peaks], ...]}
+function strictnessPanel(stats, current, onApply) {
+  const pairs = stats.pairs;
+  const lo = (i) => pairs.reduce((m, p) => Math.min(m, p[i]), Infinity);
+  const hi = (i) => pairs.reduce((m, p) => Math.max(m, p[i]), -Infinity);
+  const sMin = Math.floor(lo(0) * 100) / 100, sMax = Math.ceil(hi(0) * 100) / 100;
+  const pMin = lo(1), pMax = hi(1);
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+  const s = h("input", { type: "range", min: sMin, max: sMax, step: 0.01, style: "width:100%",
+    value: clamp(current && current.min_score != null ? current.min_score : sMin, sMin, sMax) });
+  const p = h("input", { type: "range", min: pMin, max: pMax, step: 1, style: "width:100%",
+    value: clamp(current && current.min_peaks != null ? current.min_peaks : pMin, pMin, pMax) });
+  const sOut = h("strong"), pOut = h("strong"), count = h("p", { class: "small" });
+  const show = () => {
+    sOut.textContent = Number(s.value).toFixed(2);
+    pOut.textContent = p.value;
+    const kept = pairs.filter(([a, b]) => a >= Number(s.value) - 1e-9 && b >= Number(p.value)).length;
+    count.textContent = `${kept.toLocaleString()} of ${pairs.length.toLocaleString()} matched samples kept.`;
+  };
+  const apply = () => onApply({ min_score: Number(s.value), min_peaks: Number(p.value) });
+  for (const el of [s, p]) {
+    el.addEventListener("input", show);
+    el.addEventListener("change", apply);
+  }
+  show();
+  const el = h("div", { class: "expander", style: "padding:0.8rem 1rem;margin:0.8rem 0" },
+    h("h4", { style: "margin:0 0 0.3rem" }, "Match strictness"),
+    h("p", { class: "small muted", style: "margin-top:0" },
+      `Require closer matches and see how the outcome changes. The lowest settings are the weakest matches the search returned (${stats.score} ${sMin.toFixed(2)}, ${pMin} matching peaks); for looser ones, search again with lower minimums.`),
+    h("div", { class: "row" },
+      h("div", { class: "col" }, h("label", { class: "field" }, `Minimum ${stats.score}: `, sOut), s),
+      h("div", { class: "col" }, h("label", { class: "field" }, "Minimum matching peaks: ", pOut), p)),
+    count);
+  return { el, disable: (v) => { s.disabled = v; p.disabled = v; } };
+}
+
 function header(main, title, text) {
   main.append(h("h1", {}, title));
   if (text) main.append(h("p", {}, text));
@@ -119,13 +158,14 @@ async function lifePage(main) {
 
   const runBtn = h("button", { type: "button" }, "Run LifeMASST");
   const runStatus = h("div");
+  const strictBox = h("div");
   const results = h("div");
   const restBody = h("div");
   rest.append(
     h("div", { class: "row" },
       h("div", { class: "col" }, h("label", { class: "field", title: "Only show tree nodes where the StructureMASST flexible match is at least this specific. 'No minimum' includes all matches, even kingdom-level propagated hits." }, "Minimum StructureMASST match specificity"), specSel),
       h("div", { class: "col" }), h("div", { class: "col" }), h("div", { class: "col" })),
-    restBody, h("div", { class: "btn-row" }, runBtn), runStatus, results);
+    restBody, h("div", { class: "btn-row" }, runBtn), runStatus, strictBox, results);
   await prepPanel(restBody, "lifemasst", { log: false });
 
   const update = () => {
@@ -157,26 +197,40 @@ async function lifePage(main) {
   };
   showResults(status);
 
-  runBtn.addEventListener("click", async () => {
-    // use the controls on this page when they hold an input (when the input came
-    // from StructureMASST, only if "start fresh" is open)
-    const useSearch = controls.hasInput() && (!fresh || fresh.open);
+  // one run: the parameters, the batch file, and thresholds from the sliders (strict)
+  let panel = null;
+  const run = async (params, file, strict) => {
     const fd = new FormData();
-    fd.append("params", JSON.stringify({ tree: treeSel.value, min_specificity: specSel.value, search: useSearch ? controls.search() : null }));
-    if (useSearch && controls.file()) fd.append("file", controls.file());
+    fd.append("params", JSON.stringify(Object.assign({}, params, strict || {})));
+    if (file) fd.append("file", file);
     runBtn.disabled = true;
+    if (panel) panel.disable(true);
     try {
       // the current step while it runs; the workflow's own output only when it failed
       const v = await runJob("/api/lifemasst/run", fd, jobProgress(runStatus, "Running LifeMASST…"));
       if (v.status === "error") { jobOutcome(runStatus, v); showLog(runStatus, v); } else {
         runStatus.replaceChildren(...(v.warnings || []).map((w) => msg("warning", w)));
+        const stats = v.result && v.result.strictness;
+        panel = stats ? strictnessPanel(stats, strict, (next) => run(params, file, next)) : null;
+        strictBox.replaceChildren(panel ? panel.el : "");
       }
       showResults(await api("/api/lifemasst/status"));
     } catch (e) {
       runStatus.replaceChildren(msg("error", e.message));
     } finally {
       runBtn.disabled = false;
+      if (panel) panel.disable(false);
     }
+  };
+
+  runBtn.addEventListener("click", () => {
+    panel = null; // a new run starts at the search's own thresholds
+    strictBox.replaceChildren();
+    // use the controls on this page when they hold an input (when the input came
+    // from StructureMASST, only if "start fresh" is open)
+    const useSearch = controls.hasInput() && (!fresh || fresh.open);
+    run({ tree: treeSel.value, min_specificity: specSel.value, search: useSearch ? controls.search() : null },
+      useSearch ? controls.file() : null, null);
   });
 }
 
@@ -243,33 +297,45 @@ async function geoPage(main) {
   await prepPanel(main, "geomasst");
   const btn = h("button", { type: "button" }, "Run GeoMASST");
   const status = h("div");
+  const strictBox = h("div");
   const mapBox = h("div");
-  main.append(h("div", { class: "btn-row" }, btn), status, mapBox);
+  main.append(h("div", { class: "btn-row" }, btn), status, strictBox, mapBox);
 
-  btn.addEventListener("click", async () => {
-    let params;
+  // one run: the parameters, the batch file, and thresholds from the sliders (strict)
+  let panel = null;
+  const run = async (params, file, strict) => {
     const fd = new FormData();
-    if (source === SRC_SEARCH) {
-      if (!controls.hasInput()) { status.replaceChildren(msg("warning", "Enter a name, SMILES/SMARTS, class or USI to search for.")); return; }
-      params = { source: "search", max_maps: searchSlider.value(), search: controls.search() };
-      if (controls.file()) fd.append("file", controls.file());
-    } else {
-      params = { source: "results", name: nameSel.value, max_maps: resSlider.value() };
-    }
-    fd.append("params", JSON.stringify(params));
+    fd.append("params", JSON.stringify(Object.assign({}, params, strict || {})));
+    if (file) fd.append("file", file);
     btn.disabled = true;
-    mapBox.replaceChildren();
+    if (panel) panel.disable(true);
     try {
       const v = await runJob("/api/geomasst", fd, logProgress(status, "Running GeoMASST…"));
       if (jobOutcome(status, v) && v.result) {
         if (v.result.caption) status.append(h("p", { class: "caption" }, v.result.caption));
-        mapBox.append(autoFrame(fileUrl(v.result.file) + `&t=${Date.now()}`, 1100, "GeoMASST map"));
+        mapBox.replaceChildren(autoFrame(fileUrl(v.result.file) + `&t=${Date.now()}`, 1100, "GeoMASST map"));
+        const stats = v.result.strictness;
+        panel = stats ? strictnessPanel(stats, strict, (next) => run(params, file, next)) : null;
+        strictBox.replaceChildren(panel ? panel.el : "");
       }
       showLog(status, v);
     } catch (e) {
       status.replaceChildren(msg("error", e.message));
     } finally {
       btn.disabled = false;
+      if (panel) panel.disable(false);
+    }
+  };
+
+  btn.addEventListener("click", () => {
+    panel = null; // a new run starts at the search's own thresholds
+    strictBox.replaceChildren();
+    mapBox.replaceChildren();
+    if (source === SRC_SEARCH) {
+      if (!controls.hasInput()) { status.replaceChildren(msg("warning", "Enter a name, SMILES/SMARTS, class or USI to search for.")); return; }
+      run({ source: "search", max_maps: searchSlider.value(), search: controls.search() }, controls.file(), null);
+    } else {
+      run({ source: "results", name: nameSel.value, max_maps: resSlider.value() }, null, null);
     }
   });
 }

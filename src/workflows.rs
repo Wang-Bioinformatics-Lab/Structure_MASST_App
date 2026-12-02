@@ -24,7 +24,7 @@ use crate::AppState;
 // ---------------------------------------------------------------------------
 
 /// What the search controls hold (shared by the StructureMASST, LifeMASST and GeoMASST pages).
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct SearchInput {
     #[serde(default)]
     pub usi: String,
@@ -876,7 +876,7 @@ pub fn filter_analogues_to_parent_datasets(t: &Table) -> Table {
     t.take_rows(&keep)
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RawSearchParams {
     pub mode: String,
     pub min_cosine: f64,
@@ -957,6 +957,93 @@ impl RawSearchParams {
 /// The score column of a results table (FASST names it after the score).
 pub fn score_column(t: &Table) -> Option<&'static str> {
     SCORES.iter().map(|(_, c)| *c).find(|c| t.has(c))
+}
+
+/// Stricter thresholds than the search used, chosen afterwards on the GeoMASST
+/// and LifeMASST pages. They can only narrow the matches down: what the search
+/// did not return is not there to add.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+pub struct Strictness {
+    #[serde(default)]
+    pub min_score: Option<f64>,
+    #[serde(default)]
+    pub min_peaks: Option<i64>,
+}
+
+/// The matches (one row per sample) at least this similar and sharing at least
+/// this many peaks.
+pub fn filter_matches(t: &Table, s: Strictness) -> Table {
+    let score = score_column(t);
+    let at_least = |r: usize, col: &str, min: f64| t.cell(r, col).and_then(value_as_f64).map(|v| v >= min - 1e-9).unwrap_or(false);
+    let keep: Vec<usize> = (0..t.len())
+        .filter(|&r| match (s.min_score, score) {
+            (Some(m), Some(c)) => at_least(r, c, m),
+            _ => true,
+        })
+        .filter(|&r| match s.min_peaks {
+            Some(m) if t.has("Matching Peaks") => at_least(r, "Matching Peaks", m as f64),
+            _ => true,
+        })
+        .collect();
+    t.take_rows(&keep)
+}
+
+pub fn filter_all(tables: &IndexMap<String, Table>, s: Strictness) -> IndexMap<String, Table> {
+    tables.iter().map(|(n, t)| (n.clone(), filter_matches(t, s))).collect()
+}
+
+/// Score and matching peaks of every match, for the sliders: their range, and the
+/// number of samples a setting keeps, counted on the page while a slider moves.
+pub fn strictness_stats(tables: &IndexMap<String, Table>) -> Value {
+    let mut score = None;
+    let mut pairs = Vec::new();
+    for t in tables.values() {
+        let Some(c) = score_column(t) else { continue };
+        score.get_or_insert(c);
+        for r in 0..t.len() {
+            let s = t.cell(r, c).and_then(value_as_f64);
+            let p = t.cell(r, "Matching Peaks").and_then(value_as_f64);
+            if let (Some(s), Some(p)) = (s, p) {
+                pairs.push(json!([(s * 1000.0).round() / 1000.0, p]));
+            }
+        }
+    }
+    match score {
+        Some(c) if !pairs.is_empty() => json!({"score": c, "pairs": pairs}),
+        _ => Value::Null,
+    }
+}
+
+/// The input and matches a GeoMASST or LifeMASST run used, kept in the session
+/// folder so a stricter setting only filters them again. `key` identifies a search
+/// run from those pages, so the same search is not repeated.
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct StoredMatches {
+    #[serde(default)]
+    pub key: String,
+    pub query_table: Table,
+    pub results: IndexMap<String, Table>,
+}
+
+pub fn read_matches(path: &Path) -> Option<StoredMatches> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+pub fn write_matches(path: &Path, m: &StoredMatches) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(m)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn search_key(input: &SearchInput, raw: &RawSearchParams, upload: Option<&Upload>) -> String {
+    let mut h = sha1_smol::Sha1::new();
+    h.update(serde_json::to_string(&(input, raw)).unwrap_or_default().as_bytes());
+    if let Some(u) = upload {
+        h.update(u.filename.as_bytes());
+        h.update(&u.bytes);
+    }
+    h.digest().to_string()
 }
 
 /// Do the groups contain direct USI or MGF queries (which FASSTrecords cannot search)?
@@ -1185,6 +1272,26 @@ pub async fn shortcut_search(
     Ok((query_table, results))
 }
 
+/// shortcut_search, unless the matches stored at `store` came from the same search
+/// (same input, settings and file): then those, without searching again.
+pub async fn stored_shortcut_search(
+    app: &AppState,
+    ctx: &JobCtx,
+    input: &SearchInput,
+    upload: Option<Upload>,
+    p: &RawSearchParams,
+    output_folder: &Path,
+    store: &Path,
+) -> Result<(Table, IndexMap<String, Table>)> {
+    let key = search_key(input, p, upload.as_ref());
+    if let Some(m) = read_matches(store).filter(|m| m.key == key) {
+        return Ok((m.query_table, m.results));
+    }
+    let (query_table, results) = shortcut_search(app, ctx, input, upload, p, output_folder).await?;
+    write_matches(store, &StoredMatches { key, query_table: query_table.clone(), results: results.clone() })?;
+    Ok((query_table, results))
+}
+
 // ---------------------------------------------------------------------------
 // Downstream: DomainMASST
 // ---------------------------------------------------------------------------
@@ -1384,6 +1491,8 @@ pub async fn lifemasst_setup(app: Arc<AppState>, session: SessionRef, ctx: JobCt
     if !setup_lifemasst_files(&app, &dir, &input, &tables).await? {
         bail!("No valid tables to process for LifeMASST.");
     }
+    // the matches themselves, so a LifeMASST run can apply stricter thresholds
+    write_matches(&dir.join("lifemasst").join(MATCHES), &StoredMatches { key: String::new(), query_table: input, results: tables })?;
     let mut s = session.lock().await;
     s.data.lifemasst_prepared_source = Some("structuremasst".into());
     s.save()?;
@@ -1480,7 +1589,15 @@ pub struct LifeRunParams {
     /// search from the LifeMASST page (instead of the prepared StructureMASST input)
     #[serde(default)]
     pub search: Option<ShortcutSearch>,
+    /// stricter thresholds than the search's, set with the sliders
+    #[serde(default)]
+    pub min_score: Option<f64>,
+    #[serde(default)]
+    pub min_peaks: Option<i64>,
 }
+
+/// The matches a LifeMASST or GeoMASST run starts from (StoredMatches), in its folder.
+const MATCHES: &str = "matches.json";
 
 pub async fn lifemasst_run(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: LifeRunParams, upload: Option<Upload>) -> Result<Value> {
     let tree = TREES.iter().find(|t| t.key == p.tree).ok_or_else(|| anyhow!("Unknown tree {}", p.tree))?;
@@ -1494,18 +1611,28 @@ pub async fn lifemasst_run(app: Arc<AppState>, session: SessionRef, ctx: JobCtx,
     std::fs::create_dir_all(&dir)?;
     let (in_path, out_path) = (dir.join("structuremasst_input.tsv"), dir.join("lifemasst_input_summary.tsv"));
 
+    let store = dir.join(MATCHES);
+    let mut stats = Value::Null;
     if let Some(search) = &p.search {
-        let (query_table, results) = shortcut_search(&app, &ctx, &search.input, upload, &search.raw, &session_dir).await?;
-        ctx.progress("Setting up LifeMASST input…");
-        let ok = setup_lifemasst_files(&app, &session_dir, &query_table, &results).await?;
+        stored_shortcut_search(&app, &ctx, &search.input, upload, &search.raw, &session_dir, &store).await?;
         let mut s = session.lock().await;
         s.data.lifemasst_prepared_source = Some("lifemasst_shortcut".into());
         s.save()?;
-        if !ok {
+    } else if !store.exists() && (!in_path.exists() || !out_path.exists()) {
+        bail!("No search input was provided, and no prepared StructureMASST LifeMASST input files were found. Either enter input above or run StructureMASST first.");
+    }
+    // the input files from the matches, at the thresholds chosen (input prepared
+    // before matches were stored is used as it is)
+    if let Some(m) = read_matches(&store) {
+        stats = strictness_stats(&m.results);
+        let results = filter_all(&m.results, Strictness { min_score: p.min_score, min_peaks: p.min_peaks });
+        if results.values().all(|t| t.is_empty()) {
+            bail!("No matches are left at these thresholds.");
+        }
+        ctx.progress("Setting up LifeMASST input…");
+        if !setup_lifemasst_files(&app, &session_dir, &m.query_table, &results).await? {
             bail!("LifeMASST setup failed because no valid raw-data summaries could be created.");
         }
-    } else if !in_path.exists() || !out_path.exists() {
-        bail!("No search input was provided, and no prepared StructureMASST LifeMASST input files were found. Either enter input above or run StructureMASST first.");
     }
 
     let unique = dir.join("structuremasst_input_unique.tsv");
@@ -1530,7 +1657,7 @@ pub async fn lifemasst_run(app: Arc<AppState>, session: SessionRef, ctx: JobCtx,
     }
     ctx.progress("Running LifeMASST…");
     run_logged(&ctx, cmd, "LifeMASST").await?;
-    Ok(json!({"message": "LifeMASST completed."}))
+    Ok(json!({"message": "LifeMASST completed.", "strictness": stats}))
 }
 
 #[derive(Serialize)]
@@ -1570,6 +1697,11 @@ pub struct GeoParams {
     pub max_maps: i64,
     #[serde(default)]
     pub search: Option<ShortcutSearch>,
+    /// stricter thresholds than the search's, set with the sliders
+    #[serde(default)]
+    pub min_score: Option<f64>,
+    #[serde(default)]
+    pub min_peaks: Option<i64>,
 }
 
 fn default_max_maps() -> i64 {
@@ -1620,15 +1752,14 @@ pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: G
     let max_maps = p.max_maps.clamp(1, 20);
     ensure_ready(&app, &ctx, "geomasst", false).await?;
     let session_dir = session.lock().await.dir.clone();
-    let mut caption = None;
-    let (table, compound_name, structures) = if p.source == "search" {
+    // the matches to map, before the sliders' thresholds
+    let (results, compound_name, structures) = if p.source == "search" {
         let search = p.search.as_ref().ok_or_else(|| anyhow!("Enter a name, SMILES/SMARTS, class or USI to search for."))?;
-        let (query_table, results) = shortcut_search(&app, &ctx, &search.input, upload, &search.raw, &session_dir).await?;
-        let (table, n) = concat_results(&results);
-        if table.is_empty() {
+        let store = session_dir.join(format!("geomasst_{MATCHES}"));
+        let (query_table, results) = stored_shortcut_search(&app, &ctx, &search.input, upload, &search.raw, &session_dir, &store).await?;
+        if concat_results(&results).0.is_empty() {
             bail!("No raw-data matches for that search.");
         }
-        caption = Some(format!("{} matched samples across {n} molecule(s).", table.len()));
         let mut structures = IndexMap::new();
         for r in 0..query_table.len() {
             let get = |c: &str| query_table.cell(r, c).filter(|v| !v.is_null()).map(value_to_string).unwrap_or_default();
@@ -1638,14 +1769,30 @@ pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: G
             }
         }
         let name = if query_table.len() == 1 { query_table.cell(0, "name").map(value_to_string).unwrap_or_default() } else { ALL_MOLECULES.to_string() };
-        (table, name, structures)
+        (results, name, structures)
     } else {
         let s = session.lock().await;
-        let results = s.data.raw_results.clone().unwrap_or_default();
+        let all = s.data.raw_results.clone().unwrap_or_default();
         let name = p.name.clone().unwrap_or_else(|| ALL_MOLECULES.into());
-        let table = if name == ALL_MOLECULES { concat_results(&results).0 } else { results.get(&name).cloned().ok_or_else(|| anyhow!("No results for {name}"))? };
-        (table, name, structures_for_results(s.data.query_table.as_ref(), &s.data.query_by_name))
+        let results = if name == ALL_MOLECULES {
+            all
+        } else {
+            let t = all.get(&name).cloned().ok_or_else(|| anyhow!("No results for {name}"))?;
+            IndexMap::from([(name.clone(), t)])
+        };
+        (results, name, structures_for_results(s.data.query_table.as_ref(), &s.data.query_by_name))
     };
+    let stats = strictness_stats(&results);
+    let total = concat_results(&results).0.len();
+    let (table, n) = concat_results(&filter_all(&results, Strictness { min_score: p.min_score, min_peaks: p.min_peaks }));
+    if table.is_empty() {
+        bail!("No matches are left at these thresholds.");
+    }
+    let caption = Some(if table.len() < total {
+        format!("{} of {total} matched samples, across {n} molecule(s), at these thresholds.", table.len())
+    } else {
+        format!("{} matched samples across {n} molecule(s).", table.len())
+    });
     ctx.progress("Running GeoMASST…");
     let out = session_dir.join("geomasst.html");
     app.worker
@@ -1654,7 +1801,7 @@ pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: G
             json!({"table": table, "compound_name": compound_name, "max_molecule_maps": max_maps, "structures": structures, "out_path": out}),
         )
         .await?;
-    Ok(json!({"file": "geomasst.html", "caption": caption}))
+    Ok(json!({"file": "geomasst.html", "caption": caption, "strictness": stats}))
 }
 
 #[cfg(test)]
@@ -1741,6 +1888,44 @@ mod tests {
         assert_eq!(view.warnings, vec!["The map could not be made."]);
         assert_eq!(view.message, "Running LifeMASST: tree viewer");
         assert!(view.log.iter().any(|l| l == "== Tree viewer"));
+    }
+
+    #[test]
+    fn stricter_thresholds_only_narrow_the_matches_down() {
+        let t = t(
+            &["USI", "Entropy", "Matching Peaks"],
+            vec![
+                vec![json!("a"), json!(0.72), json!(5)],
+                vec![json!("b"), json!(0.91), json!(4)],
+                vec![json!("c"), json!(0.95), json!(12)],
+                vec![json!("d"), Value::Null, json!(30)],
+            ],
+        );
+        let usis = |t: &Table| t.column_values("USI").iter().map(value_to_string).collect::<Vec<_>>();
+        assert_eq!(usis(&filter_matches(&t, Strictness::default())), ["a", "b", "c", "d"]);
+        assert_eq!(usis(&filter_matches(&t, Strictness { min_score: Some(0.9), min_peaks: None })), ["b", "c"]);
+        assert_eq!(usis(&filter_matches(&t, Strictness { min_score: Some(0.9), min_peaks: Some(5) })), ["c"]);
+        assert_eq!(usis(&filter_matches(&t, Strictness { min_score: None, min_peaks: Some(13) })), ["d"]);
+        let stats = strictness_stats(&IndexMap::from([("x".to_string(), t.clone())]));
+        assert_eq!(stats["score"], json!("Entropy"));
+        assert_eq!(stats["pairs"], json!([[0.72, 5.0], [0.91, 4.0], [0.95, 12.0]]));   // a match without a score has no place
+        assert!(strictness_stats(&IndexMap::new()).is_null());
+    }
+
+    #[test]
+    fn the_same_search_is_recognised_by_its_key() {
+        let input: SearchInput = serde_json::from_value(json!({"smiles": "CCO"})).unwrap();
+        let raw = raw_params(json!({"score": "entropy"}));
+        let up = |b: &[u8]| Upload { filename: "b.csv".into(), bytes: b.to_vec() };
+        assert_eq!(search_key(&input, &raw, None), search_key(&input.clone(), &raw.clone(), None));
+        assert_ne!(search_key(&input, &raw, None), search_key(&input, &raw_params(json!({"score": "cosine"})), None));
+        assert_ne!(search_key(&input, &raw, Some(&up(b"name,smiles\na,C"))), search_key(&input, &raw, Some(&up(b"name,smiles\na,CC"))));
+        let dir = std::env::temp_dir().join(format!("sm_matches_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = StoredMatches { key: "k".into(), query_table: Table::default(), results: IndexMap::from([("x".to_string(), Table::default())]) };
+        write_matches(&dir.join(MATCHES), &m).unwrap();
+        assert_eq!(read_matches(&dir.join(MATCHES)).unwrap().key, "k");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn raw_params(v: Value) -> RawSearchParams {

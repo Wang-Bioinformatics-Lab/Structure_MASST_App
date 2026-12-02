@@ -156,3 +156,12 @@ and the same advanced options — and run the same search behind them. Those
 controls live in `static/search.js` (keyed by a page prefix) and the search
 behind them in `src/workflows.rs`, so all three pages share one implementation
 instead of each growing its own subset of the options.
+
+After a run, both pages offer sliders for the minimum score (Cosine, Entropy or
+Reverse Cosine) and the minimum number of matching peaks, to see how stricter
+matches change the map or the tree. They count the matched samples kept while
+they move and rebuild the outcome when released, from the matches already found:
+they can only narrow those down, so the search's own thresholds are the lowest
+settings. A search started on these pages is stored in the session
+(`geomasst_matches.json`, `lifemasst/matches.json`) and reused while its input and
+settings stay the same.
