@@ -19,6 +19,9 @@ BATCH_INPUT_FORMAT_INSTRUCTIONS.txt
 Mambaforge-Linux-x86_64.sh
 *.mgf
 
+# the compact ReDU table copy (bin/shared_data.py)
+cache/
+
 # Python caches / artifacts
 __pycache__/
 **/__pycache__/

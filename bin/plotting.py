@@ -130,7 +130,13 @@ def load_environmental_context(df_hits, env_col="ENVOEnvironmentMaterial"):
 
     import bin.shared_data as _shared
     if getattr(_shared, "_redu_df_cache", None) is not None:
-        df_redu = _shared._redu_df_cache
+        # the environmental geolocated rows of the shared table - selected before
+        # anything is copied, and as plain columns
+        full = _shared._redu_df_cache
+        keep = ((full["SampleType"] == "environmental")
+                & (full["LatitudeandLongitude"] != "missing value")
+                & (full[env_col] != "missing value"))
+        df_redu = _shared.decategorize(full[keep.to_numpy()])
     else:
         cols = ["USI", "SampleType", env_col, "LatitudeandLongitude",
                 "SampleCollectionDateandTime", "DepthorAltitudeMeters",

@@ -11,6 +11,8 @@ services:
       - ./logs:/app/logs:rw
       - ./database/:/app/database:ro
       - ./sessionoutput:/app/sessionoutput:rw
+      # the compact copy of the ReDU table, so a restart does not rebuild it
+      - ./cache:/app/cache:rw
       # LifeMASST's and GeoMASST's prepared reference data lives under external/
       - ./external:/app/external:rw
     networks:

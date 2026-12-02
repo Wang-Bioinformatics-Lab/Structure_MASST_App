@@ -17,7 +17,7 @@ from urllib.parse import quote_plus
 import sys
 import time
 import numpy as np
-from bin.shared_data import get_redu_table_cached
+from bin.shared_data import decategorize, get_redu_table_cached
 
 HERE = os.path.dirname(__file__)  
 PKG_PATH = os.path.abspath(os.path.join(HERE, '..', 'external', 'GNPSDataPackage'))
@@ -544,14 +544,15 @@ def add_redu(
 
 
 
-    # 4. Prepare redu_df for merging
-    df_redu = redu_df.copy()
+    # 4. Prepare redu_df for merging - the shared table: renamed, never copied
+    df_redu = redu_df
     if "USI" in df_redu.columns and "mri" not in df_redu.columns:
         print("[add_redu] Renaming 'USI' column to 'mri' in ReDU DataFrame")
-        df_redu = df_redu.rename(columns={"USI": "mri"})
+        df_redu = df_redu.rename(columns={"USI": "mri"}, copy=False)
 
-    # 5. Merge matches with ReDU metadata
-    merged = df.merge(df_redu, on="mri", how="inner")
+    # 5. Merge matches with ReDU metadata (plain columns again: the cached table
+    #    keeps repeated values as categories)
+    merged = decategorize(df.merge(df_redu, on="mri", how="inner"))
     print(f"[add_redu] Merged {len(df_redu)} ReDU records; result has {len(merged)} rows.")
 
     # 6. Fill missing values in any ReDU-specific columns

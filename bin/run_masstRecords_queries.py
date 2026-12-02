@@ -21,7 +21,7 @@ import json
 import urllib.parse
 from pathlib import Path
 from bin.linkouts import build_dashboard_eic_url, build_spectraresolver_link
-from bin.shared_data import get_redu_table_cached
+from bin.shared_data import decategorize, get_redu_table_cached
 
 
 import numpy as np
@@ -777,8 +777,11 @@ def get_masst_and_redu_tables(
         # entries for files that FASSTrecords has not indexed), and a str/int mismatch silently
         # yields an empty frame rather than an error.
         mids_num = pd.to_numeric(pd.Series(list(mids)), errors="coerce").dropna().astype("int64")
-        redu_ids = pd.to_numeric(redu_df_full['mri_id_int'], errors="coerce")
-        redu_df = redu_df_full[redu_ids.isin(mids_num)].copy()
+        ids = redu_df_full['mri_id_int']
+        if isinstance(ids.dtype, pd.CategoricalDtype):   # the cached table keeps it as categories
+            ids = ids.astype(object)
+        redu_ids = pd.to_numeric(ids, errors="coerce")
+        redu_df = decategorize(redu_df_full[redu_ids.isin(mids_num)])
         # and keep the key numeric, so the merge onto the masst results below matches on type
         redu_df['mri_id_int'] = pd.to_numeric(redu_df['mri_id_int'], errors="coerce").astype('Int64')
 
