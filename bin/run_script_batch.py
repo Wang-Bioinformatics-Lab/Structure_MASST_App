@@ -397,10 +397,10 @@ def parse_mgf(mgf_path: Path) -> list:
 # ---------------------------------------------------------------------------
 
 _LIFEMASST_CODE = PKG_PATH / "external" / "LifeMASST" / "code"
-_LIFEMASST_NF   = PKG_PATH / "external" / "LifeMASST" / "nf_workflow.nf"
+_LIFEMASST_RUN  = PKG_PATH / "bin" / "lifemasst_run.py"
 _LIFEMASST_DATA = PKG_PATH / "external" / "LifeMASST" / "data"
 
-# Tree key → metadata for nextflow call
+# Tree key → metadata for the LifeMASST run
 LIFEMASST_TREES: dict = {
     "OTL": {
         "rel_path": "trees/OTL_prepared/labelled_supertree_subset_prepped",
@@ -564,11 +564,9 @@ def _run_lifemasst_all(
     tree_key: str,
     match_level: Optional[str],
     outroot: Path,
-    work_dir: Path,
-    conda_cache_dir: Path,
     all_molecule_names: Optional[list] = None,
 ) -> None:
-    """Group lifemasst_items by lifemasst_group and run nextflow for each group."""
+    """Group lifemasst_items by lifemasst_group and run LifeMASST (bin/lifemasst_run.py) for each group."""
     from collections import defaultdict as _dd2
 
     if not lifemasst_items:
@@ -649,36 +647,21 @@ def _run_lifemasst_all(
             _write_lifemasst_report(mol_report, lm_dir / "lifemasst_molecule_report.tsv")
             continue
 
-        # Write a nextflow override config to fix paths that are hardcoded for Docker (/app/…)
-        nf_override = lm_dir / "nf_override.config"
-        nf_override.write_text(
-            f"workDir = '{work_dir}'\n"
-            f"conda {{\n"
-            f"    enabled = true\n"
-            f"    cacheDir = '{conda_cache_dir}'\n"
-            f"}}\n",
-            encoding="utf-8",
-        )
-
         cmd = [
-            "nextflow", "run", str(_LIFEMASST_NF),
-            "-c", str(nf_override),
-            "-w", str(work_dir),
-            "--input_molecules", in_path,
-            "--structureMASST_input_file", out_path,
-            "--tree_path", tree_path,
-            "--tree_features", feature_path,
-            "--tax_id", tree_info["tax_id"],
-            "--tax_id_prefix", tree_info["tax_id_prefix"],
-            "--masst_matchLevel", effective_match_level,
-            "--wikidata_matchLevel", effective_match_level,
-            "--output_folder", str(lm_dir),
+            sys.executable, "-u", str(_LIFEMASST_RUN),
+            "--molecules", str(in_path),
+            "--masst", str(out_path),
+            "--tree", tree_info["rel_path"],
+            "--tax-id", tree_info["tax_id"],
+            "--tax-id-prefix", tree_info["tax_id_prefix"],
+            "--match-level", effective_match_level,
+            "--out-dir", str(lm_dir),
         ]
 
-        print(f"  [LifeMASST] Calling nextflow...")
+        print(f"  [LifeMASST] Running LifeMASST...")
         proc = subprocess.run(cmd)
         if proc.returncode != 0:
-            print(f"  [LifeMASST] WARNING: nextflow exited with code {proc.returncode} for group '{group_name}'.")
+            print(f"  [LifeMASST] WARNING: LifeMASST exited with code {proc.returncode} for group '{group_name}'.")
         else:
             print(f"  [LifeMASST] Done. Results in: {lm_dir}")
 
@@ -929,7 +912,7 @@ def main():
     p.add_argument(
         "--lifemasst",
         action="store_true",
-        help="Run LifeMASST (Nextflow) after all batch items are processed.",
+        help="Run LifeMASST after all batch items are processed.",
     )
     p.add_argument(
         "--lifemasst-tree",
@@ -964,18 +947,12 @@ def main():
     p.add_argument(
         "--work-dir",
         default=None,
-        help=(
-            "Nextflow work directory (overrides the hardcoded Docker path in nextflow.config).  "
-            "Default: <repo_root>/work/work"
-        ),
+        help="No longer used: LifeMASST runs without Nextflow. Accepted so existing command lines keep working.",
     )
     p.add_argument(
         "--conda-cache-dir",
         default=None,
-        help=(
-            "Conda environment cache directory for Nextflow (overrides the Docker path).  "
-            "Default: <repo_root>/work/work_env"
-        ),
+        help="No longer used: LifeMASST runs without Nextflow. Accepted so existing command lines keep working.",
     )
 
     args = p.parse_args()
@@ -985,8 +962,6 @@ def main():
 
     # LifeMASST path resolution: default to repo-root/work/{work,work_env}
     # which is where Docker maps them (always outside the container).
-    work_dir = Path(args.work_dir).resolve() if args.work_dir else (PKG_PATH / "work" / "work")
-    conda_cache_dir = Path(args.conda_cache_dir).resolve() if args.conda_cache_dir else (PKG_PATH / "work" / "work_env")
 
     # Accumulated items for post-batch LifeMASST run
     lifemasst_items: list = []
@@ -1068,8 +1043,6 @@ def main():
                 tree_key=args.lifemasst_tree,
                 match_level=args.lifemasst_match_level,
                 outroot=outroot,
-                work_dir=work_dir,
-                conda_cache_dir=conda_cache_dir,
                 all_molecule_names=list(mgf_groups.keys()),
             )
 
@@ -1507,8 +1480,6 @@ def main():
             tree_key=args.lifemasst_tree,
             match_level=args.lifemasst_match_level,
             outroot=outroot,
-            work_dir=work_dir,
-            conda_cache_dir=conda_cache_dir,
             all_molecule_names=list(df["name"].unique()),
         )
 

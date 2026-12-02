@@ -25,11 +25,14 @@ dependencies:
   - black                
   - pytest
 
-  - setuptools<81
+  # LifeMASST (tree viewer, merge, maps, reference data preparation)
+  - biopython
+  - scipy
+  - geopandas
+  - folium
+  - rapidfuzz
 
-  # Nextflow & Java (for nextflow)
-  - openjdk=11  
-  - nextflow                
+  - setuptools<81
 
   # RDKit: prefer conda-forge build (stable & fast)
   - rdkit=2024.09.6

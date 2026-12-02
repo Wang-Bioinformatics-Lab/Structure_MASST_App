@@ -48,7 +48,7 @@ try:
 except ImportError:
     _RDKIT = False
 
-# ── Colour maps (match empress_defaults_w_sparql.txt) ────────────────────────
+# ── Colour maps (those of LifeMASST's former Empress view) ───────────────────
 
 _KINGDOM_HEX = {
     "plantae":        "#3a9e3a",

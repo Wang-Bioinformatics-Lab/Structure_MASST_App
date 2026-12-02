@@ -1410,7 +1410,8 @@ pub const TREES: &[TreeInfo] = &[
 
 const MIN_SPECIFICITY: &[&str] = &["", "species", "genus", "family", "order", "class", "phylum"];
 
-/// Run a command, streaming its output lines into the job log.
+/// Run a command, streaming its output lines into the job log. Lines starting
+/// with "[warning] " also become warnings of the job.
 async fn run_logged(ctx: &JobCtx, mut cmd: tokio::process::Command, what: &str) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
@@ -1422,6 +1423,9 @@ async fn run_logged(ctx: &JobCtx, mut cmd: tokio::process::Command, what: &str) 
     let t1 = tokio::spawn(async move {
         let mut l = BufReader::new(out).lines();
         while let Ok(Some(line)) = l.next_line().await {
+            if let Some(w) = line.strip_prefix("[warning] ") {
+                c1.warn(w.to_string());
+            }
             c1.log(line);
         }
     });
@@ -1505,33 +1509,21 @@ pub async fn lifemasst_run(app: Arc<AppState>, session: SessionRef, ctx: JobCtx,
     app.worker.call("dedup_molecules", json!({"in_path": in_path, "out_path": unique})).await?;
 
     let abs = |p: PathBuf| std::path::absolute(&p).unwrap_or(p);
-    let nf_work = std::env::var("NF_WORK_DIR").map(PathBuf::from).unwrap_or_else(|_| app.cfg.root.join("work/work"));
-    let nf_env = std::env::var("NF_CONDA_CACHE").map(PathBuf::from).unwrap_or_else(|_| app.cfg.root.join("work/work_env"));
-    std::fs::create_dir_all(&nf_work)?;
-    std::fs::create_dir_all(&nf_env)?;
-    let override_cfg = dir.join("nf_override.config");
-    std::fs::write(
-        &override_cfg,
-        format!("workDir = \"{}\"\nconda {{\n    enabled = true\n    cacheDir = \"{}\"\n}}\n", abs(nf_work).display(), abs(nf_env).display()),
-    )?;
     let level = if tree.key.starts_with("trees/OTL_prepared/") { "NCBIFamily" } else { "NCBISpecies" };
-    let data = app.cfg.root.join("external/LifeMASST/data");
-    let mut cmd = tokio::process::Command::new(&app.cfg.nextflow);
+    // Wikidata lookup, merge, tree viewer and map, one after another (bin/lifemasst_run.py)
+    let mut cmd = tokio::process::Command::new(&app.cfg.python);
     cmd.current_dir(&app.cfg.root)
-        .arg("run")
-        .arg(app.cfg.root.join("external/LifeMASST/nf_workflow.nf"))
-        .arg("-c").arg(abs(override_cfg))
-        .arg("--input_molecules").arg(abs(unique))
-        .arg("--structureMASST_input_file").arg(abs(out_path))
-        .arg("--tree_path").arg(abs(data.join(format!("{}.nwk", tree.key))))
-        .arg("--tree_features").arg(abs(data.join(format!("{}.tsv", tree.key))))
-        .args(["--tax_id", tree.match_id])
-        .args(["--tax_id_prefix", tree.id_prefix])
-        .args(["--masst_matchLevel", level])
-        .args(["--wikidata_matchLevel", level])
-        .arg("--output_folder").arg(abs(dir.clone()));
+        .arg("-u")
+        .arg("bin/lifemasst_run.py")
+        .arg("--molecules").arg(abs(unique))
+        .arg("--masst").arg(abs(out_path))
+        .args(["--tree", tree.key])
+        .args(["--tax-id", tree.match_id])
+        .args(["--tax-id-prefix", tree.id_prefix])
+        .args(["--match-level", level])
+        .arg("--out-dir").arg(abs(dir.clone()));
     if !p.min_specificity.is_empty() {
-        cmd.args(["--min_specificity", &p.min_specificity]);
+        cmd.args(["--min-specificity", &p.min_specificity]);
     }
     ctx.progress("Running LifeMASST…");
     run_logged(&ctx, cmd, "LifeMASST").await?;
@@ -1544,7 +1536,8 @@ pub struct LifeStatus {
     pub prepared_from_structuremasst: bool,
     pub tree_heatmap: bool,
     pub metadata: Option<Table>,
-    pub empress_zip: bool,
+    /// wikidata_matches.tsv: the Wikidata compounds, organisms and references matched
+    pub wikidata_matches: bool,
 }
 
 pub fn read_tsv(path: &Path) -> Option<Table> {
@@ -1722,6 +1715,28 @@ mod tests {
         let c = cooccurrence_table(&m).unwrap();
         assert_eq!(c.columns, vec!["USI", "Cosine", "Matching Peaks", "Status"]);
         assert_eq!(c.rows, vec![vec![json!("u3"), json!(0.95), json!(7), json!(1)]]);
+    }
+
+    #[tokio::test]
+    async fn warning_lines_of_a_logged_command_become_job_warnings() {
+        let store = crate::jobs::JobStore::default();
+        let id = store.spawn("s", "lifemasst", |ctx| async move {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args(["-c", "echo '[warning] The map could not be made.'; echo '== Tree viewer'; echo '[warning]no space' >&2"]);
+            run_logged(&ctx, cmd, "LifeMASST").await?;
+            Ok(json!({}))
+        });
+        let mut view = store.view("s", &id).unwrap();
+        for _ in 0..500 {
+            if view.status != crate::jobs::Status::Running {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            view = store.view("s", &id).unwrap();
+        }
+        assert_eq!(view.status, crate::jobs::Status::Done);
+        assert_eq!(view.warnings, vec!["The map could not be made."]);
+        assert!(view.log.iter().any(|l| l == "== Tree viewer"));
     }
 
     fn raw_params(v: Value) -> RawSearchParams {

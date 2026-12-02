@@ -147,10 +147,12 @@ async function lifePage(main) {
     if (st.metadata) {
       results.append(h("h3", {}, "Merged Metadata"));
       makeTable(results, st.metadata, { name: "merged_metadata" });
-      results.append(msg("success", "Download an interactive LifeMASST plot below."));
-      results.append(st.empress_zip
-        ? h("a", { class: "btn", href: fileUrl("lifemasst/empress_results.zip"), download: "empress_results.zip" }, "📥 Download Empress Results")
-        : h("button", { disabled: true }, "📥 Download Empress Results"));
+    }
+    if (st.wikidata_matches) {
+      results.append(h("div", { class: "btn-row" },
+        h("a", { class: "btn", href: fileUrl("lifemasst/wikidata_matches.tsv"), download: "wikidata_matches.tsv" },
+          "📥 Download Wikidata organisms and references"),
+        h("span", { class: "small muted" }, "Every compound, organism and publication Wikidata reports for the molecules.")));
     }
   };
   showResults(status);

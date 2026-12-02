@@ -459,7 +459,7 @@ async fn lifemasst_status(Sess(_, s): Sess) -> ApiResult<Json<Value>> {
         prepared_from_structuremasst: files_exist && s.data.lifemasst_prepared_source.as_deref() == Some("structuremasst"),
         tree_heatmap: dir.join("tree_heatmap.html").exists(),
         metadata: workflows::read_tsv(&dir.join("merged_metadata.tsv")),
-        empress_zip: dir.join("empress_results.zip").exists(),
+        wikidata_matches: dir.join("wikidata_matches.tsv").exists(),
     };
     Ok(Json(serde_json::to_value(status)?))
 }

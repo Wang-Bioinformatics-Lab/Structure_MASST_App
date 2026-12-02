@@ -1,0 +1,2 @@
+query	name	type	searchtype	formula	allowed_elements	original_smiles	smiles	id
+CN1C=NC2=C1C(=O)N(C(=O)N2C)C	Input_query	smiles	exact	any	any	CN1C=NC2=C1C(=O)N(C(=O)N2C)C	CN1C=NC2=C1C(=O)N(C(=O)N2C)C	1

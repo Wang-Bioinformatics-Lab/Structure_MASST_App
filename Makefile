@@ -31,6 +31,6 @@ build:
 test:
 	cargo test
 
-# Run locally; needs the StructureMASST_env python (RDKit etc.) and nextflow on PATH
+# Run locally; needs the StructureMASST_env python (RDKit etc.)
 run-local: build
 	STRUCTUREMASST_PYTHON=$$(which python) PORT=5000 ./target/release/structure-masst

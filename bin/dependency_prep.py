@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import importlib.util
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -29,12 +28,6 @@ from typing import Callable
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LIFEMASST = PROJECT_ROOT / "external" / "LifeMASST"
 GEOMASST = PROJECT_ROOT / "external" / "GeoMASST"
-
-# Shared with the ordinary LifeMASST runs, so the conda environment built during
-# preparation is the one the searches then reuse. Both are overridable: the conda
-# cache alone runs to several GB, which does not belong on a small root volume.
-NF_WORK_DIR = Path(os.environ.get("NF_WORK_DIR") or PROJECT_ROOT / "work" / "work")
-NF_ENV_DIR = Path(os.environ.get("NF_CONDA_CACHE") or PROJECT_ROOT / "work" / "work_env")
 
 TOOLS = ("lifemasst", "geomasst")
 
@@ -94,27 +87,16 @@ def _lifemasst_status() -> dict:
 
 
 def _prepare_lifemasst(log: Log, force: bool = False) -> dict:
-    if not (LIFEMASST / "nf_workflow.nf").exists():
+    prepare = LIFEMASST / "data" / "prepare.py"
+    if not prepare.exists():
         raise PrepareError(
-            "The LifeMASST submodule is not checked out. Run "
+            "The LifeMASST submodule is not checked out (or is out of date). Run "
             "`git submodule update --init --recursive` first."
         )
 
-    NF_WORK_DIR.mkdir(parents=True, exist_ok=True)
-    NF_ENV_DIR.mkdir(parents=True, exist_ok=True)
-    cfg = NF_WORK_DIR.parent / "nf_prepare.config"
-    cfg.write_text(
-        f'workDir = "{NF_WORK_DIR}"\n'
-        f'conda {{\n'
-        f'    enabled = true\n'
-        f'    cacheDir = "{NF_ENV_DIR}"\n'
-        f'}}\n'
-    )
-
-    # -resume so a retry after a network hiccup or a half-built conda env picks
-    # up where it stopped instead of refetching everything
-    cmd = ["nextflow", "run", str(LIFEMASST / "nf_workflow.nf"),
-           "-entry", "prepare", "-c", str(cfg), "-resume"]
+    # LifeMASST's own preparation (external/LifeMASST/data/prepare.py), in this
+    # Python environment: it fetches only what is missing
+    cmd = [sys.executable, "-u", str(prepare)] + (["--force"] if force else [])
 
     env = os.environ.copy()
     # get_data.py reads ReDU straight out of the sqlite. Pass on whatever the app
@@ -128,13 +110,6 @@ def _prepare_lifemasst(log: Log, force: bool = False) -> dict:
         except Exception:
             pass
 
-    if shutil.which("nextflow") is None:
-        raise PrepareError(
-            "nextflow is not on PATH, and LifeMASST's preparation runs through it. "
-            "Install it, or run the steps by hand - see "
-            "external/LifeMASST/data/README.md."
-        )
-
     log(f"$ {' '.join(cmd)}")
     proc = subprocess.Popen(cmd, cwd=str(LIFEMASST), env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -143,7 +118,7 @@ def _prepare_lifemasst(log: Log, force: bool = False) -> dict:
         log(line.rstrip("\n"))
     if proc.wait() != 0:
         raise PrepareError(
-            f"LifeMASST preparation failed (nextflow exit {proc.returncode}). "
+            f"LifeMASST preparation failed (exit {proc.returncode}). "
             "The log above says which step."
         )
     return _lifemasst_status()

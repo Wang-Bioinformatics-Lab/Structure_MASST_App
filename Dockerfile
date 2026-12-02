@@ -10,7 +10,7 @@ COPY src ./src
 COPY tests ./tests
 RUN cargo build --release --locked
 
-# ---- runtime: Python compute env (RDKit, pandas, nextflow) + server binary ----
+# ---- runtime: Python compute env (RDKit, pandas, LifeMASST's packages) + server binary ----
 FROM ubuntu:22.04
 MAINTAINER Mingxun Wang "mwang87@gmail.com"
 

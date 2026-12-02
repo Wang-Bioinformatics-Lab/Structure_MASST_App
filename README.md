@@ -21,13 +21,13 @@ worker did, so Redis and the separate worker container are no longer needed.
 
 Pages: `/` (StructureMASST), `/domainmasst`, `/geomasst`, `/lifemasst`.
 
-Environment: `PORT` (5000), `STRUCTUREMASST_PYTHON` / `STRUCTUREMASST_NEXTFLOW`
-(the conda env's binaries), `SESSION_DIR`, `WORKER_PROCESSES` (4),
-`PRELOAD_REDU` (1), `SMARTS_API_KEY` (or `keys.env`), plus `PATH_TO_SQLITE`,
-`LIFEMASST_SCRATCH`, `NF_WORK_DIR`, `NF_CONDA_CACHE` below.
+Environment: `PORT` (5000), `STRUCTUREMASST_PYTHON` (the conda env's python),
+`SESSION_DIR`, `WORKER_PROCESSES` (4), `PRELOAD_REDU` (1), `SMARTS_API_KEY` (or
+`keys.env`), plus `PATH_TO_SQLITE` and `LIFEMASST_SCRATCH` below.
 
 Development: `make ketcher` (download the structure editor), `make test`,
-`make run-local` (with `StructureMASST_env` active).
+`make run-local` (with `StructureMASST_env` active). After `requirements.yml`
+changes, update the environment: `mamba env update -n StructureMASST_env -f requirements.yml`.
 
 ### Reference data for LifeMASST and GeoMASST
 
@@ -41,8 +41,11 @@ What that involves differs between the two:
 - **GeoMASST** downloads nothing. Its basemap assets are committed to its
   repository, so preparing it only verifies them.
 - **LifeMASST** already ships every tree it offers, so nothing downloads those
-  either. It does fetch the ReDU, Wikidata lineage, Empress community and plant
-  distribution tables - about 160 MB in total, once.
+  either. It does fetch the ReDU organism, Wikidata lineage and plant
+  distribution tables, and Wikidata's compound-organism-reference statements
+  (about 210 MB downloaded, 20 MB stored, plus a 30 MB structure search index built
+  from it) - a few minutes, once. LifeMASST runs then look molecules up in that
+  copy instead of querying Wikidata.
 
 FASSTrecords is deliberately not covered: that database is installed by hand.
 
@@ -63,7 +66,6 @@ Two environment variables matter for a local (non-docker) checkout:
 |---|---|
 | `PATH_TO_SQLITE` | where `masst_records.sqlite` actually is |
 | `LIFEMASST_SCRATCH` | somewhere off the repo volume for bulky intermediates (the WCVP tables are ~500 MB of CSV, read once) |
-| `NF_WORK_DIR`, `NF_CONDA_CACHE` | move the Nextflow work directory and conda cache (several GB) off a small root volume |
 
 `external/LifeMASST/data/README.md` documents exactly what ships in git versus
 what is fetched, and why.

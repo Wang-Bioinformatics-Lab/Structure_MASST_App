@@ -280,7 +280,7 @@ def op_lifemasst_setup(args):
 
 
 def op_dedup_molecules(args):
-    """Deduplicate the LifeMASST molecule file by name (before Nextflow)."""
+    """Deduplicate the LifeMASST molecule file by name (before the LifeMASST run)."""
     import pandas as pd
     df = pd.read_csv(args["in_path"], sep="\t")
     df.drop_duplicates(subset=["name"]).to_csv(args["out_path"], sep="\t", index=False)

@@ -39,7 +39,6 @@ frame-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; f
 pub struct Config {
     pub root: PathBuf,
     pub python: String,
-    pub nextflow: String,
     pub host: String,
     pub port: u16,
     pub session_dir: PathBuf,
@@ -55,7 +54,6 @@ impl Config {
         let _ = dotenvy::from_path(root.join("keys.env"));
         Config {
             python: std::env::var("STRUCTUREMASST_PYTHON").unwrap_or_else(|_| "python".into()),
-            nextflow: std::env::var("STRUCTUREMASST_NEXTFLOW").unwrap_or_else(|_| "nextflow".into()),
             host: std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".into()),
             port: std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(5000),
             session_dir: std::env::var("SESSION_DIR").map(PathBuf::from).unwrap_or_else(|_| root.join("sessionoutput")),
