@@ -141,6 +141,10 @@ async fn main() -> anyhow::Result<()> {
         .route_service("/geomasst", page("geomasst.html"))
         .route_service("/logo.png", get_service(ServeFile::new(state.cfg.root.join("logo.png"))))
         .nest_service("/static", ServeDir::new(&static_dir))
+        // Pages and scripts: the browser asks every time whether its copy is still
+        // current (a cheap 304 when it is), so an update reaches everybody at once
+        // instead of after hours of heuristic caching. API responses set their own.
+        .layer(SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")))
         .layer(SetResponseHeaderLayer::if_not_present(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
         .layer(SetResponseHeaderLayer::if_not_present(header::REFERRER_POLICY, HeaderValue::from_static("strict-origin-when-cross-origin")))
         .layer(CompressionLayer::new())
