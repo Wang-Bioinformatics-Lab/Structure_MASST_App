@@ -9,9 +9,24 @@ pub const MAX_QUERY_LEN: usize = 2000;
 /// Longest name (PubChem search text, batch names).
 pub const MAX_NAME_LEN: usize = 200;
 
-/// Upper bound on queries in one batch file (override with MAX_BATCH_QUERIES).
+/// Upper bound on queries in one batch file - molecules or spectra, CSV rows or
+/// MGF spectra alike (override with MAX_BATCH_QUERIES, e.g. for a local install).
 pub fn max_batch() -> usize {
-    std::env::var("MAX_BATCH_QUERIES").ok().and_then(|v| v.parse().ok()).unwrap_or(500)
+    std::env::var("MAX_BATCH_QUERIES").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(100)
+}
+
+/// Largest batch file in MB (override with MAX_BATCH_MB). 100 spectra take a few
+/// MB even with many peaks; whole-run MGF exports are far larger.
+pub fn max_batch_mb() -> usize {
+    std::env::var("MAX_BATCH_MB").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(10)
+}
+
+pub fn batch_file_size(bytes: usize) -> Result<()> {
+    let limit = max_batch_mb();
+    if bytes > limit * 1024 * 1024 {
+        bail!("The batch file is {:.1} MB; the limit is {limit} MB.", bytes as f64 / 1024.0 / 1024.0);
+    }
+    Ok(())
 }
 
 fn no_control(s: &str, what: &str) -> Result<()> {
@@ -79,6 +94,14 @@ pub fn one_of(s: &str, allowed: &[&str], what: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_limits() {
+        assert_eq!((max_batch(), max_batch_mb()), (100, 10));
+        assert!(batch_file_size(10 * 1024 * 1024).is_ok());
+        let err = batch_file_size(10 * 1024 * 1024 + 1).unwrap_err().to_string();
+        assert_eq!(err, "The batch file is 10.0 MB; the limit is 10 MB.");
+    }
 
     #[test]
     fn rejects_injection_shaped_input() {

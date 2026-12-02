@@ -23,7 +23,9 @@ Pages: `/` (StructureMASST), `/domainmasst`, `/geomasst`, `/lifemasst`.
 
 Environment: `PORT` (5000), `STRUCTUREMASST_PYTHON` (the conda env's python),
 `SESSION_DIR`, `WORKER_PROCESSES` (4), `PRELOAD_REDU` (1), `SMARTS_API_KEY` (or
-`keys.env`), plus `PATH_TO_SQLITE` and `LIFEMASST_SCRATCH` below.
+`keys.env`), `MAX_BATCH_QUERIES` (100) and `MAX_BATCH_MB` (10) - the most
+molecules or spectra, and MB, a batch file (CSV or MGF) may have - plus
+`PATH_TO_SQLITE` and `LIFEMASST_SCRATCH` below.
 
 Development: `make ketcher` (download the structure editor), `make test`,
 `make run-local` (with `StructureMASST_env` active). After `requirements.yml`

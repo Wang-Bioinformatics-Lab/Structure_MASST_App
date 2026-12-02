@@ -26,6 +26,13 @@ const SearchUI = (() => {
     return norm(a) === norm(b);
   }
 
+  // what a batch file may hold (GET /api/limits); the server checks it again
+  let limitsPromise = null;
+  function limits() {
+    if (!limitsPromise) limitsPromise = api("/api/limits").catch(() => ({ batch_queries: 100, batch_mb: 10 }));
+    return limitsPromise;
+  }
+
   let classesPromise = null;
   function classes() {
     if (!classesPromise) classesPromise = api("/api/classes").then((r) => r.classes || []).catch(() => []);
@@ -106,19 +113,32 @@ const SearchUI = (() => {
       const usiInput = h("input", { type: "text", id: id("usi"), placeholder: "mzspec:...", autocomplete: "off", spellcheck: "false" });
       const fileInput = h("input", { type: "file", accept: this.opts.mgf ? ".csv,.mgf,text/csv" : ".csv,text/csv" });
       const fileName = h("div", { class: "small muted", style: "margin-top:0.4rem" });
+      const limitText = h("span");
+      limits().then((l) => {
+        limitText.textContent = ` Up to ${l.batch_queries} ${this.opts.mgf ? "molecules or spectra" : "molecules"} and ${l.batch_mb} MB per file; for more, reach out to us to run it locally.`;
+      });
       const pop = h("div", { class: this.opts.batchBelowName ? "popover-body left hidden" : "popover-body hidden" },
         h("p", { class: "small", style: "margin-top:0" }, this.opts.mgf
-          ? "Drop a CSV (name + query/smiles columns) or MGF file for batch search. We recommend staying below 100 molecules/spectra or reach out to us to run locally."
-          : "Drop CSV file for batch search (query/name or smiles/name)."),
+          ? "Drop a CSV (name + query/smiles columns) or MGF file for batch search."
+          : "Drop CSV file for batch search (query/name or smiles/name).", limitText),
         fileInput,
         h("div", { class: "btn-row" }, h("button", { type: "button", onclick: () => { this.file = null; fileInput.value = ""; fileName.textContent = ""; } }, "Remove file")));
       const batch = h("div", { style: this.opts.batchBelowName ? "margin-top:0.8rem" : "" },
         h("div", { class: "popover" }, h("button", { type: "button", onclick: () => pop.classList.toggle("hidden") }, "⬆ Add batch file"), pop),
         fileName);
       document.addEventListener("click", (e) => { if (!e.target.closest(".popover")) pop.classList.add("hidden"); });
-      fileInput.addEventListener("change", () => {
-        this.file = fileInput.files[0] || null;
-        fileName.textContent = this.file ? `Batch file: ${this.file.name}` : "";
+      fileInput.addEventListener("change", async () => {
+        const file = fileInput.files[0] || null;
+        const l = await limits();
+        if (file && file.size > l.batch_mb * 1024 * 1024) {
+          // refused here, before it is uploaded
+          this.file = null;
+          fileInput.value = "";
+          fileName.replaceChildren(msg("error", `${file.name} is ${(file.size / 1024 / 1024).toFixed(1)} MB; batch files can be at most ${l.batch_mb} MB.`));
+          return;
+        }
+        this.file = file;
+        fileName.replaceChildren(this.file ? `Batch file: ${this.file.name}` : "");
         if (this.file) pop.classList.add("hidden"); // do not leave it covering the search button
       });
 

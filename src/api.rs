@@ -67,12 +67,18 @@ impl FromRequestParts<Arc<AppState>> for Sess {
     }
 }
 
-/// Largest batch file accepted (CSV / MGF). Other requests keep axum's 2 MB default.
-const UPLOAD_LIMIT: usize = 25 * 1024 * 1024;
+/// Requests that may carry a batch file (CSV / MGF): the file limit plus room for
+/// the form fields. Other requests keep axum's 2 MB default.
+fn upload_limit() -> usize {
+    validate::max_batch_mb() * 1024 * 1024 + 1024 * 1024
+}
 
 pub fn router() -> Router<Arc<AppState>> {
+    let upload_limit = upload_limit();
     Router::new()
         .route("/api/health", get(|| async { Json(json!({"ok": true})) }))
+        // what the batch file may hold, so the page can say so and check the size first
+        .route("/api/limits", get(|| async { Json(json!({"batch_queries": validate::max_batch(), "batch_mb": validate::max_batch_mb()})) }))
         .route("/api/session", post(new_session))
         .route("/api/state", get(state))
         .route("/api/classes", get(classes))
@@ -80,7 +86,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/pubchem/resolve", get(pubchem_resolve))
         .route("/api/preview", post(preview))
         .route("/api/render", get(render))
-        .route("/api/search/library", post(search_library).layer(axum::extract::DefaultBodyLimit::max(UPLOAD_LIMIT)))
+        .route("/api/search/library", post(search_library).layer(axum::extract::DefaultBodyLimit::max(upload_limit)))
         .route("/api/jobs/{id}", get(job))
         .route("/api/library/molecules", post(library_molecules))
         .route("/api/library/spectra", post(library_spectra))
@@ -94,8 +100,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/prep/{tool}", get(prep_status).post(prep_run))
         .route("/api/lifemasst/setup", post(lifemasst_setup))
         .route("/api/lifemasst/status", get(lifemasst_status))
-        .route("/api/lifemasst/run", post(lifemasst_run).layer(axum::extract::DefaultBodyLimit::max(UPLOAD_LIMIT)))
-        .route("/api/geomasst", post(geomasst).layer(axum::extract::DefaultBodyLimit::max(UPLOAD_LIMIT)))
+        .route("/api/lifemasst/run", post(lifemasst_run).layer(axum::extract::DefaultBodyLimit::max(upload_limit)))
+        .route("/api/geomasst", post(geomasst).layer(axum::extract::DefaultBodyLimit::max(upload_limit)))
         .route("/api/files/{*path}", get(session_file))
         // The session travels in a header, so one address (e.g. /api/state) answers
         // differently per session: the browser must not keep these answers, or Back
@@ -250,7 +256,7 @@ async fn render(State(app): State<Arc<AppState>>, Query(q): Query<RenderQ>) -> R
 
 fn multipart_error(e: axum::extract::multipart::MultipartError) -> ApiError {
     if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        ApiError(StatusCode::PAYLOAD_TOO_LARGE, format!("The file is too large (max {} MB).", UPLOAD_LIMIT / 1024 / 1024))
+        ApiError(StatusCode::PAYLOAD_TOO_LARGE, format!("The batch file is too large; the limit is {} MB.", validate::max_batch_mb()))
     } else {
         ApiError::bad(e.body_text())
     }
@@ -264,6 +270,7 @@ async fn read_multipart<T: DeserializeOwned>(mut mp: Multipart, field: &str) -> 
         if name == "file" {
             let filename = f.file_name().unwrap_or("upload.csv").to_string();
             let bytes = f.bytes().await.map_err(multipart_error)?;
+            validate::batch_file_size(bytes.len()).map_err(|e| ApiError(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()))?;
             if !bytes.is_empty() {
                 upload = Some(Upload { filename, bytes: bytes.to_vec() });
             }
