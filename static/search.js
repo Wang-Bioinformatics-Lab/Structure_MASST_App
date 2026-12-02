@@ -363,6 +363,18 @@ const SearchUI = (() => {
   // -------------------------------------------------------------------------
   const LAST_ITERATION = "09/2025";
   const MOD_CONDITIONS = ["Raw file", "ATTRIBUTE_DatasetAccession", "NCBITaxonomy"];
+  // What FASST can score matches by; `column` is the results column it fills and
+  // the name of the minimum. FASSTrecords holds cosine scores only.
+  const SCORES = {
+    cosine: { label: "Cosine", column: "Cosine", help: "GNPS cosine; modified cosine in modification searches." },
+    entropy: { label: "Spectral entropy", column: "Entropy", help: "Spectral entropy similarity (Li et al. 2021)." },
+    reverse_cosine: { label: "Reverse cosine", column: "Reverse Cosine",
+      help: "Cosine that ignores the peaks of one spectrum which have no match in the other." },
+  };
+  const REVERSE_SIDES = {
+    index: ["Raw data spectrum", "Peaks of the raw data spectrum without a match in the query are ignored, e.g. co-isolated ions."],
+    query: ["Query spectrum", "Peaks of the query spectrum without a match in the raw data spectrum are ignored."],
+  };
 
   class RawOptions {
     constructor(container, prefix, opts = {}) {
@@ -372,6 +384,7 @@ const SearchUI = (() => {
         mode: "FASSTrecords", minCos: 0.7, minPeaks: 5, minRank: 0, precTol: "0.02", fragTol: "0.02",
         modSearch: false, elimination: true, addition: true, analoguesSameDataset: false,
         modFormula: "", modMass: "", subsetMod: false, modCondition: "Raw file",
+        score: "cosine", reverse: "index",
       };
       this.st = loadState(this.key, defaults);
       const p = SMA.linkParams("raw");
@@ -388,6 +401,8 @@ const SearchUI = (() => {
           analoguesSameDataset: flag("analogues", false), modFormula: p.modformula || "", modMass: p.modmass || "",
           subsetMod: MOD_CONDITIONS.includes(p.modcondition),
           modCondition: MOD_CONDITIONS.includes(p.modcondition) ? p.modcondition : defaults.modCondition,
+          score: SCORES[p.score] ? p.score : defaults.score,
+          reverse: REVERSE_SIDES[p.reverse] ? p.reverse : defaults.reverse,
         });
         saveState(this.key, this.st);
       }
@@ -400,7 +415,12 @@ const SearchUI = (() => {
     urlParams() {
       const s = this.st;
       const mode = this.mode();
-      const out = { mode, cosine: s.minCos, peaks: s.minPeaks, rank: Number(s.minRank) ? s.minRank : "" };
+      const out = { mode };
+      if (mode === "FASST" && s.score !== "cosine") {
+        out.score = s.score;
+        if (s.score === "reverse_cosine") out.reverse = s.reverse;
+      }
+      Object.assign(out, { cosine: s.minCos, peaks: s.minPeaks, rank: Number(s.minRank) ? s.minRank : "" });
       if (mode === "FASST") {
         Object.assign(out, { prectol: s.precTol, fragtol: s.fragTol });
         if (s.modSearch) {
@@ -420,6 +440,9 @@ const SearchUI = (() => {
       const [minCosAllowed, minPeaksAllowed] = mode === "FASST" ? [0.3, 1] : [0.7, 3];
       this.st.minCos = Math.min(1, Math.max(minCosAllowed, Number(this.st.minCos) || 0.7));
       this.st.minPeaks = Math.max(minPeaksAllowed, parseInt(this.st.minPeaks, 10) || 5);
+      if (!SCORES[this.st.score]) this.st.score = "cosine";
+      if (!REVERSE_SIDES[this.st.reverse]) this.st.reverse = "index";
+      const score = mode === "FASST" ? this.st.score : "cosine";
       const save = () => saveState(this.key, this.st);
       const set = (k) => (e) => { this.st[k] = e.target.type === "checkbox" ? e.target.checked : e.target.value; save(); };
       const rerender = (k) => (e) => { set(k)(e); this.render(); };
@@ -433,16 +456,31 @@ const SearchUI = (() => {
       if (this.opts.cards) {
         root.append(h("div", { class: "row" },
           h("div", { class: "col card", html: `<h4><strong>FASSTrecords</strong></h4><p>This generally takes less than 1 minute even for hundreds of spectra as it relies on precomputed annotations, and is therefore especially recommended for large numbers of spectra or molecules expected in large numbers of samples.<br/>Last iteration: <strong>${LAST_ITERATION}</strong>.</p>` }),
-          h("div", { class: "col card orange", html: `<h4><strong>FASST</strong></h4><p>Can be slow especially for molecules expected to be present in many datasets or large numbers of spectra. Searches can take several minutes and even fail depending on current traffic.<br/>Allows the discovery of unknown chemical analogues through modification search.<br/>Always up to date with the latest raw data indexed at <a href="https://fasst.gnps2.org/" target="_blank" style="color:#e76f51;">fasst.gnps2.org</a>.</p>` })));
+          h("div", { class: "col card orange", html: `<h4><strong>FASST</strong></h4><p>Can be slow especially for molecules expected to be present in many datasets or large numbers of spectra. Searches can take several minutes and even fail depending on current traffic.<br/>Allows the discovery of unknown chemical analogues through modification search, and scoring by cosine, spectral entropy or reverse cosine.<br/>Always up to date with the latest raw data indexed at <a href="https://fasst.gnps2.org/" target="_blank" style="color:#e76f51;">fasst.gnps2.org</a>.</p>` })));
       }
 
       const num = (label, key, attrs) => h("div", { class: "col" }, h("label", { class: "field" }, label),
         h("input", Object.assign({ type: "number", value: this.st[key], onchange: set(key) }, attrs)));
-      root.append(h("div", { class: "row" },
-        num("Minimum Cosine", "minCos", { min: minCosAllowed, max: 1, step: 0.01 }),
+      const help = (t) => h("span", { class: "help", title: t }, " ⓘ");
+      const pick = (label, key, options, helpText) => h("div", {},
+        h("label", { class: "field" }, label, help(helpText)),
+        h("select", { onchange: rerender(key) },
+          Object.entries(options).map(([v, text]) => h("option", { value: v, selected: this.st[key] === v }, text))));
+      let scoreCol = h("div", { class: "col" });
+      if (mode === "FASST") {
+        scoreCol = h("div", { class: "col" }, pick("Score", "score",
+          Object.fromEntries(Object.entries(SCORES).map(([v, s]) => [v, s.label])), SCORES[score].help));
+        if (score === "reverse_cosine") {
+          scoreCol.append(h("div", { style: "margin-top:0.5rem" }, pick("Ignore unmatched peaks of", "reverse",
+            Object.fromEntries(Object.entries(REVERSE_SIDES).map(([v, [text]]) => [v, text])), REVERSE_SIDES[this.st.reverse][1])));
+        }
+      }
+      const minimums = [
+        num(`Minimum ${SCORES[score].column}`, "minCos", { min: minCosAllowed, max: 1, step: 0.01 }),
         num("Minimum Matching Peaks", "minPeaks", { min: minPeaksAllowed, step: 1 }),
         num("Minimum Annotation Rank (0 disables)", "minRank", { min: 0, max: 10, step: 1 }),
-        h("div", { class: "col" })));
+      ];
+      root.append(mode === "FASST" ? h("div", { class: "row" }, scoreCol, ...minimums) : h("div", { class: "row" }, ...minimums, scoreCol));
 
       if (mode === "FASST") {
         const text = (label, key, ph) => h("div", {}, h("label", { class: "field" }, label),
@@ -480,6 +518,7 @@ const SearchUI = (() => {
       const mod = mode === "FASST" && this.st.modSearch;
       return {
         mode, min_cosine: Number(this.st.minCos), min_peaks: parseInt(this.st.minPeaks, 10), min_rank: parseInt(this.st.minRank, 10) || 0,
+        score: mode === "FASST" ? this.st.score : "cosine", reverse: this.st.reverse,
         prec_tol: this.st.precTol, frag_tol: this.st.fragTol,
         modification_search: mod, elimination: this.st.elimination, addition: this.st.addition,
         modification_formula: this.st.modFormula, modification_mass: this.st.modMass,

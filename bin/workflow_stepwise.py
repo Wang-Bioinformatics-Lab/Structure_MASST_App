@@ -1,7 +1,8 @@
 import pandas as pd 
 from bin.match_smiles import fetch_and_match_smiles, detect_smiles_or_smarts
 from bin.match_smiles import detect_smiles_or_smarts
-from bin.run_fasst import query_fasst_usi
+from bin.run_fasst import query_fasst_usi, search_v2
+from bin.scores import check_score, score_column
 from bin.run_masstRecords_queries import _get_fetcher
 import argparse
 from collections import defaultdict, deque
@@ -58,7 +59,112 @@ def make_library_usi(lib_id):
         return "mzspec:GNPS:GNPS-LIBRARY:accession:{}".format(lib_id)
     else:
         return "mzspec:MASSBANK::accession:{}".format(lib_id)
-   
+
+
+def _fasst_query(sid):
+    """What FASST is asked to search for a library spectrum id. The GNPS USI
+    resolver no longer resolves MassBank USIs, which FASST needs to fetch the
+    query spectrum, so MassBank spectra are sent by their peaks."""
+    mb = massbank_spectrum(sid) if accession_of(sid) else None
+    if mb is not None:
+        return {"spectrum": {"precursor_mz": mb["precursor_mz"], "peaks": mb["peaks"]}}
+    return {"usi": _as_usi(sid)}
+
+
+def _compat_search(queries, database, analog, precursor_mz_tol, fragment_mz_tol, min_cos,
+                   matching_peaks, modimass, elimination, addition, output_folder, failures):
+    """FASST's production-compatible API, which scores by cosine only: up to 50
+    searches are submitted at a time, then each is collected once; one whose token
+    went stale before its turn is requested again."""
+    TTL_SEC = 60*5-15                 # token freshness time (seconds)
+    MAX_BATCH_REQUESTS = 50           # max new requests per batch
+
+    submit_kw = dict(host=FASST_API_SERVER_URL, analog=analog, lower_delta=170, upper_delta=170,
+                     precursor_mz_tol=precursor_mz_tol, fragment_mz_tol=fragment_mz_tol,
+                     min_cos=min_cos, blocking=False)
+    query_of = dict(queries)
+    all_ids = list(query_of)
+    to_request = deque(all_ids)
+
+    in_flight = {}   # sid -> {"token": str, "submitted_at": float}
+    done = set()
+    responses = []
+
+    while len(done) < len(all_ids):
+        # 1) request up to MAX_BATCH_REQUESTS in one block
+        n_submit = min(MAX_BATCH_REQUESTS, len(to_request))
+        for _ in range(n_submit):
+            sid = to_request.popleft()
+            if sid in done:
+                continue
+            query = query_of[sid]
+            print("submitted", query.get("usi") or sid)
+            if "spectrum" in query:
+                spec = query["spectrum"]
+                token = submit_with_rate_limit(fasst.query_fasst_api_peaks,
+                    spec["precursor_mz"], spec["peaks"], database, **submit_kw)
+            else:
+                token = submit_with_rate_limit(fasst.query_fasst_api_usi,
+                    query["usi"], database, **submit_kw)
+            in_flight[sid] = {"token": token, "submitted_at": time.time()}
+
+        # 2) attempt to collect EACH in-flight EXACTLY ONCE
+        for sid, rec in list(in_flight.items()):
+            token = rec["token"]
+            age = time.time() - rec["submitted_at"]
+
+            # if token expired before collection attempt -> do NOT collect; re-request next batch
+            if age >= TTL_SEC:
+                to_request.appendleft(sid)   # prioritize next batch
+                del in_flight[sid]
+                continue
+
+            # single collection attempt (it waits for the task to finish)
+            errors = []
+            df = query_fasst_usi(
+                token,
+                sid,
+                precursor_mz_tol=precursor_mz_tol,
+                analog=analog,
+                matching_peaks=matching_peaks,
+                modimass=modimass,
+                elimination=elimination,
+                addition=addition,
+                log_output=output_folder,
+                host=FASST_API_SERVER_URL,
+                errors=errors,
+            )
+            print(f"Returned {len(df)} rows for SID {sid}")
+            if errors:
+                # a failed query is not "no matches": report it
+                if failures is not None:
+                    failures.append({"spectrum": sid, "error": errors[-1]})
+            elif not df.empty:
+                responses.append(df)
+
+            # remove from in_flight in all cases (never collect twice for same token)
+            done.add(sid)
+            del in_flight[sid]
+    return responses
+
+
+def _search_fasst(queries, database, analog, precursor_mz_tol, fragment_mz_tol, min_cos,
+                  matching_peaks, modimass, elimination, addition, output_folder, failures,
+                  score="cosine", reverse="index"):
+    """The hit tables of (query id, query) pairs. Cosine goes through FASST's
+    compat API as it always has; spectral entropy and reverse cosine only exist in
+    its v2 API (bin/run_fasst.search_v2), where `min_cos` is the minimum of that score."""
+    check_score(score, reverse)
+    if score == "cosine":
+        return _compat_search(queries, database, analog, precursor_mz_tol, fragment_mz_tol, min_cos,
+                              matching_peaks, modimass, elimination, addition, output_folder, failures)
+    return search_v2(queries, database, score=score, reverse=reverse, analog=analog,
+                     precursor_mz_tol=precursor_mz_tol, fragment_mz_tol=fragment_mz_tol,
+                     min_score=min_cos, matching_peaks=matching_peaks, modimass=modimass,
+                     elimination=elimination, addition=addition, host=FASST_API_SERVER_URL,
+                     failures=failures)
+
+
 def retrieve_raw_data_matches(
     library_subset: pd.DataFrame,
     analog: bool = False,
@@ -77,6 +183,8 @@ def retrieve_raw_data_matches(
     timeout: int = 10,
     output_folder: str | None = None,
     failures: list | None = None,
+    score: str = "cosine",
+    reverse: str = "index",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     Query FASST for each spectrum in library_subset and optionally merge ReDU metadata.
@@ -84,6 +192,8 @@ def retrieve_raw_data_matches(
     MassBank library spectra are sent by their peaks (see bin/massbank_spectra.py).
     Spectra FASST could not search are appended to `failures` as
     {"spectrum": id, "error": message}, when a list is given.
+    `score` (cosine, entropy or reverse_cosine) is what FASST scores matches by;
+    the results carry it in the column FASST names after it (bin/scores.py).
 
     Args:
         library_subset: DataFrame with a 'query_spectrum_id' column.
@@ -91,10 +201,13 @@ def retrieve_raw_data_matches(
         database: FASST database name.
         precursor_mz_tol: Precursor m/z tolerance.
         fragment_mz_tol: Fragment m/z tolerance.
-        min_cos: Minimum cosine score.
+        min_cos: Minimum score (of the chosen `score`).
         matching_peaks: Minimum number of matching peaks.
         cache: Cache policy.
         output_folder: Folder to save output files.
+        score: cosine, entropy or reverse_cosine.
+        reverse: reverse_cosine only - the side whose unmatched peaks are ignored:
+            "index" (the raw data spectrum) or "query".
     Returns:
         raw_matches: concatenated FASST responses with 'spectrum_id' column.
         redu_enriched: raw_matches merged with redu_df (empty if redu_df is None/empty).
@@ -123,94 +236,12 @@ def retrieve_raw_data_matches(
    
 
 
-    TTL_SEC = 60*5-15                 # token freshness time (seconds)
-    MAX_BATCH_REQUESTS = 50           # max new requests per batch
-
-    # 0) build queue of all IDs to request
+    # 0) what FASST searches for each spectrum id, then the searches themselves
     all_ids = library_subset["query_spectrum_id"].astype(str).tolist()
-    to_request = deque(all_ids)
-
-    in_flight = {}   # sid -> {"token": str, "submitted_at": float}
-    done = set()
-    responses = []
-
-    while len(done) < len(all_ids):
-        # 1) request up to MAX_BATCH_REQUESTS in one block
-        n_submit = min(MAX_BATCH_REQUESTS, len(to_request))
-        for _ in range(n_submit):
-            sid = to_request.popleft()
-            if sid in done:
-                continue
-            usi_full = _as_usi(sid)
-            print("submitted", usi_full)
-
-            # The GNPS USI resolver no longer resolves MassBank USIs, which FASST
-            # needs to fetch the query spectrum: send MassBank spectra by peaks.
-            mb = massbank_spectrum(sid) if accession_of(sid) else None
-            if mb is not None:
-                token = submit_with_rate_limit(fasst.query_fasst_api_peaks,
-                    mb["precursor_mz"], mb["peaks"], database,
-                    host=FASST_API_SERVER_URL,
-                    analog=analog,
-                    lower_delta=170, upper_delta=170,
-                    precursor_mz_tol=precursor_mz_tol,
-                    fragment_mz_tol=fragment_mz_tol,
-                    min_cos=min_cos,
-                    blocking=False
-                )
-            else:
-                token = submit_with_rate_limit(fasst.query_fasst_api_usi,
-                    usi_full, database,
-                    host=FASST_API_SERVER_URL,
-                    analog=analog,
-                    lower_delta=170, upper_delta=170,
-                    precursor_mz_tol=precursor_mz_tol,
-                    fragment_mz_tol=fragment_mz_tol,
-                    min_cos=min_cos,
-                    #cache=cache,
-                    blocking=False
-                )
-
-            in_flight[sid] = {"token": token, "submitted_at": time.time()}
-
-        # 2) attempt to collect EACH in-flight EXACTLY ONCE
-        for sid, rec in list(in_flight.items()):
-            token = rec["token"]
-            age = time.time() - rec["submitted_at"]
-
-            # if token expired before collection attempt -> do NOT collect; re-request next batch
-            if age >= TTL_SEC:
-                to_request.appendleft(sid)   # prioritize next batch
-                del in_flight[sid]
-                continue
-            
-            # print(f"Attempting to collect SID {sid} with token {token} (age {age:.1f}s)")
-            # single collection attempt (it waits for the task to finish)
-            errors = []
-            df = query_fasst_usi(
-                token,
-                sid,
-                precursor_mz_tol=precursor_mz_tol,
-                analog=analog,
-                matching_peaks=matching_peaks,
-                modimass=modimass,
-                elimination=elimination,
-                addition=addition,
-                log_output=output_folder,
-                host=FASST_API_SERVER_URL,
-                errors=errors,
-            )
-            print(f"Returned {len(df)} rows for SID {sid}")
-            if errors:
-                # a failed query is not "no matches": report it
-                if failures is not None:
-                    failures.append({"spectrum": sid, "error": errors[-1]})
-            elif not df.empty:
-                responses.append(df)
-
-            # remove from in_flight in all cases (never collect twice for same token)
-            done.add(sid)
-            del in_flight[sid]
+    queries = [(sid, _fasst_query(sid)) for sid in dict.fromkeys(all_ids)]
+    responses = _search_fasst(queries, database, analog, precursor_mz_tol, fragment_mz_tol, min_cos,
+                              matching_peaks, modimass, elimination, addition, output_folder, failures,
+                              score=score, reverse=reverse)
 
     # 3) combine and return (keeps your original two-DF shape)
     if not responses:
@@ -453,7 +484,8 @@ def add_redu(
 
     Steps:
     1. Return early if no ReDU data is provided.
-    2. Make a local copy of raw_matches and sort by descending Cosine and Matching Peaks.
+    2. Make a local copy of raw_matches and sort by descending score (Cosine, Entropy
+       or Reverse Cosine, whichever FASST scored by) and Matching Peaks.
     3. If 'USI' exists, split it into 'mri' and 'scan_id' on ':scan:'.
     4. Deduplicate on 'mri', keeping the highest-scoring match.
     5. Rename redu_df.USIs to 'mri' if necessary.
@@ -481,7 +513,7 @@ def add_redu(
         df["mri"] = align_files_to_redu(df["mri"], redu_files)
 
     df = df.sort_values(
-        by=["Cosine", "Matching Peaks"], 
+        by=[score_column(df) or "Cosine", "Matching Peaks"],
         ascending=[False, False]
     )
 
@@ -554,10 +586,13 @@ def retrieve_raw_data_matches_from_peaks(
     timeout: int = 10,
     output_folder: str | None = None,
     failures: list | None = None,
+    score: str = "cosine",
+    reverse: str = "index",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     Like retrieve_raw_data_matches but submits spectra by peaks instead of USI.
     Spectra FASST could not search are appended to `failures`, when a list is given.
+    `score` and `reverse` as in retrieve_raw_data_matches.
 
     Args:
         spectra: list of dicts, each with keys:
@@ -582,70 +617,11 @@ def retrieve_raw_data_matches_from_peaks(
     redu_columns_list = [c for c in redu_columns_list if c not in columns_to_exclude]
     redu_df = get_redu_table_cached(fetch, redu_columns_list, sqlite_path)
 
-    TTL_SEC = 60 * 5 - 15
-    MAX_BATCH_REQUESTS = 50
-
-    spec_lookup = {s["spectrum_id"]: s for s in spectra}
-    all_ids = [s["spectrum_id"] for s in spectra]
-    to_request = deque(all_ids)
-    in_flight = {}
-    done = set()
-    responses = []
-
-    while len(done) < len(all_ids):
-        n_submit = min(MAX_BATCH_REQUESTS, len(to_request))
-        for _ in range(n_submit):
-            sid = to_request.popleft()
-            if sid in done:
-                continue
-            spec = spec_lookup[sid]
-            print(f"Submitting peaks query for spectrum {sid}")
-            token = submit_with_rate_limit(fasst.query_fasst_api_peaks,
-                spec["precursor_mz"],
-                spec["peaks"],
-                database,
-                host=FASST_API_SERVER_URL,
-                analog=analog,
-                lower_delta=170,
-                upper_delta=170,
-                precursor_mz_tol=precursor_mz_tol,
-                fragment_mz_tol=fragment_mz_tol,
-                min_cos=min_cos,
-                blocking=False,
-            )
-            in_flight[sid] = {"token": token, "submitted_at": time.time()}
-
-        for sid, rec in list(in_flight.items()):
-            token = rec["token"]
-            age = time.time() - rec["submitted_at"]
-
-            if age >= TTL_SEC:
-                to_request.appendleft(sid)
-                del in_flight[sid]
-                continue
-
-            errors = []
-            df = query_fasst_usi(
-                token,
-                sid,
-                precursor_mz_tol=precursor_mz_tol,
-                analog=analog,
-                matching_peaks=matching_peaks,
-                modimass=modimass,
-                elimination=elimination,
-                addition=addition,
-                log_output=output_folder,
-                errors=errors,
-            )
-            print(f"Returned {len(df)} rows for spectrum {sid}")
-            if errors:
-                if failures is not None:
-                    failures.append({"spectrum": sid, "error": errors[-1]})
-            elif not df.empty:
-                responses.append(df)
-
-            done.add(sid)
-            del in_flight[sid]
+    queries = [(s["spectrum_id"], {"spectrum": {"precursor_mz": s["precursor_mz"], "peaks": s["peaks"]}})
+               for s in spectra]
+    responses = _search_fasst(queries, database, analog, precursor_mz_tol, fragment_mz_tol, min_cos,
+                              matching_peaks, modimass, elimination, addition, output_folder, failures,
+                              score=score, reverse=reverse)
 
     if not responses:
         print("No raw data matches found.")

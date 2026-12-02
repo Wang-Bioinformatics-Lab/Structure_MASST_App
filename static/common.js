@@ -77,7 +77,7 @@ const SMA = (() => {
   const LINK_KEYS = {
     input: ["name", "smiles", "class", "usi"],
     lib: ["searchtype", "tanimoto", "formula", "elements"],
-    raw: ["mode", "cosine", "peaks", "rank", "prectol", "fragtol", "modsearch", "elimination", "addition",
+    raw: ["mode", "score", "reverse", "cosine", "peaks", "rank", "prectol", "fragtol", "modsearch", "elimination", "addition",
           "analogues", "modformula", "modmass", "modcondition"],
     page: ["source"], // GeoMASST: map this session's results or search from there
   };

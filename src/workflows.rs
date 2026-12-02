@@ -901,6 +901,62 @@ pub struct RawSearchParams {
     pub modification_condition: Option<String>,
     #[serde(default)]
     pub analogues_same_dataset: bool,
+    /// What FASST scores matches by (`SCORES`); FASSTrecords holds cosine only.
+    #[serde(default)]
+    pub score: Option<String>,
+    /// reverse_cosine only: whose unmatched peaks are ignored, "index" (the raw
+    /// data spectrum) or "query".
+    #[serde(default)]
+    pub reverse: Option<String>,
+}
+
+/// FASST's similarity scores and the result column each one fills.
+pub const SCORES: [(&str, &str); 3] = [("cosine", "Cosine"), ("entropy", "Entropy"), ("reverse_cosine", "Reverse Cosine")];
+
+impl RawSearchParams {
+    pub fn score(&self) -> &str {
+        self.score.as_deref().filter(|s| !s.is_empty()).unwrap_or("cosine")
+    }
+
+    pub fn reverse(&self) -> &str {
+        self.reverse.as_deref().filter(|s| !s.is_empty()).unwrap_or("index")
+    }
+
+    /// The name of the score, as the result column and the form call it.
+    fn score_label(&self) -> &'static str {
+        SCORES.iter().find(|(s, _)| *s == self.score()).map(|(_, c)| *c).unwrap_or("Cosine")
+    }
+
+    /// The checks that need no data: ranges, choices, and what each mode can do.
+    fn check(&self) -> Result<()> {
+        let (min_cos_allowed, min_peaks_allowed) = if self.mode == "FASST" { (0.3, 1) } else { (0.7, 3) };
+        validate::one_of(self.score(), &SCORES.map(|(s, _)| s), "score")?;
+        validate::one_of(self.reverse(), &["index", "query"], "reverse cosine side")?;
+        if self.mode != "FASST" && self.score() != "cosine" {
+            bail!("{} holds cosine scores only. Use FASST to score by {}.", self.mode, self.score_label().to_lowercase());
+        }
+        if self.min_cosine < min_cos_allowed - 1e-9 || self.min_cosine > 1.0 {
+            bail!("Minimum {} must be between {min_cos_allowed} and 1.0 for {}.", self.score_label(), self.mode);
+        }
+        if self.min_peaks < min_peaks_allowed {
+            bail!("Minimum Matching Peaks must be at least {min_peaks_allowed} for {}.", self.mode);
+        }
+        if let Some(c) = &self.modification_condition {
+            validate::one_of(c, &["Raw file", "ATTRIBUTE_DatasetAccession", "NCBITaxonomy"], "modification condition")?;
+        }
+        if let Some(f) = &self.modification_formula {
+            validate::formula_like(f.trim(), "Modification formula")?;
+        }
+        if self.min_rank < 0 || self.min_rank > 10 {
+            bail!("Minimum Annotation Rank must be between 0 and 10.");
+        }
+        Ok(())
+    }
+}
+
+/// The score column of a results table (FASST names it after the score).
+pub fn score_column(t: &Table) -> Option<&'static str> {
+    SCORES.iter().map(|(_, c)| *c).find(|c| t.has(c))
 }
 
 /// Do the groups contain direct USI or MGF queries (which FASSTrecords cannot search)?
@@ -922,22 +978,7 @@ pub async fn raw_results_for(
     p: &RawSearchParams,
     output_folder: &Path,
 ) -> Result<IndexMap<String, Table>> {
-    let (min_cos_allowed, min_peaks_allowed) = if p.mode == "FASST" { (0.3, 1) } else { (0.7, 3) };
-    if p.min_cosine < min_cos_allowed - 1e-9 || p.min_cosine > 1.0 {
-        bail!("Minimum Cosine must be between {min_cos_allowed} and 1.0 for {}.", p.mode);
-    }
-    if p.min_peaks < min_peaks_allowed {
-        bail!("Minimum Matching Peaks must be at least {min_peaks_allowed} for {}.", p.mode);
-    }
-    if let Some(c) = &p.modification_condition {
-        validate::one_of(c, &["Raw file", "ATTRIBUTE_DatasetAccession", "NCBITaxonomy"], "modification condition")?;
-    }
-    if let Some(f) = &p.modification_formula {
-        validate::formula_like(f.trim(), "Modification formula")?;
-    }
-    if p.min_rank < 0 || p.min_rank > 10 {
-        bail!("Minimum Annotation Rank must be between 0 and 10.");
-    }
+    p.check()?;
     if p.mode == "FASSTrecords" && has_direct_spectra(groups, mgf) {
         bail!("FASSTrecords cannot run for USI input (no library spectrum_id_int available). Use FASST.");
     }
@@ -1019,6 +1060,7 @@ pub async fn raw_results_for(
                 "precursor_mz_tol": prec_tol, "fragment_mz_tol": frag_tol,
                 "min_cos": p.min_cosine, "matching_peaks": p.min_peaks,
                 "analog": p.modification_search, "modimass": modimass,
+                "score": p.score(), "reverse": p.reverse(),
                 "elimination": p.modification_search && p.elimination,
                 "addition": p.modification_search && p.addition,
                 "modification_condition": condition,
@@ -1163,9 +1205,16 @@ fn write_tsv(path: &Path, t: &Table) -> Result<()> {
     Ok(())
 }
 
+/// The DomainMASST (microbe_masst) input. It knows a match's score as Cosine,
+/// whichever score FASST used.
 fn topic_masst_input(t: &Table) -> Table {
-    let keep: Vec<&str> = ["USI", "Cosine", "Matching Peaks", "Delta Mass"].into_iter().filter(|c| t.has(c)).collect();
-    let mut out = Table::new(keep.iter().map(|s| s.to_string()).collect());
+    let score = score_column(t);
+    let keep: Vec<&str> = ["USI", "Cosine", "Matching Peaks", "Delta Mass"]
+        .into_iter()
+        .map(|c| if c == "Cosine" { score.unwrap_or(c) } else { c })
+        .filter(|c| t.has(c))
+        .collect();
+    let mut out = Table::new(keep.iter().map(|c| if Some(*c) == score { "Cosine".to_string() } else { c.to_string() }).collect());
     for r in 0..t.len() {
         out.rows.push(keep.iter().map(|c| t.cell(r, c).cloned().unwrap_or(Value::Null)).collect());
     }
@@ -1224,7 +1273,7 @@ fn mri_key(t: &Table) -> Option<Vec<Option<String>>> {
     Some(t.column_values(col).iter().map(|v| if v.is_null() { None } else { Some(value_to_string(v)) }).collect())
 }
 
-/// Intersect samples (MRIs) across all molecules, keep the best-cosine row per MRI.
+/// Intersect samples (MRIs) across all molecules, keep the best-scoring row per MRI.
 pub fn cooccurrence_table(tables: &IndexMap<String, Table>) -> Result<Table> {
     let mut sets: Vec<HashSet<String>> = Vec::new();
     for t in tables.values() {
@@ -1253,7 +1302,8 @@ pub fn cooccurrence_table(tables: &IndexMap<String, Table>) -> Result<Table> {
         bail!("No rows remained after intersecting by MRI.");
     }
     let all = Table::concat(&frames.iter().collect::<Vec<_>>());
-    let cos: Vec<f64> = all.column_values("Cosine").iter().map(|v| value_as_f64(v).unwrap_or(-1.0)).collect();
+    let score = score_column(&all).unwrap_or("Cosine");
+    let cos: Vec<f64> = all.column_values(score).iter().map(|v| value_as_f64(v).unwrap_or(-1.0)).collect();
     let keys: Vec<String> = all.column_values("mri_key").iter().map(value_to_string).collect();
     let mut best: BTreeMap<&String, usize> = BTreeMap::new();
     for (i, k) in keys.iter().enumerate() {
@@ -1266,8 +1316,8 @@ pub fn cooccurrence_table(tables: &IndexMap<String, Table>) -> Result<Table> {
     }
     let mut picked = all.take_rows(&best.values().copied().collect::<Vec<_>>());
     picked.drop_column("mri_key");
-    if picked.has("Cosine") {
-        let c = picked.col("Cosine").unwrap();
+    if picked.has(score) {
+        let c = picked.col(score).unwrap();
         picked.rows.sort_by(|a, b| match (value_as_f64(&a[c]), value_as_f64(&b[c])) {
             (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Equal),
             (Some(_), None) => std::cmp::Ordering::Less,
@@ -1659,6 +1709,42 @@ mod tests {
         let c = cooccurrence_table(&m).unwrap();
         assert_eq!(c.columns, vec!["USI", "Cosine", "Status"]);
         assert_eq!(c.rows, vec![vec![json!("u3"), json!(0.95), json!(1)]]);
+    }
+
+    #[test]
+    fn other_scores_rank_like_cosine_and_reach_domainmasst_as_cosine() {
+        let a = t(&["mri", "USI", "Entropy", "Matching Peaks"], vec![vec![json!("m1"), json!("u1"), json!(0.8), json!(9)]]);
+        let b = t(&["mri", "USI", "Entropy", "Matching Peaks"], vec![vec![json!("m1"), json!("u3"), json!(0.95), json!(7)]]);
+        assert_eq!(score_column(&a), Some("Entropy"));
+        let mut m = IndexMap::new();
+        m.insert("a".to_string(), a);
+        m.insert("b".to_string(), b);
+        let c = cooccurrence_table(&m).unwrap();
+        assert_eq!(c.columns, vec!["USI", "Cosine", "Matching Peaks", "Status"]);
+        assert_eq!(c.rows, vec![vec![json!("u3"), json!(0.95), json!(7), json!(1)]]);
+    }
+
+    fn raw_params(v: Value) -> RawSearchParams {
+        let mut base = json!({"mode": "FASST", "min_cosine": 0.7, "min_peaks": 5});
+        base.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+        serde_json::from_value(base).unwrap()
+    }
+
+    #[test]
+    fn scores_are_checked() {
+        let p = raw_params(json!({}));
+        assert_eq!((p.score(), p.reverse()), ("cosine", "index"));
+        assert!(p.check().is_ok());
+        assert!(raw_params(json!({"score": "entropy"})).check().is_ok());
+        assert!(raw_params(json!({"score": "reverse_cosine", "reverse": "query"})).check().is_ok());
+        assert!(raw_params(json!({"score": "spectral_angle"})).check().is_err());
+        assert!(raw_params(json!({"score": "reverse_cosine", "reverse": "both"})).check().is_err());
+        // FASSTrecords was computed with cosine
+        let err = raw_params(json!({"mode": "FASSTrecords", "score": "entropy"})).check().unwrap_err().to_string();
+        assert!(err.contains("Use FASST"), "{err}");
+        assert!(raw_params(json!({"mode": "FASSTrecords", "score": "cosine"})).check().is_ok());
+        let err = raw_params(json!({"score": "entropy", "min_cosine": 0.1})).check().unwrap_err().to_string();
+        assert!(err.starts_with("Minimum Entropy must be between"), "{err}");
     }
 
     #[test]

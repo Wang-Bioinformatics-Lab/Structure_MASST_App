@@ -240,6 +240,8 @@ def _fasst_kwargs(args):
         api_endpoint=CONFIG.MASSTRECORDS_ENDPOINT,
         timeout=CONFIG.MASSTRECORDS_TIMEOUT,
         output_folder=args.get("output_folder"),
+        score=args.get("score") or "cosine",
+        reverse=args.get("reverse") or "index",
     )
 
 
@@ -265,8 +267,10 @@ def op_raw_data_matches_from_peaks(args):
 def op_lifemasst_setup(args):
     """prepare_lifemasst_input() + setup_lifemasst_files(), as the Setup LifeMASST button did."""
     from bin.lifemasst_input import prepare_lifemasst_input, setup_lifemasst_files
+    from bin.scores import as_cosine
     query_table = prepare_lifemasst_input(_table_to_df(args["query_table"]))
-    redu_tables = {k: _table_to_df(t) for k, t in args["redu_tables"].items()}
+    # LifeMASST knows a match's score as Cosine, whichever score FASST used
+    redu_tables = {k: as_cosine(_table_to_df(t)) for k, t in args["redu_tables"].items()}
     in_path, out_path = setup_lifemasst_files(
         input_file=query_table,
         structureMASST_op_folder=args["session_dir"],
@@ -304,7 +308,9 @@ def op_geomasst_html(args):
     """GeoMASST map document for the given hits (external/GeoMASST)."""
     from bin.plotting import load_environmental_context
     from geomasst import build_geomasst_map_html
-    df_hits = _date_ranges_to_start(_table_to_df(args["table"]))
+    from bin.scores import as_cosine
+    # GeoMASST ranks a marker's matches by Cosine, whichever score FASST used
+    df_hits = _date_ranges_to_start(as_cosine(_table_to_df(args["table"])))
     html = build_geomasst_map_html(
         df_hits=df_hits,
         df_background=_date_ranges_to_start(load_environmental_context(df_hits)),

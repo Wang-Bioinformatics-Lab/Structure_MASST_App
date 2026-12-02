@@ -106,13 +106,37 @@ https://<host>/?session=<id>&smiles=CN1C%3DNC2C1C(%3DO)N(C(%3DO)N2C)C&searchtype
   folder in `sessionoutput/` exists. A session that is gone is ignored: a new one is
   started and the search settings from the link are filled in.
 - Search settings: `name`, `smiles`, `class`, `usi` (structure input); `searchtype`,
-  `tanimoto`, `formula`, `elements` (library search); `mode`, `cosine`, `peaks`,
-  `rank`, `prectol`, `fragtol`, `modsearch`, `elimination`, `addition`, `analogues`,
-  `modformula`, `modmass`, `modcondition` (raw data search); `source=search`
-  (GeoMASST). A link fills the form in; it never starts a search by itself.
+  `tanimoto`, `formula`, `elements` (library search); `mode`, `score`, `reverse`,
+  `cosine` (the minimum score), `peaks`, `rank`, `prectol`, `fragtol`, `modsearch`,
+  `elimination`, `addition`, `analogues`, `modformula`, `modmass`, `modcondition`
+  (raw data search); `source=search` (GeoMASST). A link fills the form in; it never
+  starts a search by itself.
 - Whoever has a link with a session in it can see and change that session.
 - **↺ New session** in the menu starts an empty session (results and form); the
   previous session stays available under its address, which the new page links to.
+
+### Scores in FASST mode
+
+FASST mode scores matches by one of FASST's similarity scores (**Score** in the raw
+data search options):
+
+- `cosine` (default): GNPS cosine, modified cosine in modification searches;
+- `entropy`: spectral entropy similarity (Li et al. 2021);
+- `reverse_cosine`: cosine that ignores the peaks of one spectrum without a match in
+  the other - of the raw data spectrum (`reverse=index`, the default, e.g. for
+  co-isolated ions) or of the query spectrum (`reverse=query`).
+
+The minimum applies to the chosen score, and the results column is named after it
+(`Cosine`, `Entropy`, `Reverse Cosine`). DomainMASST, LifeMASST and GeoMASST get
+the chosen score as their `Cosine`. FASSTrecords holds precomputed cosine scores
+only.
+
+Cosine searches use FASST's production-compatible API (`/search`) as before; the
+other scores exist only in its v2 API (`/api/v2/search`, `bin/run_fasst.py:search_v2`).
+There, clients that are not FASST collaborators may run only a few searches at a
+time (8 exact, 2 modification searches; `GET /api/v2/limits`). StructureMASST stays
+within that, so large entropy or reverse cosine searches take longer unless the
+server's address is registered with the FASST operators as a collaborator.
 
 ### Searching from the LifeMASST and GeoMASST pages
 
