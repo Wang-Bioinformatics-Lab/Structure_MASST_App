@@ -1411,7 +1411,8 @@ pub const TREES: &[TreeInfo] = &[
 const MIN_SPECIFICITY: &[&str] = &["", "species", "genus", "family", "order", "class", "phylum"];
 
 /// Run a command, streaming its output lines into the job log. Lines starting
-/// with "[warning] " also become warnings of the job.
+/// with "[warning] " also become warnings of the job, lines starting with
+/// "[progress] " its current status.
 async fn run_logged(ctx: &JobCtx, mut cmd: tokio::process::Command, what: &str) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
@@ -1425,6 +1426,8 @@ async fn run_logged(ctx: &JobCtx, mut cmd: tokio::process::Command, what: &str) 
         while let Ok(Some(line)) = l.next_line().await {
             if let Some(w) = line.strip_prefix("[warning] ") {
                 c1.warn(w.to_string());
+            } else if let Some(p) = line.strip_prefix("[progress] ") {
+                c1.progress(p.to_string());
             }
             c1.log(line);
         }
@@ -1718,11 +1721,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn warning_lines_of_a_logged_command_become_job_warnings() {
+    async fn warning_and_progress_lines_of_a_logged_command_reach_the_job() {
         let store = crate::jobs::JobStore::default();
         let id = store.spawn("s", "lifemasst", |ctx| async move {
             let mut cmd = tokio::process::Command::new("sh");
-            cmd.args(["-c", "echo '[warning] The map could not be made.'; echo '== Tree viewer'; echo '[warning]no space' >&2"]);
+            cmd.args(["-c", "echo '[progress] Running LifeMASST: tree viewer'; echo '[warning] The map could not be made.'; echo '== Tree viewer'; echo '[warning]no space' >&2"]);
             run_logged(&ctx, cmd, "LifeMASST").await?;
             Ok(json!({}))
         });
@@ -1736,6 +1739,7 @@ mod tests {
         }
         assert_eq!(view.status, crate::jobs::Status::Done);
         assert_eq!(view.warnings, vec!["The map could not be made."]);
+        assert_eq!(view.message, "Running LifeMASST: tree viewer");
         assert!(view.log.iter().any(|l| l == "== Tree viewer"));
     }
 

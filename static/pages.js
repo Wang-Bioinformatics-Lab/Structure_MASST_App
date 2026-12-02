@@ -126,7 +126,7 @@ async function lifePage(main) {
       h("div", { class: "col" }, h("label", { class: "field", title: "Only show tree nodes where the StructureMASST flexible match is at least this specific. 'No minimum' includes all matches, even kingdom-level propagated hits." }, "Minimum StructureMASST match specificity"), specSel),
       h("div", { class: "col" }), h("div", { class: "col" }), h("div", { class: "col" })),
     restBody, h("div", { class: "btn-row" }, runBtn), runStatus, results);
-  await prepPanel(restBody, "lifemasst");
+  await prepPanel(restBody, "lifemasst", { log: false });
 
   const update = () => {
     const t = TREES.find((x) => x[0] === treeSel.value);
@@ -166,10 +166,10 @@ async function lifePage(main) {
     if (useSearch && controls.file()) fd.append("file", controls.file());
     runBtn.disabled = true;
     try {
-      const v = await runJob("/api/lifemasst/run", fd, logProgress(runStatus, "Running LifeMASST…"));
+      // the current step while it runs; the workflow's own output only when it failed
+      const v = await runJob("/api/lifemasst/run", fd, jobProgress(runStatus, "Running LifeMASST…"));
       if (v.status === "error") { jobOutcome(runStatus, v); showLog(runStatus, v); } else {
         runStatus.replaceChildren(...(v.warnings || []).map((w) => msg("warning", w)));
-        showLog(runStatus, v);
       }
       showResults(await api("/api/lifemasst/status"));
     } catch (e) {

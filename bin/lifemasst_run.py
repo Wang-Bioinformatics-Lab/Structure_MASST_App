@@ -12,7 +12,8 @@ now one after another in the app's own Python environment.
      a failure here is a warning, as it was in the workflow
 
 Each step runs as its own process in the output folder and writes its files there.
-Lines starting with "[warning] " become warnings of the app's job.
+Lines starting with "[progress] " become the app job's status, lines starting
+with "[warning] " its warnings.
 
     python bin/lifemasst_run.py --molecules structuremasst_input_unique.tsv \\
         --masst lifemasst_input_summary.tsv --tree trees/OTL_prepared/labelled_supertree_subset_prepped \\
@@ -41,6 +42,7 @@ MATCH_LEVELS = ["OpenTreeOfLifeTaxonomyID", "NCBI_ID", "NCBIGenus", "NCBISpecies
 
 
 def step(title: str, cmd: list, cwd: Path) -> int:
+    print(f"[progress] Running LifeMASST: {title}…", flush=True)
     print(f"\n== {title}", flush=True)
     t0 = time.time()
     code = subprocess.run([str(c) for c in cmd], cwd=cwd).returncode

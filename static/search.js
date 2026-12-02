@@ -4,7 +4,7 @@
 "use strict";
 
 const SearchUI = (() => {
-  const { api, h, msg, spinner, runJob, jobOutcome, makeTable } = SMA;
+  const { api, h, msg, spinner, runJob, jobProgress, jobOutcome, makeTable } = SMA;
 
   function loadState(key, defaults) {
     let saved = {};
@@ -529,7 +529,7 @@ const SearchUI = (() => {
   }
 
   // -------------------------------------------------------------------------
-  // Live job log (data preparation, Nextflow)
+  // Live job log (data preparation, GeoMASST)
   // -------------------------------------------------------------------------
   function logProgress(box, label) {
     const head = h("div");
@@ -554,7 +554,10 @@ const SearchUI = (() => {
   // -------------------------------------------------------------------------
   // Reference data panel (bin/dependency_prep.py)
   // -------------------------------------------------------------------------
-  async function prepPanel(container, tool) {
+  // opts.log: false shows the current step instead of the preparation's output,
+  // and that output only when it failed
+  async function prepPanel(container, tool, opts = {}) {
+    const withLog = opts.log !== false;
     const box = h("div");
     container.append(box);
     let st;
@@ -570,9 +573,10 @@ const SearchUI = (() => {
       onclick: async () => {
         btn.disabled = true;
         try {
-          const v = await runJob(`/api/prep/${tool}`, {}, logProgress(status, `Preparing ${st.label} reference data…`));
+          const label = `Preparing ${st.label} reference data…`;
+          const v = await runJob(`/api/prep/${tool}`, {}, withLog ? logProgress(status, label) : jobProgress(status, label));
           jobOutcome(status, v, v.status === "done" ? `${st.label} data is ready.` : null);
-          showLog(status, v);
+          if (withLog || v.status === "error") showLog(status, v);
         } catch (e) { status.replaceChildren(msg("error", e.message)); }
         btn.disabled = false;
       },
