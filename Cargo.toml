@@ -13,8 +13,11 @@ path = "src/main.rs"
 anyhow = "1"
 axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
+# GeoMASST's 10 m land cover images: checksums and deflate for PNG and WorldCover's blocks
+crc32fast = "1"
 csv = "1"
 dotenvy = "0.15"
+flate2 = "1"
 indexmap = { version = "2", features = ["serde"] }
 mimalloc = { version = "0.1", default-features = false }
 # structure clean-up (parent compounds); v0.3.2 is not on crates.io yet

@@ -66,7 +66,8 @@ Environment: `PORT` (5000), `STRUCTUREMASST_PYTHON` (the conda env's python),
 spectra, and MB, a batch file (CSV or MGF) may have - `STRUCTUREMASST_CACHE_DIR`
 (`cache/`), `DB_CONNECTIONS` (8, database queries at once), `FASST_API_SERVER_URL`
 (`https://fasst2.gnps2.org`), `FASST_COMPAT_IN_FLIGHT` (100, FASST searches in
-flight at once for the whole server), `SESSION_IDLE_MINUTES` (20), plus
+flight at once for the whole server), `SESSION_IDLE_MINUTES` (20),
+`WORLDCOVER_CACHE_MB` (2048, GeoMASST's 10 m land cover images on disk), plus
 `PATH_TO_SQLITE` and `LIFEMASST_SCRATCH` below.
 
 The server keeps copies of the compact ReDU table and of the library index in
@@ -261,6 +262,25 @@ and the layers switched on in its "Layers" menu; the map page is sandboxed, so
 the GeoMASST page around it fetches each piece once per visit and hands it over
 (`autoFrame` in `static/pages.js`). The version changes with the pieces, so the
 browser keeps them across visits.
+
+### GeoMASST's land cover at 10 m
+
+Zoomed in on a region (a view under about 2.5 degrees across), a GeoMASST map
+shows ESA WorldCover's land cover at 10 m (CC BY 4.0; the map prints its credit
+and a legend while it is shown): water, built-up land, trees, cropland, grassland,
+wetland, mangroves and the rest, down to channels and ponds that Natural Earth
+leaves out. `src/geomasst/worldcover.rs` draws 256x256 PNGs at
+`/geomasst/wc/<version>/<light|dark>/<z>/<x>/<y>` (z 8 to 13, from 300 m to 10 m
+pixels) from WorldCover's own files on ESA's public bucket (AWS Open Data, no
+account or key): each file is a cloud-optimised GeoTIFF, so an image needs only
+its header and the few compressed blocks around it, at the resolution it shows.
+Images are kept in `cache/worldcover/` (about 10 kB each) and served from there to
+everyone; the oldest go when the folder passes `WORLDCOVER_CACHE_MB` (checked
+hourly). At most four are drawn at once, and the server keeps up to 32 blocks
+(32 MB) and 512 file headers (about 15 MB) in memory. The images are opaque (each
+class already laid over the map's land colour), so the map draws borders, reefs
+and the circles of latitude over them and leaves out Natural Earth's generalised
+rivers and lakes there.
 
 ### Searching from the LifeMASST and GeoMASST pages
 

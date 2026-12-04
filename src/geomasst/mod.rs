@@ -14,6 +14,7 @@
 
 pub mod layers;
 pub mod shifts;
+pub mod worldcover;
 
 use anyhow::{Context, Result};
 use indexmap::IndexMap;

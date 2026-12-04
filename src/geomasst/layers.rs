@@ -112,7 +112,7 @@ impl Layers {
 
     /// What a map is told about them (its `CFG.layers`).
     pub fn config(&self) -> Value {
-        json!({"url": self.url(), "group": GROUP, "extra": self.extra, "land10": self.land10})
+        json!({"url": self.url(), "group": GROUP, "extra": self.extra, "land10": self.land10, "wc": super::worldcover::config()})
     }
 }
 

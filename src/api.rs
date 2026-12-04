@@ -104,6 +104,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/geomasst", post(geomasst).layer(axum::extract::DefaultBodyLimit::max(upload_limit)))
         .route("/api/geomasst/status", get(geomasst_status))
         .route("/geomasst/layer/{version}/{*path}", get(geomasst_layer))
+        .route("/geomasst/wc/{version}/{theme}/{z}/{x}/{y}", get(worldcover_image))
         .route("/api/files/{*path}", get(session_file))
         // The session travels in a header, so one address (e.g. /api/state) answers
         // differently per session: the browser must not keep these answers, or Back
@@ -496,6 +497,22 @@ async fn geomasst_layer(State(app): State<Arc<AppState>>, AxPath((version, path)
             ([(header::CONTENT_TYPE, HeaderValue::from_static("application/json")), (header::CACHE_CONTROL, HeaderValue::from_static(cache))], body).into_response()
         }
         None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// An image of ESA WorldCover's 10 m land cover for a zoomed-in GeoMASST map
+/// (src/geomasst/worldcover.rs): the same for everyone and for good.
+async fn worldcover_image(State(app): State<Arc<AppState>>, AxPath((version, theme, z, x, y)): AxPath<(String, String, u32, u64, u64)>) -> Response {
+    use crate::geomasst::worldcover;
+    if version != worldcover::VERSION || !matches!(theme.as_str(), "light" | "dark") || !worldcover::valid(z, x, y) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match app.worldcover.image(z, x, y, theme == "dark").await {
+        Ok(png) => ([(header::CONTENT_TYPE, HeaderValue::from_static("image/png")), (header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable"))], png).into_response(),
+        Err(e) => {
+            tracing::warn!("WorldCover image {z}/{x}/{y}: {e:#}");
+            (StatusCode::BAD_GATEWAY, "WorldCover is not reachable").into_response()
+        }
     }
 }
 

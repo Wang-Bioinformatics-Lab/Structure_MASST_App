@@ -105,6 +105,8 @@ pub struct AppState {
     geo_background: tokio::sync::OnceCell<Arc<table::Table>>,
     /// tools whose reference data was found complete (checked once per server)
     ready_tools: Mutex<std::collections::HashSet<String>>,
+    /// ESA WorldCover at 10 m for zoomed-in GeoMASST maps (drawn once, kept on disk)
+    pub worldcover: Arc<geomasst::worldcover::WorldCover>,
 }
 
 impl AppState {
@@ -284,6 +286,8 @@ async fn main() -> anyhow::Result<()> {
             cfg.root.join("database").display()
         ),
     }
+    let http = reqwest::Client::builder().build()?;
+    let worldcover = Arc::new(geomasst::worldcover::WorldCover::new(http.clone(), &redu::cache_dir(&cfg.root)));
     let state = Arc::new(AppState {
         db,
         redu: tokio::sync::OnceCell::new(),
@@ -297,7 +301,8 @@ async fn main() -> anyhow::Result<()> {
         sessions: session::SessionStore::new(cfg.session_dir.clone()),
         jobs: jobs::JobStore::default(),
         worker: worker::PyWorker::new(cfg.python.clone(), cfg.root.clone()),
-        http: reqwest::Client::builder().build()?,
+        http,
+        worldcover,
         classes: tokio::sync::OnceCell::new(),
         render_cache: Mutex::new(HashMap::new()),
         cfg,
@@ -322,12 +327,24 @@ async fn main() -> anyhow::Result<()> {
     {
         let st = state.clone();
         let idle = std::env::var("SESSION_IDLE_MINUTES").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(20).max(1);
+        // GeoMASST's 10 m land cover images stay under WORLDCOVER_CACHE_MB (2048) on disk
+        let wc_cap = std::env::var("WORLDCOVER_CACHE_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(2048) * 1_000_000;
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(60));
+            let mut minutes: u64 = 0;
             loop {
                 tick.tick().await;
                 st.sessions.evict_idle(Duration::from_secs(idle * 60));
                 st.jobs.cleanup(Duration::from_secs(3600));
+                minutes += 1;
+                if minutes % 60 == 0 {
+                    let wc = st.worldcover.clone();
+                    tokio::task::spawn_blocking(move || match wc.prune(wc_cap) {
+                        Ok((removed, kept)) if removed > 0 => tracing::info!("WorldCover images: {removed} removed, {} MB kept", kept / 1_000_000),
+                        Err(e) => tracing::warn!("WorldCover images not pruned: {e:#}"),
+                        _ => {}
+                    });
+                }
             }
         });
     }
