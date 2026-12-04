@@ -12,8 +12,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
+use crate::fasst;
 use crate::jobs::JobCtx;
 use crate::links;
+use crate::records;
 use crate::session::{Group, MgfSpectrum, SessionRef};
 use crate::table::{value_as_f64, value_as_i64, value_to_string, Table};
 use crate::validate;
@@ -105,6 +107,92 @@ struct Prepared {
     original_smiles: String,
 }
 
+/// Each query's type (USI, SMILES or SMARTS; RDKit tells SMILES from SMARTS),
+/// and SMILES cleaned to their parent compound with oxidane (src/chem.rs). The
+/// structure as given stays in original_smiles.
+async fn prepare_queries(app: &AppState, queries: Value) -> Result<Vec<Prepared>> {
+    let mut prepared: Vec<Prepared> = app.worker.call_as("prepare_queries", json!({"queries": queries, "standardize": false})).await?;
+    prepared = tokio::task::spawn_blocking(move || {
+        for p in prepared.iter_mut() {
+            if p.typ == "smiles" {
+                if let Some(parent) = crate::chem::parent(&p.original_smiles) {
+                    p.query = parent;
+                }
+            }
+        }
+        prepared
+    })
+    .await?;
+    Ok(prepared)
+}
+
+/// One spectrum of an uploaded MGF file.
+#[derive(Debug, PartialEq)]
+pub struct MgfEntry {
+    /// "scan:<SCANS>", or "spectrum:<n>" without SCANS
+    pub spectrum_id: String,
+    /// NAME (spectra with the same name are one molecule), else the spectrum id
+    pub name: String,
+    pub precursor_mz: f64,
+    pub peaks: Vec<[f64; 2]>,
+}
+
+/// The spectra of an MGF file (port of bin/mgf_utils.parse_mgf_bytes): blocks
+/// between BEGIN IONS and END IONS with a PEPMASS and at least one peak.
+pub fn parse_mgf(bytes: &[u8]) -> Vec<MgfEntry> {
+    let text = String::from_utf8_lossy(bytes).replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = Vec::new();
+    let mut in_block = false;
+    let (mut pepmass, mut name, mut scan): (Option<f64>, Option<String>, Option<String>) = (None, None, None);
+    let mut peaks: Vec<[f64; 2]> = Vec::new();
+    for line in text.split('\n') {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let upper = line.to_uppercase();
+        if upper == "BEGIN IONS" {
+            in_block = true;
+            (pepmass, name, scan) = (None, None, None);
+            peaks.clear();
+        } else if upper == "END IONS" {
+            in_block = false;
+            if let (Some(mz), false) = (pepmass, peaks.is_empty()) {
+                let spectrum_id = match &scan {
+                    Some(s) => format!("scan:{s}"),
+                    None => format!("spectrum:{}", out.len()),
+                };
+                let name = name.clone().unwrap_or_else(|| spectrum_id.clone());
+                out.push(MgfEntry { spectrum_id, name, precursor_mz: mz, peaks: std::mem::take(&mut peaks) });
+            }
+            (pepmass, name, scan) = (None, None, None);
+            peaks.clear();
+        } else if in_block {
+            if let Some((key, val)) = line.split_once('=') {
+                let val = val.trim();
+                match key.trim().to_uppercase().as_str() {
+                    "PEPMASS" => {
+                        if let Some(mz) = val.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()) {
+                            pepmass = Some(mz);
+                        }
+                    }
+                    "NAME" => name = Some(val.to_string()),
+                    "SCANS" => scan = Some(val.to_string()),
+                    _ => {}
+                }
+            } else {
+                let mut parts = line.split_whitespace();
+                if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
+                    if let (Ok(mz), Ok(i)) = (a.parse::<f64>(), b.parse::<f64>()) {
+                        peaks.push([mz, i]);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Turn the controls into the canonical query table (priority: USI > SMILES/SMARTS >
 /// batch file > class label > name). Returns the table and any MGF spectra.
 pub async fn build_query_table(
@@ -136,7 +224,7 @@ pub async fn build_query_table(
     if !input.usi.trim().is_empty() {
         table.rows.push(qrow(input.usi.trim(), "USI_Query", "usi", "usi", "any", "any", ""));
     } else if !smiles.is_empty() {
-        let p: Vec<Prepared> = app.worker.call_as("prepare_queries", json!({"queries": [{"query": smiles}]})).await?;
+        let p = prepare_queries(app, json!([{"query": smiles}])).await?;
         let p = p.into_iter().next().ok_or_else(|| anyhow!("could not read the structure"))?;
         if p.typ == "Invalid" {
             bail!("Not a valid SMILES/SMARTS");
@@ -148,11 +236,7 @@ pub async fn build_query_table(
             if flavor == Flavor::Shortcut {
                 bail!("Upload a CSV file here (MGF batches are searched from the StructureMASST page).");
             }
-            use base64::Engine;
-            let spectra: Vec<Value> = app
-                .worker
-                .call_as("parse_mgf", json!({"data": base64::engine::general_purpose::STANDARD.encode(&up.bytes)}))
-                .await?;
+            let spectra = parse_mgf(&up.bytes);
             if spectra.is_empty() {
                 bail!("No valid spectra found in the uploaded MGF file.");
             }
@@ -160,10 +244,9 @@ pub async fn build_query_table(
                 bail!("The MGF file has {} spectra; the limit is {}.", spectra.len(), validate::max_batch());
             }
             for s in spectra {
-                let sid = s["spectrum_id"].as_str().unwrap_or_default().to_string();
-                let name = sanitize_batch_name(s["name"].as_str().unwrap_or(&sid), Flavor::Main);
-                mgf.insert(sid.clone(), MgfSpectrum { precursor_mz: s["precursor_mz"].clone(), peaks: s["peaks"].clone() });
-                table.rows.push(qrow(&sid, &name, "mgf_spectrum", "mgf_spectrum", "any", "any", ""));
+                let name = sanitize_batch_name(&s.name, Flavor::Main);
+                mgf.insert(s.spectrum_id.clone(), MgfSpectrum { precursor_mz: json!(s.precursor_mz), peaks: json!(s.peaks) });
+                table.rows.push(qrow(&s.spectrum_id, &name, "mgf_spectrum", "mgf_spectrum", "any", "any", ""));
             }
         } else {
             table = csv_query_table(app, &up.bytes, st, flavor).await?;
@@ -209,7 +292,7 @@ async fn validate_query_table(app: &AppState, t: &Table) -> Result<()> {
             "mgf_spectrum" => validate::name(&q).map_err(row)?,
             "class_label" => {
                 if classes.is_none() {
-                    let all = app.classes.get_or_try_init(|| async { app.worker.call_as::<Vec<String>>("molecule_classes", json!({})).await }).await?;
+                    let all = app.classes().await?;
                     classes = Some(all.iter().map(String::as_str).collect());
                 }
                 if !classes.as_ref().unwrap().contains(q.as_str()) {
@@ -275,7 +358,7 @@ async fn csv_query_table(app: &AppState, bytes: &[u8], selected: &str, flavor: F
             json!({"query": r[qc], "type": typ.map(|v| value_to_string(&v).trim().to_string())})
         })
         .collect();
-    let prepared: Vec<Prepared> = app.worker.call_as("prepare_queries", json!({"queries": req})).await?;
+    let prepared = prepare_queries(app, json!(req)).await?;
     t.set_column("query", prepared.iter().map(|p| json!(p.query)).collect());
     t.set_column("type", prepared.iter().map(|p| json!(p.typ)).collect());
     t.set_column("original_smiles", prepared.iter().map(|p| json!(p.original_smiles)).collect());
@@ -381,17 +464,45 @@ pub async fn library_groups(
             continue;
         }
 
-        let lib: Result<Table> = app
-            .worker
-            .call_as(
-                "library_table",
-                json!({
-                    "smiles": q, "searchtype": searchtype,
-                    "tanimoto_threshold": if searchtype == "tanimoto" { tanimoto } else { None },
-                    "allowed_formula": get("formula"), "allowed_elements": get("allowed_elements"),
-                }),
-            )
-            .await;
+        // exact and class searches read the library through the server's index
+        // (src/library.rs); substructure and similarity searches need RDKit
+        let lib: Result<Table> = match (&app.db, searchtype.as_str()) {
+            (Some(db), "exact") => async {
+                // the cleaned structure, and the structure as typed: what found
+                // a molecule before the clean-up finds it still
+                let original = get("original_smiles");
+                let mut items = vec![q.clone()];
+                if !original.is_empty() && original != "nan" && original != q {
+                    items.push(original);
+                }
+                let keys: Vec<Value> = app.worker.call_as("exact_keys", json!({"items": items})).await?;
+                let first = keys.first().filter(|k| !k.is_null()).ok_or_else(|| anyhow!("Invalid SMILES: {q}"))?;
+                let mass = first["mass"].as_f64().ok_or_else(|| anyhow!("no exact mass for {q}"))?;
+                let mut blocks: Vec<String> = Vec::new();
+                for k in &keys {
+                    if let Some(b) = k["block"].as_str().filter(|b| !b.is_empty()) {
+                        if !blocks.iter().any(|x| x == b) {
+                            blocks.push(b.to_string());
+                        }
+                    }
+                }
+                crate::library::exact(db, &app.lib_index().await?, &blocks, mass).await
+            }
+            .await,
+            (Some(db), "class_label") => async { crate::library::class(db, &app.lib_index().await?, &q).await }.await,
+            _ => {
+                app.worker
+                    .call_as(
+                        "library_table",
+                        json!({
+                            "smiles": q, "searchtype": searchtype,
+                            "tanimoto_threshold": if searchtype == "tanimoto" { tanimoto } else { None },
+                            "allowed_formula": get("formula"), "allowed_elements": get("allowed_elements"),
+                        }),
+                    )
+                    .await
+            }
+        };
         let lib = match lib {
             Ok(t) => t,
             Err(e) => {
@@ -1144,20 +1255,34 @@ pub async fn raw_results_for(
     let mut new_results: IndexMap<String, Table> = IndexMap::new();
     match p.mode.as_str() {
         "FASSTrecords" => {
+            // with the database on this machine the search runs here (src/records.rs);
+            // without it the Python worker asks the remote FASSTrecords API
+            let local = match &app.db {
+                Some(db) => {
+                    ctx.progress("Loading the ReDU metadata…");
+                    Some((db.clone(), app.redu().await?))
+                }
+                None => None,
+            };
+            let thresholds = records::Thresholds { min_cosine: p.min_cosine, min_peaks: p.min_peaks, min_rank: p.min_rank };
             for (i, (name, group)) in groups.iter().enumerate() {
                 let Some(df_for_name) = frames_for_query(group) else {
                     ctx.warn(format!("No entries left for **{name}**, skipping."));
                     continue;
                 };
                 ctx.progress(format!("Searching raw data for {name} ({}/{})…", i + 1, groups.len()));
-                let redu: Table = app
-                    .worker
-                    .call_as(
-                        "masst_and_redu",
-                        json!({"table": df_for_name, "cosine_threshold": p.min_cosine, "matching_peaks": p.min_peaks,
-                               "min_annotation_rank": p.min_rank, "chunk_size": 200}),
-                    )
-                    .await?;
+                let redu: Table = match &local {
+                    Some((db, redu)) => records::search(db, redu, &df_for_name, thresholds).await?,
+                    None => {
+                        app.worker
+                            .call_as(
+                                "masst_and_redu",
+                                json!({"table": df_for_name, "cosine_threshold": p.min_cosine, "matching_peaks": p.min_peaks,
+                                       "min_annotation_rank": p.min_rank, "chunk_size": 200}),
+                            )
+                            .await?
+                    }
+                };
                 if !redu.has("Cosine") || !redu.has("Matching Peaks") {
                     new_results.insert(name.clone(), Table::default());
                     continue;
@@ -1178,14 +1303,25 @@ pub async fn raw_results_for(
                 bail!("Tolerances must be between 0 and 10 Da.");
             }
 
+            // with the database on this machine FASST is searched from here
+            // (src/fasst.rs) with the shared ReDU table; without it the Python worker does it
+            let local = match &app.db {
+                Some(_) => {
+                    ctx.progress("Loading the ReDU metadata…");
+                    Some(app.redu().await?)
+                }
+                None => None,
+            };
             ctx.progress("Checking the FASST API…");
             let mut fasst_works = false;
             for attempt in 1..=3 {
-                if let Ok(v) = app.worker.call("fasst_health", json!({})).await {
-                    if value_as_f64(&v).map(|n| n > 5.0).unwrap_or(false) {
-                        fasst_works = true;
-                        break;
-                    }
+                let ok = match &local {
+                    Some(_) => app.fasst.healthy().await,
+                    None => app.worker.call("fasst_health", json!({})).await.ok().and_then(|v| value_as_f64(&v)).map(|n| n > 5.0).unwrap_or(false),
+                };
+                if ok {
+                    fasst_works = true;
+                    break;
                 }
                 if attempt < 3 {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -1213,6 +1349,21 @@ pub async fn raw_results_for(
                 }
             }
             let condition = if p.modification_search { p.modification_condition.clone() } else { None };
+            let fasst_params = fasst::Params {
+                database: "metabolomicspanrepo_index".into(),
+                analog: p.modification_search,
+                precursor_mz_tol: prec_tol,
+                fragment_mz_tol: frag_tol,
+                min_score: p.min_cosine,
+                matching_peaks: p.min_peaks,
+                modimass,
+                elimination: p.modification_search && p.elimination,
+                addition: p.modification_search && p.addition,
+                modification_condition: condition.clone(),
+                score: p.score().to_string(),
+                reverse: p.reverse().to_string(),
+                output_folder: Some(output_folder.to_path_buf()),
+            };
             let common = json!({
                 "database": "metabolomicspanrepo_index",
                 "precursor_mz_tol": prec_tol, "fragment_mz_tol": frag_tol,
@@ -1234,16 +1385,29 @@ pub async fn raw_results_for(
                 let ids: Vec<String> = df_for_name.column_values("query_spectrum_id").iter().map(value_to_string).collect();
                 let is_mgf = ids.iter().any(|s| mgf.contains_key(s));
                 let mut args = common.clone();
-                let out: FasstOut = if is_mgf {
-                    let spectra: Vec<Value> = ids
-                        .iter()
-                        .filter_map(|s| mgf.get(s).map(|m| json!({"spectrum_id": s, "precursor_mz": m.precursor_mz, "peaks": m.peaks})))
-                        .collect();
-                    args["spectra"] = json!(spectra);
-                    app.worker.call_as("raw_data_matches_from_peaks", args).await?
-                } else {
-                    args["table"] = json!(df_for_name);
-                    app.worker.call_as("raw_data_matches", args).await?
+                let out: FasstOut = match &local {
+                    Some(redu) => {
+                        let (table, failed) = if is_mgf {
+                            let spectra: Vec<(String, Value, Value)> =
+                                ids.iter().filter_map(|s| mgf.get(s).map(|m| (s.clone(), m.precursor_mz.clone(), m.peaks.clone()))).collect();
+                            app.fasst.peak_matches(redu, &spectra, &fasst_params).await?
+                        } else {
+                            app.fasst.library_matches(redu, &df_for_name, &fasst_params).await?
+                        };
+                        FasstOut { table, failed: failed.into_iter().map(|f| FasstFailure { spectrum: f.spectrum, error: f.error }).collect() }
+                    }
+                    None if is_mgf => {
+                        let spectra: Vec<Value> = ids
+                            .iter()
+                            .filter_map(|s| mgf.get(s).map(|m| json!({"spectrum_id": s, "precursor_mz": m.precursor_mz, "peaks": m.peaks})))
+                            .collect();
+                        args["spectra"] = json!(spectra);
+                        app.worker.call_as("raw_data_matches_from_peaks", args).await?
+                    }
+                    None => {
+                        args["table"] = json!(df_for_name);
+                        app.worker.call_as("raw_data_matches", args).await?
+                    }
                 };
                 if !out.failed.is_empty() {
                     ctx.warn(fasst_failure_note(name, &out.failed, ids.len()));
@@ -1533,12 +1697,9 @@ pub async fn domainmasst_intersection(app: Arc<AppState>, session: SessionRef, c
 
 /// Write the LifeMASST inputs (structuremasst_input.tsv + lifemasst_input_summary.tsv).
 /// Returns false when no raw-data summaries could be made.
-async fn setup_lifemasst_files(app: &AppState, session_dir: &Path, query_table: &Table, tables: &IndexMap<String, Table>) -> Result<bool> {
-    let res = app
-        .worker
-        .call("lifemasst_setup", json!({"session_dir": session_dir, "query_table": query_table, "redu_tables": tables}))
-        .await?;
-    Ok(!res["out_path"].is_null())
+async fn setup_lifemasst_files(_app: &AppState, session_dir: &Path, query_table: &Table, tables: &IndexMap<String, Table>) -> Result<bool> {
+    let (dir, q, t) = (session_dir.join("lifemasst"), query_table.clone(), tables.clone());
+    tokio::task::spawn_blocking(move || crate::lifemasst::setup_files(&dir, &q, &t)).await?
 }
 
 /// "Setup LifeMASST" on the results page, for one query (`name`) or all of them.
@@ -1721,27 +1882,59 @@ pub async fn lifemasst_run(app: Arc<AppState>, session: SessionRef, ctx: JobCtx,
     }
 
     let unique = dir.join("structuremasst_input_unique.tsv");
-    app.worker.call("dedup_molecules", json!({"in_path": in_path, "out_path": unique})).await?;
+    crate::lifemasst::dedup_molecules(&in_path, &unique)?;
 
     let abs = |p: PathBuf| std::path::absolute(&p).unwrap_or(p);
     let level = if tree.key.starts_with("trees/OTL_prepared/") { "NCBIFamily" } else { "NCBISpecies" };
-    // Wikidata lookup, merge, tree viewer and map, one after another (bin/lifemasst_run.py)
-    let mut cmd = tokio::process::Command::new(&app.cfg.python);
-    cmd.current_dir(&app.cfg.root)
-        .arg("-u")
-        .arg("bin/lifemasst_run.py")
-        .arg("--molecules").arg(abs(unique))
-        .arg("--masst").arg(abs(out_path))
-        .args(["--tree", tree.key])
-        .args(["--tax-id", tree.match_id])
-        .args(["--tax-id-prefix", tree.id_prefix])
-        .args(["--match-level", level])
-        .arg("--out-dir").arg(abs(dir.clone()));
-    if !p.min_specificity.is_empty() {
-        cmd.args(["--min-specificity", &p.min_specificity]);
+    let data_dir = app.cfg.root.join("external/LifeMASST/data");
+    for f in [unique.clone(), out_path.clone(), data_dir.join(format!("{}.nwk", tree.key)), data_dir.join(format!("{}.tsv", tree.key))] {
+        if !f.exists() {
+            bail!("Missing input: {}", f.display());
+        }
     }
-    ctx.progress("Running LifeMASST…");
-    run_logged(&ctx, cmd, "LifeMASST").await?;
+    // the Wikidata organisms and the merge onto the tree's taxa (src/lifemasst)
+    let data = app.life_data().await?;
+    crate::lifemasst::wikidata_and_merge(&app, &ctx, &data, &dir, tree.key, tree.match_id, tree.id_prefix, level).await?;
+    // the tree viewer and the map of plant distributions (Python, in the worker's
+    // processes, which have their libraries loaded already)
+    let cwd = abs(dir.clone());
+    ctx.progress("Running LifeMASST: Tree viewer…");
+    ctx.log("\n== Tree viewer");
+    let t = std::time::Instant::now();
+    let mut argv: Vec<String> = vec!["--metadata".into(), "merged_metadata.tsv".into(), "--tree".into()];
+    argv.push(abs(data_dir.join(format!("{}.nwk", tree.key))).to_string_lossy().into());
+    argv.extend(["--molecules".into(), abs(unique.clone()).to_string_lossy().into(), "--output".into(), "tree_heatmap.html".into()]);
+    if !p.min_specificity.is_empty() {
+        argv.extend(["--min-specificity".into(), p.min_specificity.clone()]);
+    }
+    app.worker
+        .call("tree_heatmap", json!({"argv": argv, "cwd": cwd}))
+        .await
+        .map_err(|e| anyhow!("The tree viewer failed: {e:#}"))?;
+    ctx.log(format!("== Tree viewer: done in {:.1}s", t.elapsed().as_secs_f64()));
+    let distribution = data_dir.join("organism_metadata/wcvp_distribution_with_ncbi_opentree.tsv");
+    let regions = data_dir.join("organism_metadata/wgsrpd_level3_used.geojson");
+    if distribution.exists() && regions.exists() {
+        ctx.progress("Running LifeMASST: Map of plant distributions…");
+        ctx.log("\n== Map of plant distributions");
+        let t = std::time::Instant::now();
+        let argv = json!([
+            "--organism-table", "merged_metadata.tsv",
+            "--distribution-table", abs(distribution),
+            "--wgsrpd-l3", abs(regions),
+            "--ncbi-level", "NCBIOrder", "--remove-introduced"
+        ]);
+        match app.worker.call("plant_map", json!({"argv": argv, "cwd": cwd})).await {
+            Ok(_) => ctx.log(format!("== Map of plant distributions: done in {:.1}s", t.elapsed().as_secs_f64())),
+            Err(e) => {
+                ctx.log(format!("map of plant distributions: {e:#}"));
+                ctx.warn("The map of plant distributions could not be made; the tree is complete. See the log.");
+            }
+        }
+    } else {
+        ctx.warn("No map of plant distributions: its reference data is not prepared (python bin/dependency_prep.py lifemasst).");
+    }
+    ctx.log("\nLifeMASST completed.");
     Ok(json!({"message": "LifeMASST completed.", "strictness": stats, "current": current_molecules(&store)}))
 }
 
@@ -1900,14 +2093,48 @@ pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: G
     } else {
         format!("{} matched samples across {n} molecule(s).", table.len())
     });
+    // the map's background layer: the rest of the environmental ReDU samples, from
+    // the shared table (without the database here, the worker asks the API)
+    let background = match &app.db {
+        Some(_) => {
+            let hit_files: HashSet<String> = table.column_values("mri").iter().filter(|v| !v.is_null()).map(value_to_string).collect();
+            Some(app.redu().await?.background_table(&hit_files))
+        }
+        None => None,
+    };
     ctx.progress("Running GeoMASST…");
     let out = session_dir.join("geomasst.html");
-    app.worker
-        .call(
-            "geomasst_html",
-            json!({"table": table, "compound_name": compound_name, "max_molecule_maps": max_maps, "structures": structures, "out_path": out}),
-        )
-        .await?;
+    match background {
+        // built here (src/geomasst), with GeoMASST's own template and layers
+        Some(background) => {
+            let assets = app.geo_assets().await?;
+            let svgs = app.structure_svgs(&structures).await;
+            let started = std::time::Instant::now();
+            let html = tokio::task::spawn_blocking(move || {
+                crate::geomasst::build(
+                    &assets,
+                    &crate::geomasst::MapInput {
+                        hits: &table,
+                        background: &background,
+                        compound_name: &compound_name,
+                        max_molecule_maps: max_maps,
+                        structures: &svgs,
+                    },
+                )
+            })
+            .await?;
+            tokio::fs::write(&out, html.as_bytes()).await?;
+            tracing::info!("GeoMASST map built in {:.2}s", started.elapsed().as_secs_f64());
+        }
+        None => {
+            app.worker
+                .call(
+                    "geomasst_html",
+                    json!({"table": table, "compound_name": compound_name, "max_molecule_maps": max_maps, "structures": structures, "out_path": out}),
+                )
+                .await?;
+        }
+    }
     Ok(json!({"file": "geomasst.html", "caption": caption, "strictness": stats, "current": results.keys().collect::<Vec<_>>()}))
 }
 
@@ -1917,6 +2144,16 @@ mod tests {
 
     fn t(cols: &[&str], rows: Vec<Vec<Value>>) -> Table {
         Table { columns: cols.iter().map(|s| s.to_string()).collect(), rows }
+    }
+
+    #[test]
+    fn mgf_spectra_are_read_like_the_python_parser() {
+        let mgf = b"# comment\r\nBEGIN IONS\r\nNAME=Caffeine\r\nPEPMASS=195.0877 1000\r\nSCANS=12\r\n50 10\r\n60.5\t20\r\nbad line\r\nEND IONS\r\n\
+BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN IONS\nPEPMASS=300.1\n1 2\nEND IONS\n";
+        let s = parse_mgf(mgf);
+        assert_eq!(s.len(), 2, "no peaks or no PEPMASS: skipped");
+        assert_eq!(s[0], MgfEntry { spectrum_id: "scan:12".into(), name: "Caffeine".into(), precursor_mz: 195.0877, peaks: vec![[50.0, 10.0], [60.5, 20.0]] });
+        assert_eq!((s[1].spectrum_id.as_str(), s[1].name.as_str(), s[1].precursor_mz), ("spectrum:1", "spectrum:1", 300.1));
     }
 
     #[test]

@@ -35,15 +35,23 @@ pub fn library_spectrum_link(spectrum_id: &str) -> String {
     )
 }
 
-/// `mzspec:` USI for a library spectrum id (a USI is returned unchanged).
+/// `mzspec:` USI for a library spectrum id (a USI is returned unchanged):
+/// MassBank accessions (MSBNK-...) in MassBank, every other id in the GNPS
+/// library, which resolves CCMSLIB... and the GNPS2 library's GNPS2LIB... ids alike.
 pub fn library_usi(spectrum_id: &str) -> String {
-    if spectrum_id.starts_with("mzspec:") {
-        spectrum_id.to_string()
-    } else if spectrum_id.starts_with("CCMSLIB") {
-        format!("mzspec:GNPS:GNPS-LIBRARY:accession:{spectrum_id}")
+    let id = spectrum_id.trim();
+    if id.starts_with("mzspec:") {
+        id.to_string()
+    } else if is_massbank(id) {
+        format!("mzspec:MASSBANK::accession:{id}")
     } else {
-        format!("mzspec:MASSBANK::accession:{spectrum_id}")
+        format!("mzspec:GNPS:GNPS-LIBRARY:accession:{id}")
     }
+}
+
+/// A MassBank accession (MSBNK-<contributor>-<record>).
+pub fn is_massbank(id: &str) -> bool {
+    id.trim().starts_with("MSBNK-")
 }
 
 /// Port of `build_spectraresolver_link`.
@@ -163,6 +171,8 @@ mod dashinterface_tests {
     fn library_links_match_python() {
         // Generated with make_dashinterface_link() from structureMASST.py
         let expected: Vec<&str> = include_str!("../tests/fixtures/dashinterface_links.txt").lines().collect();
+        assert_eq!(library_usi("GNPS2LIB00000005023"), "mzspec:GNPS:GNPS-LIBRARY:accession:GNPS2LIB00000005023");
+        assert_eq!(library_usi("MSBNK-RIKEN-PR100121"), "mzspec:MASSBANK::accession:MSBNK-RIKEN-PR100121");
         let ids = ["CCMSLIB00005435899", "MSBNK-RIKEN-PR100121", "mzspec:MSV000084494:ccms_peak/raw/a b.mzML:scan:1043"];
         for (id, want) in ids.iter().zip(expected) {
             assert_eq!(library_spectrum_link(id), want);

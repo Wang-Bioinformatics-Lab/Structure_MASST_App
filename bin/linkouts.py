@@ -95,6 +95,24 @@ def build_dashboard_eic_url(usi: str, xic_mz, xic_tolerance, xic_rt_window=None)
 
 
 # build links for best spectral match and modification site
+def library_usi(spectrum_id) -> str:
+    """mzspec USI of a library spectrum id (a USI stays as it is): MassBank
+    accessions (MSBNK-...) in MassBank, every other id - CCMSLIB... and the GNPS2
+    library's GNPS2LIB... - in the GNPS library."""
+    x = str(spectrum_id).strip()
+    if x.startswith("mzspec:"):
+        return x
+    if x.startswith("MSBNK-"):
+        return f"mzspec:MASSBANK::accession:{x}"
+    return f"mzspec:GNPS:GNPS-LIBRARY:accession:{x}"
+
+
+def adduct_key(adduct) -> str:
+    """'[M+H]1+' and '[M+H]+' compare equal (the library's and the GNPS2 library's notation)."""
+    import re as _re
+    return _re.sub(r"\]1([+-])$", r"]\1", str(adduct).strip())
+
+
 def build_spectraresolver_link(usi1: str, usi2: str) -> str:
     """
     Build a spectra-resolver comparison link from two USIs.

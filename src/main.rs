@@ -4,15 +4,29 @@
 //! chemistry/pandas work in a Python compute worker (bin/compute_worker.py).
 
 mod api;
+mod chem;
+mod db;
 mod external;
+mod fasst;
+mod geomasst;
 mod jobs;
+mod library;
+mod lifemasst;
 mod links;
 mod plots;
+mod pyfmt;
+mod records;
+mod redu;
 mod session;
 mod table;
 mod validate;
 mod worker;
 mod workflows;
+
+/// mimalloc gives memory back to the system when big sessions and results are
+/// dropped; glibc's allocator keeps most of it in its per-thread arenas.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use axum::routing::get_service;
 use axum::Router;
@@ -72,9 +86,123 @@ pub struct AppState {
     /// ClassyFire class labels (loaded once from the worker)
     pub classes: tokio::sync::OnceCell<Vec<String>>,
     render_cache: Mutex<HashMap<(String, u32), Vec<u8>>>,
+    /// The FASSTrecords database, when it is on this machine (`PATH_TO_SQLITE`).
+    pub db: Option<Arc<db::Db>>,
+    /// The ReDU table, loaded once and shared by every search (src/redu.rs).
+    redu: tokio::sync::OnceCell<Arc<redu::Redu>>,
+    /// FASST client shared by every search (its pacing and limits are per server)
+    pub fasst: fasst::Fasst,
+    /// GeoMASST's map template and basemap layers, read once
+    geo_assets: tokio::sync::OnceCell<Arc<geomasst::Assets>>,
+    /// structure drawings for GeoMASST's maps, by SMILES
+    svg_cache: Mutex<HashMap<String, String>>,
+    /// LifeMASST's reference tables, read once
+    life: tokio::sync::OnceCell<Arc<lifemasst::LifeData>>,
+    /// the library table's index by InChIKey block and class (src/library.rs)
+    lib_index: tokio::sync::OnceCell<Arc<library::LibIndex>>,
 }
 
 impl AppState {
+    /// The shared ReDU table. It is loaded when the server starts; a search that
+    /// needs it earlier waits for it.
+    pub async fn redu(&self) -> anyhow::Result<Arc<redu::Redu>> {
+        let db = self.db.clone().ok_or_else(|| anyhow::anyhow!("the FASSTrecords database is not on this server"))?;
+        let cache = redu::cache_dir(&self.cfg.root);
+        let r = self
+            .redu
+            .get_or_try_init(|| async move {
+                let path = db.path().to_path_buf();
+                let r = db.run(move |conn| redu::load(conn, &path, &cache)).await?;
+                tracing::info!("ReDU table ready: {} rows, about {} MB", r.len(), r.memory_bytes() / 1_000_000);
+                anyhow::Ok(Arc::new(r))
+            })
+            .await?;
+        Ok(r.clone())
+    }
+
+    /// ClassyFire class labels for the class search: from the library index when
+    /// the database is on this machine, else from the Python worker (remote API).
+    pub async fn classes(&self) -> anyhow::Result<&Vec<String>> {
+        self.classes
+            .get_or_try_init(|| async {
+                match &self.db {
+                    Some(_) => Ok(self.lib_index().await?.class_labels.clone()),
+                    None => self.worker.call_as::<Vec<String>>("molecule_classes", serde_json::json!({})).await,
+                }
+            })
+            .await
+    }
+
+    /// The library table's index (built at start, or read from its copy on disk).
+    pub async fn lib_index(&self) -> anyhow::Result<Arc<library::LibIndex>> {
+        let db = self.db.clone().ok_or_else(|| anyhow::anyhow!("the FASSTrecords database is not on this server"))?;
+        let cache = redu::cache_dir(&self.cfg.root);
+        let ix = self
+            .lib_index
+            .get_or_try_init(|| async move {
+                let path = db.path().to_path_buf();
+                let ix = db.run(move |conn| library::LibIndex::load(conn, &path, &cache)).await?;
+                anyhow::Ok(Arc::new(ix))
+            })
+            .await?;
+        Ok(ix.clone())
+    }
+
+    /// GeoMASST's template and basemap layers (loaded on first use, then shared).
+    pub async fn geo_assets(&self) -> anyhow::Result<Arc<geomasst::Assets>> {
+        let dir = self.cfg.root.join("external/GeoMASST/geomasst");
+        let a = self
+            .geo_assets
+            .get_or_try_init(|| async move { tokio::task::spawn_blocking(move || geomasst::Assets::load(&dir).map(Arc::new)).await? })
+            .await?;
+        Ok(a.clone())
+    }
+
+    /// LifeMASST's reference tables (loaded on first use, then shared).
+    pub async fn life_data(&self) -> anyhow::Result<Arc<lifemasst::LifeData>> {
+        let dir = self.cfg.root.join("external/LifeMASST/data");
+        let d = self
+            .life
+            .get_or_try_init(|| async move { tokio::task::spawn_blocking(move || lifemasst::LifeData::load(&dir).map(Arc::new)).await? })
+            .await?;
+        Ok(d.clone())
+    }
+
+    /// RDKit drawings of molecules (name -> SMILES) for GeoMASST's cards, cached by SMILES.
+    pub async fn structure_svgs(&self, items: &indexmap::IndexMap<String, String>) -> indexmap::IndexMap<String, String> {
+        let mut out = indexmap::IndexMap::new();
+        let mut missing = serde_json::Map::new();
+        {
+            let cache = self.svg_cache.lock().unwrap();
+            for (name, smi) in items {
+                match cache.get(smi) {
+                    Some(svg) => {
+                        out.insert(name.clone(), svg.clone());
+                    }
+                    None => {
+                        missing.insert(name.clone(), serde_json::json!(smi));
+                    }
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let drawn: HashMap<String, String> =
+                self.worker.call_as("structure_svgs", serde_json::json!({"items": missing})).await.unwrap_or_default();
+            let mut cache = self.svg_cache.lock().unwrap();
+            if cache.len() > 5000 {
+                cache.clear();
+            }
+            for (name, smi) in items {
+                if let Some(svg) = drawn.get(name) {
+                    cache.insert(smi.clone(), svg.clone());
+                    out.insert(name.clone(), svg.clone());
+                }
+            }
+        }
+        // in the order asked for
+        items.keys().filter_map(|k| out.get(k).map(|v| (k.clone(), v.clone()))).collect()
+    }
+
     /// RDKit depiction of a SMILES (cached).
     pub async fn render_png(&self, smiles: &str, size: u32) -> Option<Vec<u8>> {
         let key = (smiles.to_string(), size);
@@ -103,7 +231,20 @@ async fn main() -> anyhow::Result<()> {
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let static_dir = cfg.root.join("static");
 
+    let db_path = db::configured_path();
+    let db = db::Db::open(&db_path)?;
+    match &db {
+        Some(_) => tracing::info!("FASSTrecords database: {}", db_path.display()),
+        None => tracing::warn!("no FASSTrecords database at {} (PATH_TO_SQLITE): its steps go to the Python worker", db_path.display()),
+    }
     let state = Arc::new(AppState {
+        db,
+        redu: tokio::sync::OnceCell::new(),
+        fasst: fasst::Fasst::new()?,
+        geo_assets: tokio::sync::OnceCell::new(),
+        svg_cache: Mutex::new(HashMap::new()),
+        life: tokio::sync::OnceCell::new(),
+        lib_index: tokio::sync::OnceCell::new(),
         sessions: session::SessionStore::new(cfg.session_dir.clone()),
         jobs: jobs::JobStore::default(),
         worker: worker::PyWorker::new(cfg.python.clone(), cfg.root.clone()),
@@ -113,15 +254,30 @@ async fn main() -> anyhow::Result<()> {
         cfg,
     });
     state.worker.start().await?;
-
-    // Housekeeping: drop idle sessions from memory and old finished jobs.
-    {
+    if state.db.is_some() {
         let st = state.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(300));
+            if let Err(e) = st.redu().await {
+                tracing::error!("could not load the ReDU table: {e:#}");
+            }
+            if let Err(e) = st.lib_index().await {
+                tracing::error!("could not index the library table: {e:#}");
+            }
+        });
+    }
+
+    // Housekeeping: sessions nobody used for SESSION_IDLE_MINUTES (20) leave the
+    // memory (they stay on disk and are read again when reopened), so memory
+    // follows the people active now, not everyone of the last hours; old
+    // finished jobs are dropped.
+    {
+        let st = state.clone();
+        let idle = std::env::var("SESSION_IDLE_MINUTES").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(20).max(1);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
             loop {
                 tick.tick().await;
-                st.sessions.evict_idle(Duration::from_secs(4 * 3600));
+                st.sessions.evict_idle(Duration::from_secs(idle * 60));
                 st.jobs.cleanup(Duration::from_secs(3600));
             }
         });

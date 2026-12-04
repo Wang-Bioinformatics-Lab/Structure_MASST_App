@@ -29,6 +29,7 @@ if PKG_PATH not in sys.path:
 from gnpsdata import fasst
 from bin.fasst_rate import submit_with_rate_limit
 from bin.massbank_spectra import accession_of, massbank_spectrum
+from bin.linkouts import adduct_key, library_usi
 
 
 # FASST2: same production endpoints (POST /search, GET /search/result/{id}), a larger index,
@@ -37,28 +38,16 @@ FASST_API_SERVER_URL = os.environ.get("FASST_API_SERVER_URL", "https://fasst2.gn
 
 def _as_usi(x: str) -> str:
     """Return a full mzspec USI given either a full USI or a library accession."""
-    x = str(x).strip()
-    if x.startswith("mzspec:"):
-        return x
-    # fallback to your existing logic for CCMSLIB / MassBank accessions
-    return make_library_usi(x)
+    return library_usi(x)
 
 
 def _as_lib_usi(x: str) -> str:
     """Return the 'library-side' USI for linkouts (works for full USIs too)."""
-    x = str(x).strip()
-    if x.startswith("mzspec:"):
-        return x
-    if x.startswith("CCMSLIB"):
-        return f"mzspec:GNPS:GNPS-LIBRARY:accession:{x}"
-    return f"mzspec:MASSBANK::accession:{x}"
+    return library_usi(x)
 
 
 def make_library_usi(lib_id):
-    if lib_id.startswith("CCMSLIB"):
-        return "mzspec:GNPS:GNPS-LIBRARY:accession:{}".format(lib_id)
-    else:
-        return "mzspec:MASSBANK::accession:{}".format(lib_id)
+    return library_usi(lib_id)
 
 
 def _fasst_query(sid):
@@ -300,23 +289,23 @@ def retrieve_raw_data_matches(
     redu_enriched["lib_usi"] = redu_enriched["query_spectrum_id"].apply(_as_lib_usi)
 
     if 'Modified' in redu_enriched.columns:
+        # ModiFinder (apps.gnps2.org/modifinder): the query's structure and library
+        # spectrum (known) against the matched spectrum (modified, structure
+        # unknown). It knows H, Na and K as charge carriers and deprotonation,
+        # so ammonium and halide adducts get no link.
         def build_modifinder_link(row):
-            usi1 = quote_plus(f"{row['USI']}")
-            usi2 = quote_plus(row['lib_usi'])
             return (
-                f"https://modifinder.gnps2.org/"
-                f"?USI1={usi2}"
-                f"&USI2={usi1}"
-                f"&SMILES1={quote_plus(row['query_smiles'])}"
-                f"&SMILES2&Helpers=&adduct={quote_plus(row['Adduct'])}"
-                "&ppm_tolerance=25&filter_peaks_variable=0.01"
+                "https://apps.gnps2.org/modifinder"
+                f"?smiles={quote_plus(str(row['query_smiles']))}"
+                f"&usiK={quote_plus(str(row['lib_usi']))}"
+                f"&usiM={quote_plus(str(row['USI']))}"
+                f"&adduct={quote_plus(adduct_key(row['Adduct']))}"
+                "&ppm=25"
             )
-               
 
         redu_enriched["modification_site"] = redu_enriched.apply(
             lambda row: build_modifinder_link(row)
-            if (row["Modified"] != "no" and row["Adduct"] in 
-                ['[M+H]1+', '[M-H]1', '[M+Na]1+', '[M+NH4]1+', '[M+K]1+', '[M+Cl]1-', '[M+Br]1-'])
+            if (row["Modified"] != "no" and adduct_key(row["Adduct"]) in {"[M+H]+", "[M-H]-", "[M+Na]+", "[M+K]+"})
             else '',
             axis=1
         )
@@ -643,12 +632,7 @@ def retrieve_raw_data_matches_from_peaks(
     # Build lib_usi from GNPSLibraryAccession (available as spectrum_id after rename)
     if "spectrum_id" in redu_enriched.columns:
         redu_enriched["lib_usi"] = redu_enriched["spectrum_id"].apply(
-            lambda x: (
-                x if isinstance(x, str) and x.startswith("mzspec:")
-                else f"mzspec:GNPS:GNPS-LIBRARY:accession:{x}" if isinstance(x, str) and x.startswith("CCMSLIB")
-                else f"mzspec:MASSBANK::accession:{x}" if isinstance(x, str) and x.strip()
-                else ""
-            )
+            lambda x: library_usi(x) if isinstance(x, str) and x.strip() else ""
         )
     else:
         redu_enriched["lib_usi"] = ""

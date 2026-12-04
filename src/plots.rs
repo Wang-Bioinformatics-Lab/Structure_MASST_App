@@ -76,11 +76,13 @@ pub fn library_sankey(df: &Table) -> Option<Value> {
     let cols: Vec<Vec<String>> = stages
         .iter()
         .zip(fills)
-        .map(|(s, fill)| {
-            df.column_values(s)
+        .map(|(s_name, fill)| {
+            df.column_values(s_name)
                 .iter()
                 .map(|v| {
                     let s = value_to_string(v);
+                    // ion modes come as "positive" and "Positive": one node
+                    let s = if *s_name == "Ion_Mode" { s.to_lowercase() } else { s };
                     if v.is_null() || s == "nan" { fill.to_string() } else { s }
                 })
                 .collect()

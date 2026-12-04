@@ -2,7 +2,7 @@
 name = "structure-masst"
 version = "0.1.0"
 edition = "2021"
-description = "StructureMASST web app (Rust server; RDKit/pandas compute stays in bin/compute_worker.py)"
+description = "StructureMASST web app (Rust server; RDKit chemistry, LifeMASST and GeoMASST stay in bin/compute_worker.py)"
 publish = false
 
 [[bin]]
@@ -16,8 +16,13 @@ base64 = "0.22"
 csv = "1"
 dotenvy = "0.15"
 indexmap = { version = "2", features = ["serde"] }
+mimalloc = { version = "0.1", default-features = false }
+# structure clean-up (parent compounds); v0.3.2 is not on crates.io yet
+oxidane = { git = "https://github.com/um-univie/oxidane", tag = "v0.3.2" }
+parquet = { version = "60", default-features = false, features = ["zstd"] }
 percent-encoding = "2"
 rand = "0.8"
+rusqlite = { version = "0.43", features = ["bundled"] }
 sha1_smol = "1"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -28,6 +33,7 @@ tower = "0.5"
 tower-http = { version = "0.6", features = ["fs", "trace", "compression-gzip", "set-header"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zstd = "0.14"
 
 [profile.release]
 opt-level = 3

@@ -1331,13 +1331,8 @@ def main():
                     # optional link columns (same as app; best-effort)
                     if not redu_df_part.empty:
                         if "query_spectrum_id" in redu_df_part.columns:
-                            redu_df_part["lib_usi"] = redu_df_part["query_spectrum_id"].astype(str).apply(
-                                lambda x: (
-                                    x if x.startswith("mzspec:")
-                                    else f"mzspec:GNPS:GNPS-LIBRARY:accession:{x}" if x.startswith("CCMSLIB")
-                                    else f"mzspec:MASSBANK::accession:{x}"
-                                )
-                            )
+                            from bin.linkouts import library_usi
+                            redu_df_part["lib_usi"] = redu_df_part["query_spectrum_id"].astype(str).apply(library_usi)
 
                             if build_spectraresolver_link is not None and "USI" in redu_df_part.columns:
                                 redu_df_part["best_spectral_match"] = redu_df_part.apply(

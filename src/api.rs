@@ -162,10 +162,7 @@ async fn state(Sess(sid, s): Sess) -> ApiResult<Json<Value>> {
 
 /// ClassyFire class labels for the "Class Label" dropdown (loaded once).
 async fn classes(State(app): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
-    let labels = app
-        .classes
-        .get_or_try_init(|| async { app.worker.call_as::<Vec<String>>("molecule_classes", json!({})).await })
-        .await?;
+    let labels = app.classes().await?;
     Ok(Json(json!({"classes": labels})))
 }
 

@@ -3,12 +3,51 @@
 ### Architecture
 
 The web app is a Rust server (`src/`, axum) that serves the browser UI
-(`static/`) and a JSON API. Chemistry and data work stays in Python: the server
-starts one long-lived compute worker (`bin/compute_worker.py`) that calls the
-existing `bin/` and `external/` modules (RDKit, masst_records, FASST, LifeMASST,
-GeoMASST) over a JSON-lines pipe. Worker processes are forked from a forkserver
-that preloads the ReDU table and the class labels, like the former Celery
-worker did, so Redis and the separate worker container are no longer needed.
+(`static/`) and a JSON API, and does most of the work itself:
+
+| step | where |
+|---|---|
+| library search, exact structure and class (an index of the library table) | `src/library.rs` |
+| FASSTrecords search | `src/records.rs` (database through read-only pooled connections, `src/db.rs`) |
+| FASST search | `src/fasst.rs` |
+| ReDU annotation of the matches | `src/redu.rs` |
+| GeoMASST map | `src/geomasst/` (GeoMASST's own template and layers, `external/GeoMASST/geomasst/assets/`) |
+| LifeMASST setup, Wikidata organisms, merge onto the tree | `src/lifemasst/` |
+
+Structures are cleaned up in the server with oxidane (pure Rust,
+github.com/um-univie/oxidane, `src/chem.rs`): a query is searched as the parent
+compound a spectral library records - metal salts disconnected, the canonical
+tautomer, the neutral protonation state, counterions and solvents dropped - so a
+sodium salt or a hydrochloride finds the compound's spectra (formerly RDKit's
+tautomer canonicalization and neutralization, which kept salts and took ~60 ms a
+structure; oxidane takes ~0.5 ms). The exact search looks up the InChIKey block of
+the cleaned structure and of the structure as typed, so nothing that was found
+before is missed. What needs RDKit runs in Python - telling SMILES from SMARTS,
+drawing structures, InChIKeys, substructure and similarity matching - as do
+LifeMASST's tree viewer and its map of plant distributions. The server starts one long-lived compute
+worker (`bin/compute_worker.py`) that calls the `bin/` and `external/` modules
+over a JSON-lines pipe, from worker processes forked from a forkserver that has
+imported them (RDKit, pandas, SciPy, Biopython, geopandas, folium) once, so no
+step starts a Python interpreter of its own. Redis and the separate worker
+container of the Celery era are no longer needed.
+
+Data everyone's searches use is held once, by the server, and shared by every
+search of every user:
+
+- the ReDU table (1.4 million rows): about 220 MB, kept compact (each column a
+  dictionary of its values and a one- or two-byte code per row);
+- an index of the library table by InChIKey block and ClassyFire class (about
+  60 MB): an exact or class search reads only its own rows instead of the whole
+  1.5-million-row table (0.2 s instead of several seconds);
+- LifeMASST's reference tables and local Wikidata copy, GeoMASST's template and
+  basemap layers.
+
+A FASST search waits minutes for FASST without occupying anything but a little
+memory, and what FASST limits per client - its pacing after a 429, the v2 API's
+searches at once - is counted for the whole server, so many people can search at
+the same time. A session's results stay in memory while it is used and leave it
+after `SESSION_IDLE_MINUTES` (20) without a request; they are read from the
+session folder again when the session is reopened.
 
 | Former (Streamlit)                              | Now                                                   |
 |-------------------------------------------------|-------------------------------------------------------|
@@ -22,21 +61,37 @@ worker did, so Redis and the separate worker container are no longer needed.
 Pages: `/` (StructureMASST), `/domainmasst`, `/geomasst`, `/lifemasst`.
 
 Environment: `PORT` (5000), `STRUCTUREMASST_PYTHON` (the conda env's python),
-`SESSION_DIR`, `WORKER_PROCESSES` (4), `PRELOAD_REDU` (1), `SMARTS_API_KEY` (or
-`keys.env`), `MAX_BATCH_QUERIES` (100) and `MAX_BATCH_MB` (10) - the most
-molecules or spectra, and MB, a batch file (CSV or MGF) may have -
-`STRUCTUREMASST_CACHE_DIR` (`cache/`), plus `PATH_TO_SQLITE` and
-`LIFEMASST_SCRATCH` below.
+`SESSION_DIR`, `WORKER_PROCESSES` (4), `SMARTS_API_KEY` (or `keys.env`),
+`MAX_BATCH_QUERIES` (100) and `MAX_BATCH_MB` (10) - the most molecules or
+spectra, and MB, a batch file (CSV or MGF) may have - `STRUCTUREMASST_CACHE_DIR`
+(`cache/`), `DB_CONNECTIONS` (8, database queries at once), `FASST_API_SERVER_URL`
+(`https://fasst2.gnps2.org`), `FASST_COMPAT_IN_FLIGHT` (100, FASST searches in
+flight at once for the whole server), `SESSION_IDLE_MINUTES` (20), plus
+`PATH_TO_SQLITE` and `LIFEMASST_SCRATCH` below.
 
-The compute worker keeps the whole ReDU table in memory, shared by its
-processes. It holds repeated values as categories (about 0.6 GB for 1.4 million
-rows, instead of 5.5 GB as plain strings) and keeps a copy (Arrow feather) in
-`STRUCTUREMASST_CACHE_DIR`: the first start after the database file changes reads
-the database (about a minute), every later start reads the copy in seconds.
+The server keeps copies of the compact ReDU table and of the library index in
+`STRUCTUREMASST_CACHE_DIR` (about 12 and 15 MB): the first start after the
+database file changes reads the database (10 to 20 seconds), every later start
+reads the copies in about a second.
+Without the database on the machine, the Python worker asks the remote
+FASSTrecords API instead (slow; `PRELOAD_REDU=1` loads its ReDU table up front).
 
 Development: `make ketcher` (download the structure editor), `make test`,
 `make run-local` (with `StructureMASST_env` active). After `requirements.yml`
 changes, update the environment: `mamba env update -n StructureMASST_env -f requirements.yml`.
+
+### PhyloPic silhouettes in LifeMASST's tree viewer
+
+The tree viewer draws silhouettes from PhyloPic for groups of the tree, and only
+public-domain ones (CC0 or the Public Domain Mark), which need no attribution:
+PhyloPic is asked for images without attribution, non-commercial or share-alike
+terms (`filter_license_by/nc/sa=false`), and each image's own licence is checked
+again before it is used. (Before 2026-12-04 the viewer sent a `filter_license`
+parameter PhyloPic ignores, so it could show CC BY and CC BY-SA images without
+their attribution.) Silhouettes are cached in `phylopic/` of the app's cache
+folder (`STRUCTUREMASST_CACHE_DIR`, `cache/`; `PHYLOPIC_CACHE_DIR` to put them
+elsewhere), which docker-compose keeps on the host; "no public-domain image" is
+cached too and asked again after 30 days, a failed request is not cached.
 
 ### Reference data for LifeMASST and GeoMASST
 
@@ -80,23 +135,33 @@ Two environment variables matter for a local (non-docker) checkout:
 what is fetched, and why.
 
 With docker-compose the prepared reference data stays on the host in `external/`,
-### PhyloPic silhouettes in LifeMASST's tree viewer
-
-The tree viewer draws silhouettes from PhyloPic for groups of the tree, and only
-public-domain ones (CC0 or the Public Domain Mark), which need no attribution:
-PhyloPic is asked for images without attribution, non-commercial or share-alike
-terms (`filter_license_by/nc/sa=false`), and each image's own licence is checked
-again before it is used. (Before 2026-12-04 the viewer sent a `filter_license`
-parameter PhyloPic ignores, so it could show CC BY and CC BY-SA images without
-their attribution.) Silhouettes are cached in `phylopic/` of the app's cache
-folder (`STRUCTUREMASST_CACHE_DIR`, `cache/`; `PHYLOPIC_CACHE_DIR` to put them
-elsewhere), which docker-compose keeps on the host; "no public-domain image" is
-cached too and asked again after 30 days, a failed request is not cached.
-
 which is mounted into the container, so it survives rebuilds. LifeMASST no longer
 uses Nextflow: the `work/` folder earlier versions mounted for Nextflow's work
 directory and conda environments (often several GB) is not used any more and can
 be deleted.
+
+### A new FASSTrecords database
+
+The database is built outside this repository; the app reads it as it is. When
+`masst_records.sqlite` is replaced (e.g. by one built from the GNPS2 library,
+`https://library.gnps2.org/api/exports/merged/All_GNPS/spectra`), the server's
+copies of the ReDU table and of the library index are rebuilt at its next start
+(they are named after the database file's size and modification time) and the old
+ones removed; nothing else needs to be done, as long as the tables keep these
+columns:
+
+| table | columns the app reads |
+|---|---|
+| `library_table` | `spectrum_id`, `spectrum_id_int`, `representative_spectrum_int` (one spectrum per cluster is searched), `InChIKey_smiles_firstBlock` (exact search), `classyfire_superclass/_class/_subclass/_direct_parent` (class search and list), `Smiles`, `Compound_Name`, `Adduct`, `Precursor_MZ`, `ExactMass`, `ppmBetweenExpAndThMass`, `msMassAnalyzer`, `Ion_Mode`, `collision_energy`, `GNPS_library_membership`; `fp_pattern`, `fp_morgan`, `fp_morgan_popcnt` (RDKit fingerprints, substructure and similarity search) |
+| `masst_table` | `spectrum_id_int`, `mri_id_int`, `scan_id`, `cosine`, `matching_peaks`, `annotation_rank` |
+| `redu_table` | as `bin/update_redu_table.py` writes it (`USI`, `mri_id_int`, the ReDU columns) |
+
+Values in either library's spelling are understood: spectrum ids `CCMSLIB...` and
+the GNPS2 library's `GNPS2LIB...` (both linked and searched in FASST as GNPS
+library USIs) and MassBank's `MSBNK-...`; adducts written `[M+H]1+` or `[M+H]+`;
+mass analyzers in any case (`ion trap`, `Ion Trap`; quadrupoles, ion traps and
+`QQQ` are left out of the exact and class searches as before); ion modes in any
+case.
 
 ### Updating ReDU in the FASSTrecords database
 
@@ -144,6 +209,17 @@ https://<host>/?session=<id>&smiles=CN1C%3DNC2C1C(%3DO)N(C(%3DO)N2C)C&searchtype
 - Whoever has a link with a session in it can see and change that session.
 - **↺ New session** in the menu starts an empty session (results and form); the
   previous session stays available under its address, which the new page links to.
+
+### Finding text in tables
+
+Every table has a find field above it, which looks in all its text columns, and one
+under each column header, which looks in that column only. Typing jumps to the
+first row containing the text (in any case), Enter to the next one, Shift+Enter to
+the previous one, Esc clears the field. Several fields narrow down together: a row
+has to contain each text. What was found is marked, the cell jumped to is outlined,
+and a count ("3 of 17") shows where you are. Nothing is hidden, and the order
+follows the table's sorting. Columns of links or structure images have no field
+(`tableFind` in `static/common.js`).
 
 ### Scores in FASST mode
 
@@ -199,14 +275,3 @@ map, to try out ways of reading one before we settle on some: names for the mass
 shifts from their exact masses, a mass-shift spectrum above the maps, fading by
 score, only analogues found where the parent was, and colouring by kind of
 transformation or by the share of analogues at a site (see the GeoMASST README).
-### Finding text in tables
-
-Every table has a find field above it, which looks in all its text columns, and one
-under each column header, which looks in that column only. Typing jumps to the
-first row containing the text (in any case), Enter to the next one, Shift+Enter to
-the previous one, Esc clears the field. Several fields narrow down together: a row
-has to contain each text. What was found is marked, the cell jumped to is outlined,
-and a count ("3 of 17") shows where you are. Nothing is hidden, and the order
-follows the table's sorting. Columns of links or structure images have no field
-(`tableFind` in `static/common.js`).
-

@@ -92,10 +92,12 @@ def op_detect(args):
 def op_prepare_queries(args):
     """
     For each {"query", "type"?}: infer the type when missing (USI, SMILES, SMARTS)
-    and harmonize SMILES (tautomerize + neutralize). Returns
-    [{"query", "type", "original_smiles"}].
+    and, unless "standardize" is false, harmonize SMILES (tautomerize + neutralize;
+    the server cleans structures itself with oxidane and asks for detection only).
+    Returns [{"query", "type", "original_smiles"}].
     """
     from bin.match_smiles import detect_smiles_or_smarts
+    standardize = args.get("standardize", True)
     out = []
     for q in args["queries"]:
         query = str(q["query"]).strip()
@@ -105,7 +107,8 @@ def op_prepare_queries(args):
         original = ""
         if typ == "smiles":
             original = query
-            query = _standardize(query)
+            if standardize:
+                query = _standardize(query)
         out.append({"query": query, "type": typ, "original_smiles": original})
     return out
 
@@ -311,9 +314,13 @@ def op_geomasst_html(args):
     from bin.scores import as_cosine
     # GeoMASST ranks a marker's matches by Cosine, whichever score FASST used
     df_hits = _date_ranges_to_start(as_cosine(_table_to_df(args["table"])))
+    # the background layer comes from the server's shared ReDU table; without the
+    # database on this machine it is asked from the API here
+    background = args.get("background")
+    df_background = _table_to_df(background) if background is not None else load_environmental_context(df_hits)
     html = build_geomasst_map_html(
         df_hits=df_hits,
-        df_background=_date_ranges_to_start(load_environmental_context(df_hits)),
+        df_background=_date_ranges_to_start(df_background),
         compound_name=args.get("compound_name") or "",
         max_molecule_maps=int(args.get("max_molecule_maps", 5)),
         structures=args.get("structures") or {},
@@ -321,6 +328,102 @@ def op_geomasst_html(args):
     with open(args["out_path"], "w", encoding="utf-8") as fh:
         fh.write(html)
     return args["out_path"]
+
+
+def _run_script(path, argv, cwd):
+    """Run a script's __main__ in this (preloaded) process: no interpreter start,
+    no re-import of pandas, SciPy, geopandas... - the libraries are already here."""
+    import runpy
+    old_argv, old_cwd = sys.argv, os.getcwd()
+    try:
+        os.chdir(cwd)
+        sys.argv = [str(path)] + [str(a) for a in argv]
+        try:
+            runpy.run_path(str(path), run_name="__main__")
+        except SystemExit as e:
+            if e.code not in (None, 0):
+                raise RuntimeError(str(e.code)) from None
+    finally:
+        sys.argv = old_argv
+        os.chdir(old_cwd)
+    return True
+
+
+def op_tree_heatmap(args):
+    """LifeMASST's tree viewer (bin/make_tree_heatmap.py) for a run folder."""
+    return _run_script(os.path.join(ROOT, "bin", "make_tree_heatmap.py"), args["argv"], args["cwd"])
+
+
+def op_plant_map(args):
+    """LifeMASST's map of plant distributions (make_map_integration.py) for a run folder."""
+    return _run_script(os.path.join(ROOT, "external", "LifeMASST", "code", "make_map_integration.py"), args["argv"], args["cwd"])
+
+
+def op_exact_keys(args):
+    """What the exact library search looks a structure up by: its InChIKey block
+    and its monoisotopic mass (as get_library_table computed them), for "smiles",
+    or a list of them for "items" (None for one that does not parse)."""
+    from rdkit import Chem, RDLogger
+    from rdkit.Chem import Descriptors, inchi
+    RDLogger.DisableLog("rdApp.*")
+
+    def keys(smi):
+        mol = Chem.MolFromSmiles(smi) if smi else None
+        if mol is None:
+            return None
+        return {"block": inchi.MolToInchiKey(mol).split("-")[0], "mass": Descriptors.ExactMolWt(mol)}
+
+    if "items" in args:
+        return [keys(s) for s in args["items"]]
+    k = keys(args["smiles"])
+    if k is None:
+        raise ValueError(f"Invalid SMILES: {args['smiles']}")
+    return k
+
+
+def op_inchikey_blocks(args):
+    """First InChIKey block (connectivity) per SMILES, "" when it does not parse."""
+    from rdkit import Chem, RDLogger
+    RDLogger.DisableLog("rdApp.*")
+    out = []
+    for smi in args["items"]:
+        mol = Chem.MolFromSmiles(smi) if smi else None
+        out.append(Chem.MolToInchiKey(mol).split("-")[0] if mol is not None else "")
+    return out
+
+
+def _query_mol(query, kind):
+    from rdkit import Chem, RDLogger
+    RDLogger.DisableLog("rdApp.*")
+    return Chem.MolFromSmarts(query) if kind == "smarts" else Chem.MolFromSmiles(query)
+
+
+def op_pattern_fp(args):
+    """The query's pattern fingerprint as LifeMASST's Wikidata copy stores it (hex), or None."""
+    sys.path.insert(0, os.path.join(ROOT, "external", "LifeMASST", "code"))
+    from wikidata_local import _fingerprint
+    q = _query_mol(args["query"], args.get("kind"))
+    return None if q is None else _fingerprint(q).hex()
+
+
+def op_substructure_hits(args):
+    """Indices of the SMILES that contain the query (after the server's fingerprint screen)."""
+    from rdkit import Chem
+    q = _query_mol(args["query"], args.get("kind"))
+    if q is None:
+        return []
+    hits = []
+    for i, smi in enumerate(args.get("smiles") or []):
+        mol = Chem.MolFromSmiles(smi) if smi else None
+        if mol is not None and mol.HasSubstructMatch(q):
+            hits.append(i)
+    return hits
+
+
+def op_structure_svgs(args):
+    """RDKit drawings of the GeoMASST map's molecules ({name: smiles} -> {name: markup})."""
+    from geomasst.map import _structure_svg
+    return {name: _structure_svg(smiles) for name, smiles in (args.get("items") or {}).items()}
 
 
 LIGHT_OPS = {
@@ -333,6 +436,10 @@ LIGHT_OPS = {
     "parse_mgf": op_parse_mgf,
     "read_tsv": op_read_tsv,
     "prep_status": op_prep_status,
+    "structure_svgs": op_structure_svgs,
+    "inchikey_blocks": op_inchikey_blocks,
+    "exact_keys": op_exact_keys,
+    "pattern_fp": op_pattern_fp,
 }
 HEAVY_OPS = {
     "molecule_classes": op_molecule_classes,
@@ -344,6 +451,9 @@ HEAVY_OPS = {
     "lifemasst_setup": op_lifemasst_setup,
     "dedup_molecules": op_dedup_molecules,
     "geomasst_html": op_geomasst_html,
+    "substructure_hits": op_substructure_hits,
+    "tree_heatmap": op_tree_heatmap,
+    "plant_map": op_plant_map,
 }
 
 

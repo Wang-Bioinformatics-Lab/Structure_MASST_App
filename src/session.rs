@@ -132,12 +132,19 @@ impl SessionStore {
         Some(s)
     }
 
-    /// Drop sessions from memory that were idle for longer than `max_idle` (state stays on disk).
+    /// Drop sessions from memory that were idle for longer than `max_idle` (state
+    /// stays on disk). A session a running job still holds stays, so that the
+    /// job's results land in the same session object a later request sees.
     pub fn evict_idle(&self, max_idle: Duration) {
         let mut map = self.sessions.lock().unwrap();
-        map.retain(|_, s| match s.try_lock() {
-            Ok(g) => g.last_access.elapsed() < max_idle,
-            Err(_) => true,
+        map.retain(|_, s| {
+            if Arc::strong_count(s) > 1 {
+                return true;
+            }
+            match s.try_lock() {
+                Ok(g) => g.last_access.elapsed() < max_idle,
+                Err(_) => true,
+            }
         });
     }
 }

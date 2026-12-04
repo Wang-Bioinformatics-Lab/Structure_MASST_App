@@ -35,7 +35,7 @@ if PKG_PATH not in sys.path:
 from bin.run_masstRecords_queries import get_library_table, get_masst_and_redu_tables
 from bin.workflow_stepwise import retrieve_raw_data_matches
 from bin.match_smiles import detect_smiles_or_smarts, neutralize_atoms, tautomerize_smiles
-from bin.linkouts import build_dashboard_eic_url, build_spectraresolver_link
+from bin.linkouts import build_dashboard_eic_url, build_spectraresolver_link, library_usi
 
 try:
     from formula_validation.Formula import Formula
@@ -233,11 +233,7 @@ def _pick_best_compound_name(names: pd.Series) -> str:
 
 
 def _usi_viewer_link(query_spectrum_id: str) -> str:
-    x = str(query_spectrum_id)
-    if x.startswith("CCMSLIB"):
-        usi1 = f"mzspec%3AGNPS%3AGNPS-LIBRARY%3Aaccession%3A{x}"
-    else:
-        usi1 = f"mzspec%3AMASSBANK%3A%3Aaccession%3A{x}"
+    usi1 = library_usi(query_spectrum_id).replace(":", "%3A")
 
     return (
         "http://metabolomics-usi.gnps2.org/dashinterface"
@@ -318,12 +314,7 @@ def _add_match_links(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
 
     if "query_spectrum_id" in out.columns:
-        out["lib_usi"] = out["query_spectrum_id"].astype(str).apply(
-            lambda x: (
-                f"mzspec:GNPS:GNPS-LIBRARY:accession:{x}" if x.startswith("CCMSLIB")
-                else f"mzspec:MASSBANK::accession:{x}"
-            )
-        )
+        out["lib_usi"] = out["query_spectrum_id"].astype(str).apply(library_usi)
 
     if "USI" in out.columns and "lib_usi" in out.columns:
         out["best_spectral_match"] = out.apply(

@@ -184,7 +184,9 @@ def detect_smiles_or_smarts(s: str) -> str:
         r"D\d", r"H\d",   # degree or hydrogen count
         r"R\d?",          # ring membership (rare in SMILES)
         r"X\d",           # connectivity
-        r"a", r"A",       # aromatic / aliphatic queries
+        # aromatic / aliphatic atom queries - not the a and A of element symbols
+        # (Na, Ca, Ba, Al, Ag, As, ...), which made every sodium salt a SMARTS
+        r"(?<![A-Z])a", r"A(?![cglmrstu])",
     ]
 
     if mol_smiles and not mol_smarts:

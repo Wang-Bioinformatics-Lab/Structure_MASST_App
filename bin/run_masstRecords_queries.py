@@ -20,7 +20,7 @@ import math
 import json
 import urllib.parse
 from pathlib import Path
-from bin.linkouts import build_dashboard_eic_url, build_spectraresolver_link
+from bin.linkouts import build_dashboard_eic_url, build_spectraresolver_link, library_usi
 from bin.shared_data import decategorize, get_redu_table_cached
 
 
@@ -383,7 +383,7 @@ def get_library_table(
             f"WHERE InChIKey_smiles_firstBlock = '{prefix}' "
             f"AND ABS(ExactMass - {precursor_mz}) <= {mass_tolerance} "
             "AND ppmBetweenExpAndThMass <= 20 "
-            "AND (msMassAnalyzer NOT IN ('quadrupole', 'ion trap') OR msMassAnalyzer IS NULL)"
+            "AND (lower(msMassAnalyzer) NOT IN ('quadrupole', 'ion trap', 'qqq') OR msMassAnalyzer IS NULL)"
         )
         library_df = fetch(lib_sql)
 
@@ -421,7 +421,7 @@ def get_library_table(
                 SELECT MIN(l.spectrum_id_int) AS rep_id
                 FROM library_table AS l
                 WHERE l.ppmBetweenExpAndThMass <= 20
-                AND (l.msMassAnalyzer NOT IN ('quadrupole', 'ion trap') OR l.msMassAnalyzer IS NULL)
+                AND (l.lower(msMassAnalyzer) NOT IN ('quadrupole', 'ion trap', 'qqq') OR l.msMassAnalyzer IS NULL)
                 AND (
                     l.GNPS_library_membership NOT LIKE 'MULTIPLEX-SYNTHESIS-LIBRARY-%'
                     AND l.InChIKey_smiles_firstBlock IS NOT NULL
@@ -490,7 +490,7 @@ def get_library_table(
         FROM library_table
         WHERE InChIKey_smiles_firstBlock IN ({ids})
         AND ppmBetweenExpAndThMass <= 20
-        AND (msMassAnalyzer NOT IN ('quadrupole', 'ion trap') OR msMassAnalyzer IS NULL)
+        AND (lower(msMassAnalyzer) NOT IN ('quadrupole', 'ion trap', 'qqq') OR msMassAnalyzer IS NULL)
         AND Smiles IS NOT NULL
         AND GNPS_library_membership NOT LIKE 'MULTIPLEX-SYNTHESIS-LIBRARY-%'
         AND Smiles != ''
@@ -592,7 +592,7 @@ def get_library_table(
         lib_sql = (
             "SELECT " + ", ".join(library_column_list) +
             " FROM library_table "
-            "WHERE (msMassAnalyzer NOT IN ('quadrupole', 'ion trap') OR msMassAnalyzer IS NULL) "
+            "WHERE (lower(msMassAnalyzer) NOT IN ('quadrupole', 'ion trap', 'qqq') OR msMassAnalyzer IS NULL) "
             f"AND ('{molecule_class}' IN (classyfire_superclass, classyfire_class, classyfire_subclass, classyfire_direct_parent))"
         )
 
@@ -824,12 +824,7 @@ def get_masst_and_redu_tables(
         redu_df['Delta Mass'] = 0
 
         # make library usis for the links
-        redu_df["lib_usi"] = redu_df["query_spectrum_id"].apply(
-            lambda x: (
-                f"mzspec:GNPS:GNPS-LIBRARY:accession:{x}" if x.startswith("CCMSLIB")
-                else f"mzspec:MASSBANK::accession:{x}" 
-            )
-        )                    
+        redu_df["lib_usi"] = redu_df["query_spectrum_id"].apply(library_usi)                    
         # in every row add USI + :scan: + scan_id (as str)
         redu_df["scan_id"] = pd.to_numeric(redu_df["scan_id"], errors="raise").astype(int)
         redu_df["USI"] = redu_df["mri"] + ":scan:" + redu_df["scan_id"].astype(str)
