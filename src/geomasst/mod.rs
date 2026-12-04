@@ -88,7 +88,6 @@ pub struct Assets {
     landcover: String,
     detail_svg: String,
     has_landcover: bool,
-    has_basins: bool,
 }
 
 fn read_asset(p: &Path) -> String {
@@ -169,7 +168,6 @@ impl Assets {
             landcover: payload("world_landcover_equirect.json", "landCoverData"),
             detail_svg: detail_svg(&dir),
             has_landcover: dir.join("world_landcover_equirect.json").exists(),
-            has_basins: dir.join("world_basins_equirect.json").exists(),
         })
     }
 }
@@ -1708,7 +1706,7 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
     } else {
         "Showing the parent and all analogues together. Pick deltas to give each its own map.".to_string()
     };
-    let replacements: [(&str, String); 31] = [
+    let replacements: [(&str, String); 30] = [
         ("__CFG__", json_dumps(&cfg, true, false)),
         ("__NO_DATE__", thousands(n_no_date as i64)),
         ("__NO_DEPTH__", thousands(n_no_depth as i64)),
@@ -1731,7 +1729,6 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
         ("__CTX_DS_STYLE__", if bg_has_ds { "" } else { "display:none" }.into()),
         ("__DETAIL_ROW_STYLE__", if detail { "" } else { "display:none" }.into()),
         ("__LC_ROW_STYLE__", if assets.has_landcover { "" } else { "display:none" }.into()),
-        ("__BASIN_ROW_STYLE__", if assets.has_basins { "" } else { "display:none" }.into()),
         ("__DETAIL_CHECKED__", if detail { "checked" } else { "" }.into()),
         ("__DETAIL_CLASS__", if detail { " detail-on names-country" } else { "" }.into()),
         ("__DEFS__", if detail { assets.detail_svg.clone() } else { String::new() }),
