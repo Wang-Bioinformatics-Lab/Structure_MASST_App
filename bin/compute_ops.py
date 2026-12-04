@@ -290,44 +290,12 @@ def op_dedup_molecules(args):
     return args["out_path"]
 
 
-def _date_ranges_to_start(df):
-    """
-    ReDU has some collection dates given as ISO ranges ('2020-09-18/2020-09-22').
-    pandas parses those as timezone-aware, and a single one among naive dates makes
-    GeoMASST's date handling fail ("can't compare offset-naive and offset-aware
-    datetimes"). Keep the start date of a range.
-    """
-    col = "SampleCollectionDateandTime"
-    if df is None or col not in getattr(df, "columns", []):
-        return df
-    df = df.copy()
-    s = df[col]
-    fixed = s.astype(str).str.replace(r"^\s*(\d{4}-\d{2}-\d{2})(?:[T ][^/]*)?/\S+\s*$", r"\1", regex=True)
-    df[col] = fixed.where(s.notna(), s)
-    return df
-
-
-def op_geomasst_html(args):
-    """GeoMASST map document for the given hits (external/GeoMASST)."""
+def op_geomasst_background(args):
+    """GeoMASST's background layer when the server has no database: ReDU's
+    environmental samples with coordinates and a material, from the API. The
+    server asks once and keeps it (AppState::geo_background in src/main.rs)."""
     from bin.plotting import load_environmental_context
-    from geomasst import build_geomasst_map_html
-    from bin.scores import as_cosine
-    # GeoMASST ranks a marker's matches by Cosine, whichever score FASST used
-    df_hits = _date_ranges_to_start(as_cosine(_table_to_df(args["table"])))
-    # the background layer comes from the server's shared ReDU table; without the
-    # database on this machine it is asked from the API here
-    background = args.get("background")
-    df_background = _table_to_df(background) if background is not None else load_environmental_context(df_hits)
-    html = build_geomasst_map_html(
-        df_hits=df_hits,
-        df_background=_date_ranges_to_start(df_background),
-        compound_name=args.get("compound_name") or "",
-        max_molecule_maps=int(args.get("max_molecule_maps", 5)),
-        structures=args.get("structures") or {},
-    )
-    with open(args["out_path"], "w", encoding="utf-8") as fh:
-        fh.write(html)
-    return args["out_path"]
+    return _df_to_table(load_environmental_context(None))
 
 
 def _run_script(path, argv, cwd):
@@ -450,7 +418,7 @@ HEAVY_OPS = {
     "raw_data_matches_from_peaks": op_raw_data_matches_from_peaks,
     "lifemasst_setup": op_lifemasst_setup,
     "dedup_molecules": op_dedup_molecules,
-    "geomasst_html": op_geomasst_html,
+    "geomasst_background": op_geomasst_background,
     "substructure_hits": op_substructure_hits,
     "tree_heatmap": op_tree_heatmap,
     "plant_map": op_plant_map,

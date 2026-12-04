@@ -100,6 +100,11 @@ pub struct AppState {
     life: tokio::sync::OnceCell<Arc<lifemasst::LifeData>>,
     /// the library table's index by InChIKey block and class (src/library.rs)
     lib_index: tokio::sync::OnceCell<Arc<library::LibIndex>>,
+    /// GeoMASST's background layer when the database is not on this machine:
+    /// asked from the API once, then kept (see geo_background)
+    geo_background: tokio::sync::OnceCell<Arc<table::Table>>,
+    /// tools whose reference data was found complete (checked once per server)
+    ready_tools: Mutex<std::collections::HashSet<String>>,
 }
 
 impl AppState {
@@ -146,6 +151,44 @@ impl AppState {
             })
             .await?;
         Ok(ix.clone())
+    }
+
+    /// GeoMASST's background layer - ReDU's environmental samples with coordinates
+    /// and a material - without the files among the matches: from the shared ReDU
+    /// table, or, without the database here, asked from the API once and kept.
+    pub async fn geo_background(&self, hit_files: &std::collections::HashSet<String>) -> anyhow::Result<table::Table> {
+        if self.db.is_some() {
+            return Ok(self.redu().await?.background_table(hit_files));
+        }
+        let all = self
+            .geo_background
+            .get_or_try_init(|| async {
+                let started = std::time::Instant::now();
+                let t: table::Table = self.worker.call_as("geomasst_background", serde_json::json!({})).await?;
+                tracing::info!("GeoMASST background from the API: {} samples in {:.1}s, kept for later maps", t.len(), started.elapsed().as_secs_f64());
+                anyhow::Ok(Arc::new(t))
+            })
+            .await?;
+        let mut out = table::Table::new(all.columns.clone());
+        let mri = all.col("mri");
+        out.rows = all
+            .rows
+            .iter()
+            .filter(|r| mri.map_or(true, |c| !hit_files.contains(&table::value_to_string(&r[c]))))
+            .cloned()
+            .collect();
+        Ok(out)
+    }
+
+    /// Whether a tool's reference data was found complete before (see ensure_ready).
+    pub fn tool_ready(&self, tool: &str) -> bool {
+        self.ready_tools.lock().map(|s| s.contains(tool)).unwrap_or(false)
+    }
+
+    pub fn set_tool_ready(&self, tool: &str) {
+        if let Ok(mut s) = self.ready_tools.lock() {
+            s.insert(tool.to_string());
+        }
     }
 
     /// GeoMASST's template and basemap layers (loaded on first use, then shared).
@@ -231,11 +274,15 @@ async fn main() -> anyhow::Result<()> {
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let static_dir = cfg.root.join("static");
 
-    let db_path = db::configured_path();
+    let db_path = db::configured_path(&cfg.root);
     let db = db::Db::open(&db_path)?;
     match &db {
         Some(_) => tracing::info!("FASSTrecords database: {}", db_path.display()),
-        None => tracing::warn!("no FASSTrecords database at {} (PATH_TO_SQLITE): its steps go to the Python worker", db_path.display()),
+        None => tracing::warn!(
+            "no FASSTrecords database at {} (set PATH_TO_SQLITE, or put it in {}): searches and ReDU go to the remote masst-records API, which is much slower",
+            db_path.display(),
+            cfg.root.join("database").display()
+        ),
     }
     let state = Arc::new(AppState {
         db,
@@ -245,6 +292,8 @@ async fn main() -> anyhow::Result<()> {
         svg_cache: Mutex::new(HashMap::new()),
         life: tokio::sync::OnceCell::new(),
         lib_index: tokio::sync::OnceCell::new(),
+        geo_background: tokio::sync::OnceCell::new(),
+        ready_tools: Mutex::new(Default::default()),
         sessions: session::SessionStore::new(cfg.session_dir.clone()),
         jobs: jobs::JobStore::default(),
         worker: worker::PyWorker::new(cfg.python.clone(), cfg.root.clone()),

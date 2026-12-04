@@ -128,7 +128,7 @@ Two environment variables matter for a local (non-docker) checkout:
 
 | variable | what for |
 |---|---|
-| `PATH_TO_SQLITE` | where `masst_records.sqlite` actually is |
+| `PATH_TO_SQLITE` | where `masst_records.sqlite` is, when not in `database/` of the checkout (the folder docker mounts at `/app/database`). Without a database there the app asks the remote masst-records API for everything, which is much slower; the server's log says so at start. |
 | `LIFEMASST_SCRATCH` | somewhere off the repo volume for bulky intermediates (the WCVP tables are ~500 MB of CSV, read once) |
 
 `external/LifeMASST/data/README.md` documents exactly what ships in git versus

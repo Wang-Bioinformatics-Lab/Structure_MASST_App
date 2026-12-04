@@ -1790,8 +1790,14 @@ async fn run_logged(ctx: &JobCtx, mut cmd: tokio::process::Command, what: &str) 
 
 /// First-run reference data preparation (bin/dependency_prep.py), with live log.
 pub async fn ensure_ready(app: &AppState, ctx: &JobCtx, tool: &str, force: bool) -> Result<()> {
+    // complete once, complete for the rest of the server's run: the check reads
+    // every reference file (GeoMASST: 5.5 MB of map layers), so not on every run
+    if !force && app.tool_ready(tool) {
+        return Ok(());
+    }
     let st = app.worker.call("prep_status", json!({"tool": tool})).await?;
     if st["ready"].as_bool() == Some(true) && !force {
+        app.set_tool_ready(tool);
         return Ok(());
     }
     let label = st["label"].as_str().unwrap_or(tool).to_string();
@@ -2093,48 +2099,32 @@ pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: G
     } else {
         format!("{} matched samples across {n} molecule(s).", table.len())
     });
-    // the map's background layer: the rest of the environmental ReDU samples, from
-    // the shared table (without the database here, the worker asks the API)
-    let background = match &app.db {
-        Some(_) => {
-            let hit_files: HashSet<String> = table.column_values("mri").iter().filter(|v| !v.is_null()).map(value_to_string).collect();
-            Some(app.redu().await?.background_table(&hit_files))
-        }
-        None => None,
-    };
+    // the map's background layer: the rest of ReDU's environmental samples, from
+    // the shared ReDU table (without the database here, from the API once per server)
+    let hit_files: HashSet<String> = table.column_values("mri").iter().filter(|v| !v.is_null()).map(value_to_string).collect();
+    let background = app.geo_background(&hit_files).await?;
     ctx.progress("Running GeoMASST…");
     let out = session_dir.join("geomasst.html");
-    match background {
-        // built here (src/geomasst), with GeoMASST's own template and layers
-        Some(background) => {
-            let assets = app.geo_assets().await?;
-            let svgs = app.structure_svgs(&structures).await;
-            let started = std::time::Instant::now();
-            let html = tokio::task::spawn_blocking(move || {
-                crate::geomasst::build(
-                    &assets,
-                    &crate::geomasst::MapInput {
-                        hits: &table,
-                        background: &background,
-                        compound_name: &compound_name,
-                        max_molecule_maps: max_maps,
-                        structures: &svgs,
-                    },
-                )
-            })
-            .await?;
-            tokio::fs::write(&out, html.as_bytes()).await?;
-            tracing::info!("GeoMASST map built in {:.2}s", started.elapsed().as_secs_f64());
-        }
-        None => {
-            app.worker
-                .call(
-                    "geomasst_html",
-                    json!({"table": table, "compound_name": compound_name, "max_molecule_maps": max_maps, "structures": structures, "out_path": out}),
-                )
-                .await?;
-        }
-    }
+    // built here (src/geomasst), with GeoMASST's own template and layers
+    let assets = app.geo_assets().await?;
+    let svgs = app.structure_svgs(&structures).await;
+    let started = std::time::Instant::now();
+    let n_background = background.len();
+    let html = tokio::task::spawn_blocking(move || {
+        crate::geomasst::build(
+            &assets,
+            &crate::geomasst::MapInput {
+                hits: &table,
+                background: &background,
+                compound_name: &compound_name,
+                max_molecule_maps: max_maps,
+                structures: &svgs,
+            },
+        )
+    })
+    .await?;
+    tokio::fs::write(&out, html.as_bytes()).await?;
+    tracing::info!("GeoMASST map built in {:.2}s ({n_background} background samples)", started.elapsed().as_secs_f64());
     Ok(json!({"file": "geomasst.html", "caption": caption, "strictness": stats, "current": results.keys().collect::<Vec<_>>()}))
 }
 

@@ -20,13 +20,22 @@ pub struct Db {
     permits: Semaphore,
 }
 
-/// Where the database is: `PATH_TO_SQLITE`, else the path config.py names.
-pub fn configured_path() -> PathBuf {
-    std::env::var("PATH_TO_SQLITE")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/app/database/masst_records.sqlite"))
+/// Where the database is: `PATH_TO_SQLITE` when set, else `database/` of the
+/// checkout (the folder docker mounts at /app/database), else docker's path.
+/// config.py follows the same rule, so the Python worker opens the same file.
+pub fn configured_path(root: &Path) -> PathBuf {
+    resolve_path(std::env::var("PATH_TO_SQLITE").ok(), root)
+}
+
+fn resolve_path(var: Option<String>, root: &Path) -> PathBuf {
+    if let Some(p) = var.filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(p);
+    }
+    let local = root.join("database").join("masst_records.sqlite");
+    if local.is_file() {
+        return local;
+    }
+    PathBuf::from("/app/database/masst_records.sqlite")
 }
 
 fn max_connections() -> usize {
@@ -88,5 +97,23 @@ impl Db {
         let mut st = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
         let cols = st.query_map([table], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(cols)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn database_path_is_the_variable_then_the_checkout_then_docker() {
+        let dir = std::env::temp_dir().join(format!("smdb_path_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("database")).unwrap();
+        let docker = PathBuf::from("/app/database/masst_records.sqlite");
+        assert_eq!(resolve_path(Some("/x/records.sqlite".into()), &dir), PathBuf::from("/x/records.sqlite"));
+        assert_eq!(resolve_path(None, &dir), docker, "no file in the checkout");
+        std::fs::write(dir.join("database/masst_records.sqlite"), b"").unwrap();
+        assert_eq!(resolve_path(None, &dir), dir.join("database/masst_records.sqlite"));
+        assert_eq!(resolve_path(Some("  ".into()), &dir), dir.join("database/masst_records.sqlite"), "an empty variable is unset");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

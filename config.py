@@ -1,11 +1,15 @@
 import os
 
-# Path to the local masst_records SQLite copy.
-# Default is the in-container path (docker-compose mounts ./database/ -> /app/database:ro).
-# Local (non-Docker) runs keep the DB elsewhere for storage reasons, so override with:
+# Path to the local masst_records SQLite copy: PATH_TO_SQLITE when set, else
+# database/masst_records.sqlite of this checkout (the folder docker-compose mounts
+# at /app/database), else the in-container path. The Rust server (src/db.rs) uses
+# the same rule. A database kept elsewhere is named with
 #   export PATH_TO_SQLITE=/your/path/masst_records.sqlite
-# If the file does not exist, _get_fetcher() silently falls back to MASSTRECORDS_ENDPOINT.
-PATH_TO_SQLITE = os.environ.get("PATH_TO_SQLITE", "/app/database/masst_records.sqlite")
+# If the file does not exist, _get_fetcher() silently falls back to MASSTRECORDS_ENDPOINT,
+# which is much slower.
+_CHECKOUT_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "database", "masst_records.sqlite")
+PATH_TO_SQLITE = (os.environ.get("PATH_TO_SQLITE", "").strip()
+                  or (_CHECKOUT_DB if os.path.isfile(_CHECKOUT_DB) else "/app/database/masst_records.sqlite"))
 
 MASSTRECORDS_ENDPOINT =  "https://masst-records.gnps2.org/masst_records"
 MASSTRECORDS_TIMEOUT = 1000
