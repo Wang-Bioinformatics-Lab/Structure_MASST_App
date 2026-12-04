@@ -186,3 +186,14 @@ map, to try out ways of reading one before we settle on some: names for the mass
 shifts from their exact masses, a mass-shift spectrum above the maps, fading by
 score, only analogues found where the parent was, and colouring by kind of
 transformation or by the share of analogues at a site (see the GeoMASST README).
+### Finding text in tables
+
+Every table has a find field above it, which looks in all its text columns, and one
+under each column header, which looks in that column only. Typing jumps to the
+first row containing the text (in any case), Enter to the next one, Shift+Enter to
+the previous one, Esc clears the field. Several fields narrow down together: a row
+has to contain each text. What was found is marked, the cell jumped to is outlined,
+and a count ("3 of 17") shows where you are. Nothing is hidden, and the order
+follows the table's sorting. Columns of links or structure images have no field
+(`tableFind` in `static/common.js`).
+

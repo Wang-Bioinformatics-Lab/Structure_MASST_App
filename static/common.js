@@ -263,6 +263,225 @@ const SMA = (() => {
     if (select && select.tomselect) select.tomselect.sync();
   }
 
+  // ---------- finding text in a table ----------
+  // The field above a table looks in all its text columns, the field under a
+  // column header in that column only. Together they narrow down: a row has to
+  // contain each text typed (in any case). Typing jumps to the first such row in
+  // the table's current order, Enter to the next one, Shift+Enter to the previous
+  // one, Esc clears the field. What was found is marked in those rows, the cell
+  // jumped to is outlined. Nothing is hidden: it finds, it does not filter.
+  const NONE = '<span style="color:#aaa">None</span>';
+  const textHtml = (s) => s.replace(/[&<>]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[ch]));
+  const reEscape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const markHtml = (s, re) => (re
+    ? s.split(re).map((p, k) => (k % 2 ? `<mark class="find-mark">${textHtml(p)}</mark>` : textHtml(p))).join("")
+    : textHtml(s));
+
+  // fields: the columns whose cells show their value as text, in table order;
+  // data: the table's rows, data[i].__i === i
+  function tableFind(fields, data) {
+    const ALL = "*";
+    const terms = {};                      // ALL or a field -> the text typed for it
+    let colRe = {}, allRe = null;          // what a row must contain
+    let marks = {}, keys = {};             // per field: what its cells mark, and for which texts
+    let hits = [], hitSet = new Set(), pos = -1, cur = null, lastField = null;
+    let tab = null, host = null, used = false, jump = 0, paintFrame = 0;
+    const fieldSet = new Set(fields);
+    const str = (v) => (v === null || v === undefined ? null : String(v));
+
+    const status = h("span", { class: "find-status muted" });
+    const prev = h("button", { class: "find-nav", title: "Previous match (Shift+Enter)", onclick: () => go(pos - 1) }, "▲");
+    const next = h("button", { class: "find-nav", title: "Next match (Enter)", onclick: () => go(pos + 1) }, "▼");
+    const box = h("input", {
+      type: "search", class: "find-all", placeholder: "Find in table…", "aria-label": "Find in table",
+      title: "Jumps to the rows containing this text, in any column. Enter: next, Shift+Enter: previous, Esc: clear. "
+        + "The fields under the column headers look in one column each.",
+    });
+    bind(box, ALL);
+
+    const active = () => Object.keys(terms).length > 0;
+
+    function compile() {
+      colRe = {}; marks = {}; keys = {};
+      allRe = terms[ALL] ? new RegExp(reEscape(terms[ALL]), "i") : null;
+      for (const f of fields) {
+        if (terms[f]) colRe[f] = new RegExp(reEscape(terms[f]), "i");
+        const ts = [terms[ALL], terms[f]].filter(Boolean);
+        if (ts.length) {
+          marks[f] = new RegExp(`(${ts.map(reEscape).join("|")})`, "gi");
+          keys[f] = JSON.stringify(ts);
+        }
+      }
+    }
+
+    function rowMatches(d) {
+      for (const f in colRe) {
+        const s = str(d[f]);
+        if (s === null || !colRe[f].test(s)) return false;
+      }
+      return !allRe || fields.some((f) => { const s = str(d[f]); return s !== null && allRe.test(s); });
+    }
+
+    // the column to show in a row: the one typed in last, else where the text above the table is
+    function fieldOf(row) {
+      if (lastField && colRe[lastField]) return lastField;
+      const d = row.getData();
+      if (allRe) {
+        const f = fields.find((x) => { const s = str(d[x]); return s !== null && allRe.test(s); });
+        if (f) return f;
+      }
+      return Object.keys(colRe)[0] || fields[0];
+    }
+
+    function show() {
+      const on = active();
+      status.textContent = !on ? "" : hits.length ? `${pos + 1} of ${hits.length}` : "no match";
+      prev.style.display = next.style.display = on ? "" : "none";
+      prev.disabled = next.disabled = hits.length < 2;
+    }
+
+    function setCurrent(row, field) {
+      if (cur) {
+        cur.row.getElement().classList.remove("find-cur");
+        const c = cur.row.getCell(cur.field);
+        if (c) c.getElement().classList.remove("find-cur-cell");
+      }
+      cur = row ? { row, field } : null;
+      if (cur) {
+        row.getElement().classList.add("find-cur");
+        const c = row.getCell(field);
+        if (c) c.getElement().classList.add("find-cur-cell");
+      }
+    }
+
+    function go(k) {
+      if (!tab || !hits.length) return;
+      pos = ((k % hits.length) + hits.length) % hits.length;
+      const row = hits[pos];
+      const field = fieldOf(row);
+      const token = ++jump;
+      show();
+      // Tabulator brings the row into the table; the cell is then scrolled into view
+      // sideways (and the page, if needed) by the browser: Tabulator's scrollToColumn
+      // never settles for a column already in view
+      tab.scrollToRow(row, "center", false)
+        .catch(() => {})
+        .then(() => {
+          if (token !== jump) return; // a later jump took over
+          setCurrent(row, field);
+          paint();
+          const c = row.getCell(field);
+          if (c) c.getElement().scrollIntoView({ block: "nearest", inline: "nearest" });
+        });
+    }
+
+    function search() {
+      used = true;
+      compile();
+      hits = active() ? tab.getRows("active").filter((r) => rowMatches(r.getData())) : [];
+      hitSet = new Set(hits.map((r) => r.getData().__i));
+      pos = -1;
+      setCurrent(null);
+      if (hits.length) go(0);
+      else { jump++; show(); }
+      paint();
+    }
+
+    function setTerm(key, value) {
+      const v = value.trim();
+      if ((terms[key] || "") === v) return false;
+      if (v) terms[key] = v;
+      else delete terms[key];
+      if (key !== ALL) lastField = v ? key : lastField === key ? null : lastField;
+      if (tab) search();
+      return true;
+    }
+
+    // keys typed in a find field are not the table's (Tabulator's own shortcuts)
+    function bind(input, key) {
+      let timer = 0;
+      input.addEventListener("input", () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => setTerm(key, input.value), 180);
+      });
+      input.addEventListener("keydown", (e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") {
+          e.preventDefault();
+          clearTimeout(timer);
+          if (!setTerm(key, input.value)) go(pos + (e.shiftKey ? -1 : 1)); // a new text starts at its first match
+        } else if (e.key === "Escape" && input.value) {
+          e.preventDefault();
+          clearTimeout(timer);
+          input.value = "";
+          setTerm(key, "");
+        }
+      });
+      input.addEventListener("keyup", (e) => e.stopPropagation());
+      input.addEventListener("mousedown", (e) => e.stopPropagation());
+      input.addEventListener("click", (e) => e.stopPropagation());
+    }
+
+    // marks what was found in the rows Tabulator has in the page (it renders only
+    // those around the visible ones); rows rendered later are marked as they come
+    function paint() {
+      if (!host || !used) return;
+      for (const rowEl of host.querySelectorAll(".tabulator-tableholder .tabulator-row")) {
+        const d = data[rowEl.findI];
+        if (!d) continue;
+        const hit = hitSet.has(d.__i);
+        for (const el of rowEl.children) {
+          const f = el.getAttribute("tabulator-field");
+          if (!fieldSet.has(f)) continue;
+          const key = hit ? keys[f] || "" : "";
+          if ((el.findKey || "") === key) continue;
+          el.findKey = key;
+          const s = str(d[f]);
+          el.innerHTML = s === null ? NONE : markHtml(s, key ? marks[f] : null);
+        }
+      }
+    }
+    const paintSoon = () => {
+      if (!paintFrame) paintFrame = requestAnimationFrame(() => { paintFrame = 0; paint(); });
+    };
+
+    show();
+    return {
+      tools: [box, status, prev, next],
+      // a text column's cell, with what was found marked
+      format(cell) {
+        const s = str(cell.getValue());
+        const f = cell.getField();
+        const key = hitSet.has(cell.getData().__i) ? keys[f] || "" : "";
+        cell.getElement().findKey = key;
+        return s === null ? NONE : markHtml(s, key ? marks[f] : null);
+      },
+      // the field under a column header
+      input(field, title) {
+        const el = h("input", { type: "search", size: 1, class: "find-col", "aria-label": `Find in ${title}`,
+          title: `Jumps to the rows whose ${title} contains this text. Enter: next, Shift+Enter: previous, Esc: clear.` });
+        bind(el, field);
+        return el;
+      },
+      // Tabulator's rowFormatter: which data row a row element shows
+      row(r) { r.getElement().findI = r.getData().__i; },
+      attach(t, el) {
+        tab = t;
+        host = el;
+        tab.on("scrollVertical", paintSoon);
+        tab.on("renderComplete", paintSoon);
+        // sorting changes the order of the matches, not which rows match
+        tab.on("dataSorted", () => requestAnimationFrame(() => {
+          if (!active()) return;
+          hits = tab.getRows("active").filter((r) => hitSet.has(r.getData().__i));
+          pos = cur ? hits.indexOf(cur.row) : -1;
+          show();
+          paint();
+        }));
+      },
+    };
+  }
+
   // ---------- tables (Tabulator) ----------
   // table = {columns:[...], rows:[[...]]}
   // opts: selectable, titles: {col: header}, links: {col: displayText}, images: {col: {width, height}}, height, name
@@ -281,6 +500,7 @@ const SMA = (() => {
     });
     const links = opts.links || {};
     const images = opts.images || {};
+    const find = tableFind(cols.map((c, j) => (links[c] || images[c] ? null : "c" + j)).filter(Boolean), data);
     const columns = cols.map((c, j) => {
       // column names can come from uploaded files: escape them
       const def = { title: escapeHtml((opts.titles || {})[c] || c), field: "c" + j, headerTooltip: true, maxWidth: 420 };
@@ -307,12 +527,10 @@ const SMA = (() => {
         def.width = images[c].width + 16;
         def.maxWidth = undefined;
       } else {
-        def.formatter = (cell) => {
-          const v = cell.getValue();
-          if (v === null || v === undefined) return '<span style="color:#aaa">None</span>';
-          const s = String(v);
-          return s.replace(/[&<>]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[ch]));
-        };
+        def.formatter = (cell) => find.format(cell);
+        // a find field under the header: Tabulator places it, it never filters (no success() call)
+        const title = (opts.titles || {})[c] || c;
+        Object.assign(def, { headerFilter: () => find.input(def.field, title), headerFilterLiveFilter: false, headerFilterPlaceholder: "find…" });
       }
       return def;
     });
@@ -329,6 +547,7 @@ const SMA = (() => {
       height: opts.height || (data.length > 12 ? 440 : false),
       selectableRows: opts.selectable ? true : false,
       rowHeight: opts.rowHeight,
+      rowFormatter: find.row,
       placeholder: "No rows",
       columnDefaults: { resizable: true },
     });
@@ -336,7 +555,8 @@ const SMA = (() => {
       onclick: () => tab.download("csv", (opts.name || "table") + ".csv"),
     }, "Download CSV");
     const count = h("span", { class: "muted", style: "margin-right:auto" }, `${data.length} rows`);
-    tools.append(count, csvBtn);
+    find.attach(tab, target);
+    tools.append(count, ...find.tools, csvBtn);
     return {
       tabulator: tab,
       selected: () => tab.getSelectedData().map((d) => d.__i).sort((a, b) => a - b),
