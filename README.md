@@ -80,6 +80,19 @@ Two environment variables matter for a local (non-docker) checkout:
 what is fetched, and why.
 
 With docker-compose the prepared reference data stays on the host in `external/`,
+### PhyloPic silhouettes in LifeMASST's tree viewer
+
+The tree viewer draws silhouettes from PhyloPic for groups of the tree, and only
+public-domain ones (CC0 or the Public Domain Mark), which need no attribution:
+PhyloPic is asked for images without attribution, non-commercial or share-alike
+terms (`filter_license_by/nc/sa=false`), and each image's own licence is checked
+again before it is used. (Before 2026-12-04 the viewer sent a `filter_license`
+parameter PhyloPic ignores, so it could show CC BY and CC BY-SA images without
+their attribution.) Silhouettes are cached in `phylopic/` of the app's cache
+folder (`STRUCTUREMASST_CACHE_DIR`, `cache/`; `PHYLOPIC_CACHE_DIR` to put them
+elsewhere), which docker-compose keeps on the host; "no public-domain image" is
+cached too and asked again after 30 days, a failed request is not cached.
+
 which is mounted into the container, so it survives rebuilds. LifeMASST no longer
 uses Nextflow: the `work/` folder earlier versions mounted for Nextflow's work
 directory and conda environments (often several GB) is not used any more and can

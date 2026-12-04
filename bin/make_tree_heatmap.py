@@ -30,8 +30,12 @@ import copy
 import io
 import json
 import math
+import os
 import re
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -127,7 +131,10 @@ def _build_strip_colormap(df: pd.DataFrame, col: str,
         colormap = {k: v for k, v in _KINGDOM_HEX.items()}
         return colormap, set(), _KINGDOM_DEFAULT_HEX
 
-    counts  = df.groupby(col).apply(lambda g: g.index.nunique(), include_groups=False)
+    # leaves per value; a Series even when the column holds no value at all (a tree
+    # whose features leave a level empty, e.g. no species names), where
+    # groupby().apply() returned an empty DataFrame and the loops below failed
+    counts  = pd.Series(df.index, index=df.index).groupby(df[col]).nunique()
     rare    = {str(v).lower() for v, n in counts.items() if n < min_leaves}
     common  = sorted(str(v) for v, n in counts.items() if n >= min_leaves)
     colormap = {v: _CLASS_PALETTE[i % len(_CLASS_PALETTE)] for i, v in enumerate(common)}
@@ -581,8 +588,20 @@ _PUBLIC_DOMAIN_LICENSES = (
     "https://creativecommons.org/publicdomain/mark/1.0/",   # PDM
 )
 
-# Disk cache for PhyloPic thumbnails — avoids re-fetching on repeat runs.
-_PHYLOPIC_CACHE_DIR = Path.home() / ".cache" / "metabotree_phylopic"
+# Silhouettes are kept on disk, so a taxon is asked from PhyloPic once. The folder
+# is PHYLOPIC_CACHE_DIR, else phylopic/ in the app's cache (STRUCTUREMASST_CACHE_DIR,
+# else cache/ next to bin/), which docker-compose keeps on the host, so the cache
+# survives rebuilding the container. The former cache in the home folder is not
+# read: it was filled before the licence filter worked (see step 4 below).
+_PHYLOPIC_CACHE_DIR = Path(
+    os.environ.get("PHYLOPIC_CACHE_DIR")
+    or Path(os.environ.get("STRUCTUREMASST_CACHE_DIR")
+            or Path(__file__).resolve().parent.parent / "cache") / "phylopic"
+)
+# "PhyloPic has no public-domain silhouette for this taxon" is asked again after
+# this long, as images are added over time; a failed request is never cached.
+_PHYLOPIC_NONE_DAYS = 30
+_PHYLOPIC_PARALLEL = 6
 
 
 def _phylopic_cache_path(taxon_name: str, size: int) -> Path:
@@ -590,20 +609,54 @@ def _phylopic_cache_path(taxon_name: str, size: int) -> Path:
     return _PHYLOPIC_CACHE_DIR / f"{slug}_{size}.b64"
 
 
+def _cache_write(path: Path, data: str) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(data)
+        os.replace(tmp, path)
+    except OSError as exc:
+        print(f"  PhyloPic cache write failed: {exc}")
+
+
+def _cached(taxon_name: str, size: int):
+    """(hit, image): hit is False when PhyloPic has to be asked."""
+    path = _phylopic_cache_path(taxon_name, size)
+    try:
+        data = path.read_text().strip()
+    except OSError:
+        return False, None
+    if data == "NONE":
+        if time.time() - path.stat().st_mtime > _PHYLOPIC_NONE_DAYS * 86400:
+            return False, None
+        return True, None
+    return True, data
+
+
+def _public_domain(href) -> bool:
+    h = str(href or "").strip().replace("http://", "https://")
+    return (h if h.endswith("/") else h + "/") in _PUBLIC_DOMAIN_LICENSES
+
+
+@lru_cache(maxsize=1)
+def _phylopic_build(base: str) -> int:
+    import requests as _req
+    return _req.get(base, headers={"Accept": "application/json"}, timeout=8).json().get("build", 538)
+
+
 def _fetch_phylopic_b64(taxon_name: str, size: int = 40) -> str | None:
     """Fetch a CC0/PDM PhyloPic silhouette. Returns base64 PNG or None if none available.
 
     Tries taxon_name first, then falls back to the genus (first word) if the
-    species is not in PhyloPic.  Results are cached in
-    ~/.cache/metabotree_phylopic/ so repeat runs skip the API.  A cached
-    sentinel 'NONE' means all fallbacks were tried and nothing was found.
+    species is not in PhyloPic. Only public-domain images are used (CC0 or the
+    Public Domain Mark): PhyloPic is asked for those licences only, and the
+    image's own licence is checked again before it is taken. Results are cached
+    (see _PHYLOPIC_CACHE_DIR); 'NONE' records that PhyloPic answered and has no
+    such image, and is asked again after _PHYLOPIC_NONE_DAYS.
     """
-    cache_path = _phylopic_cache_path(taxon_name, size)
-
-    # --- Check disk cache ---
-    if cache_path.exists():
-        data = cache_path.read_text().strip()
-        return None if data == "NONE" else data
+    hit, data = _cached(taxon_name, size)
+    if hit:
+        return data
 
     # Build list of names to try: specific name first, then genus if multi-word
     names_to_try = [taxon_name]
@@ -613,27 +666,32 @@ def _fetch_phylopic_b64(taxon_name: str, size: int = 40) -> str | None:
 
     # --- Fetch from API ---
     result: str | None = None
+    failed = False
     try:
         import requests as _req
         base = "https://api.phylopic.org"
         hdrs = {"Accept": "application/json"}
 
+        def get_json(url, **kw):
+            r = _req.get(url, headers=hdrs, timeout=8, **kw)
+            if r.status_code == 404:   # PhyloPic's answer when nothing matches
+                return {}
+            r.raise_for_status()
+            return r.json()
+
         # 1. Get current build (shared across all name attempts)
-        build = _req.get(base, headers=hdrs, timeout=8).json().get("build", 538)
+        build = _phylopic_build(base)
 
         for attempt_name in names_to_try:
             # 2. Autocomplete → only accept an exact case-insensitive match.
             # Prefix matches (e.g. "Mino" → "minog morski" = sea lamprey) return
             # completely wrong taxa; fall back to the raw lowercase name instead.
-            ac = _req.get(f"{base}/autocomplete", params={"query": attempt_name},
-                          timeout=8).json().get("matches", [])
+            ac = get_json(f"{base}/autocomplete", params={"query": attempt_name}).get("matches", [])
             exact = next((m for m in ac if m.lower() == attempt_name.lower()), None)
             lookup = exact if exact else attempt_name.lower()
 
             # 3. Find node UUID
-            nd = _req.get(f"{base}/nodes",
-                          params={"filter_name": lookup, "build": build, "page": 0},
-                          headers=hdrs, timeout=8).json()
+            nd = get_json(f"{base}/nodes", params={"filter_name": lookup, "build": build, "page": 0})
             node_hrefs = nd.get("_links", {}).get("items", [])
             if not node_hrefs:
                 if attempt_name == names_to_try[-1]:
@@ -644,8 +702,7 @@ def _fetch_phylopic_b64(taxon_name: str, size: int = 40) -> str | None:
             # 3b. Verify the returned node actually carries the queried name.
             # filter_name can return synonym nodes whose canonical name is
             # completely different; if our name isn't listed, the image is wrong.
-            node_info = _req.get(f"{base}/nodes/{node_uuid}",
-                                 params={"build": build}, headers=hdrs, timeout=8).json()
+            node_info = get_json(f"{base}/nodes/{node_uuid}", params={"build": build})
             node_names_lower = {
                 n["text"].lower()
                 for name_list in node_info.get("names", [])
@@ -656,26 +713,29 @@ def _fetch_phylopic_b64(taxon_name: str, size: int = 40) -> str | None:
                       f"(got {sorted(node_names_lower)[:4]}) — skipping")
                 continue
 
-            # 4. Find a public-domain image (CC0 first, then PDM)
-            img_uuid = None
-            for lic in _PUBLIC_DOMAIN_LICENSES:
-                im = _req.get(f"{base}/images",
-                              params={"filter_node": node_uuid, "build": build,
-                                      "page": 0, "filter_license": lic},
-                              headers=hdrs, timeout=8).json()
-                items = im.get("_links", {}).get("items", [])
-                if items:
-                    img_uuid = items[0]["href"].split("/images/")[-1].split("?")[0]
-                    break
+            # 4. A public-domain image: one whose licence asks for no attribution
+            # (BY), forbids no commercial use (NC) and asks no sharing alike (SA) -
+            # CC0 or the Public Domain Mark. PhyloPic ignores a `filter_license`
+            # parameter, which the viewer used to send, and returned CC BY and
+            # CC BY-SA images for it; these three flags are the filter it has.
+            im = get_json(f"{base}/images", params={"filter_node": node_uuid, "build": build, "page": 0,
+                                                    "filter_license_by": "false", "filter_license_nc": "false",
+                                                    "filter_license_sa": "false"})
+            items = im.get("_links", {}).get("items", [])
+            img_uuid = items[0]["href"].split("/images/")[-1].split("?")[0] if items else None
 
             if img_uuid is None:
                 if attempt_name == names_to_try[-1]:
                     print(f"  PhyloPic '{taxon_name}': no CC0/PDM image — skipping")
                 continue
 
-            # 5. Fetch thumbnail closest to requested size
-            meta = _req.get(f"{base}/images/{img_uuid}",
-                            params={"build": build}, headers=hdrs, timeout=8).json()
+            # 5. Fetch thumbnail closest to requested size, once its own licence
+            # says public domain too
+            meta = get_json(f"{base}/images/{img_uuid}", params={"build": build})
+            licence = meta.get("_links", {}).get("license", {}).get("href")
+            if not _public_domain(licence):
+                print(f"  PhyloPic '{attempt_name}': image licence {licence!r} is not public domain — skipping")
+                continue
             thumbs = meta.get("_links", {}).get("thumbnailFiles", [])
             if thumbs:
                 best = min(thumbs,
@@ -688,16 +748,31 @@ def _fetch_phylopic_b64(taxon_name: str, size: int = 40) -> str | None:
                 break   # success — stop trying fallbacks
 
     except Exception as exc:
-        print(f"  PhyloPic '{taxon_name}': {exc}")
+        failed = True
+        print(f"  PhyloPic '{taxon_name}': {exc} (not cached; asked again next time)")
 
-    # --- Write to disk cache ---
-    try:
-        _PHYLOPIC_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(result if result is not None else "NONE")
-    except OSError as exc:
-        print(f"  PhyloPic cache write failed: {exc}")
+    # --- Write to disk cache: an image, or PhyloPic's answer that it has none ---
+    if result is not None or not failed:
+        _cache_write(_phylopic_cache_path(taxon_name, size), result if result is not None else "NONE")
 
     return result
+
+
+def _fetch_group_images(groups: list, size: int) -> None:
+    """Every group's silhouette, several at a time (most come from the cache)."""
+    def one(g):
+        img = _fetch_phylopic_b64(g["lookup_name"], size=size)
+        # If the specific lookup (e.g. a species name) has no PhyloPic entry,
+        # fall back to the group label (e.g. the class name) which is more
+        # likely to have a silhouette.
+        if img is None and g["lookup_name"].lower() != g["label"].lower():
+            print(f"    '{g['lookup_name']}' → falling back to group label '{g['label']}'")
+            img = _fetch_phylopic_b64(g["label"], size=size)
+        return img or ""
+
+    with ThreadPoolExecutor(max_workers=_PHYLOPIC_PARALLEL) as pool:
+        for g, img in zip(groups, pool.map(one, groups)):
+            g["img"] = img
 
 
 def _select_phylopic_groups(df: pd.DataFrame, leaf_names: list,
@@ -3876,16 +3951,9 @@ def main():
     phylo_groups = _select_phylopic_groups(df, leaf_names, leaf_hits, n_max=_n_max)
     print(f"  {len(phylo_groups)} groups selected")
     sz = (PHYLO_W - 4) * 2
-    for g in phylo_groups:
-        print(f"  Fetching PhyloPic for '{g['lookup_name']}' …")
-        img = _fetch_phylopic_b64(g["lookup_name"], size=sz)
-        # If the specific lookup (e.g. a species name) has no PhyloPic entry,
-        # fall back to the group label (e.g. the class name) which is more
-        # likely to have a silhouette.
-        if img is None and g["lookup_name"].lower() != g["label"].lower():
-            print(f"    → falling back to group label '{g['label']}'")
-            img = _fetch_phylopic_b64(g["label"], size=sz)
-        g["img"] = img or ""
+    _t_phylo = time.time()
+    _fetch_group_images(phylo_groups, sz)
+    print(f"  PhyloPic silhouettes for {len(phylo_groups)} groups in {time.time() - _t_phylo:.1f}s")
 
     # Deduplicate silhouettes — two groups that resolved to the same PhyloPic
     # image get the image cleared on the lower-priority duplicate so the visual
