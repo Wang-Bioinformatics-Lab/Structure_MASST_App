@@ -265,11 +265,15 @@ browser keeps them across visits.
 
 ### GeoMASST's land cover at 10 m
 
-Zoomed in on a region (a view under about 2.5 degrees across), a GeoMASST map
-shows ESA WorldCover's land cover at 10 m (CC BY 4.0; the map prints its credit
-and a legend while it is shown): water, built-up land, trees, cropland, grassland,
-wetland, mangroves and the rest, down to channels and ponds that Natural Earth
-leaves out. `src/geomasst/worldcover.rs` draws 256x256 PNGs at
+Zoomed in on a region (a view under about 2.5 degrees across), "Land cover here"
+on a GeoMASST map draws ESA WorldCover's land cover at 10 m for the view on screen
+(CC BY 4.0; the map prints its credit and a legend while it is shown): water,
+built-up land, trees, cropland, grassland, wetland, mangroves and the rest, down to
+channels and ponds that Natural Earth leaves out. It is drawn on request, not live:
+the images stay while the map is moved or zoomed, nothing is fetched then, and the
+button again draws the view on screen (a new set loads over the old one, so the map
+shows no gap); x hides it. Its colours are a pale wash over the land colour, so the
+sites' markers stay the strongest colour. `src/geomasst/worldcover.rs` draws 256x256 PNGs at
 `/geomasst/wc/<version>/<light|dark>/<z>/<x>/<y>` (z 8 to 13, from 300 m to 10 m
 pixels) from WorldCover's own files on ESA's public bucket (AWS Open Data, no
 account or key): each file is a cloud-optimised GeoTIFF, so an image needs only
@@ -279,8 +283,8 @@ everyone; the oldest go when the folder passes `WORLDCOVER_CACHE_MB` (checked
 hourly). At most four are drawn at once, and the server keeps up to 32 blocks
 (32 MB) and 512 file headers (about 15 MB) in memory. The images are opaque (each
 class already laid over the map's land colour), so the map draws borders, reefs
-and the circles of latitude over them and leaves out Natural Earth's generalised
-rivers and lakes there.
+and the circles of latitude over them, and Natural Earth's generalised rivers and
+lakes lie under them.
 
 ### Searching from the LifeMASST and GeoMASST pages
 

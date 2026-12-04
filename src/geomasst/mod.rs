@@ -1232,6 +1232,10 @@ pub struct MapInput<'a> {
     pub max_molecule_maps: i64,
     /// molecule name -> its structure drawing (RDKit SVG markup)
     pub structures: &'a IndexMap<String, String>,
+    /// every molecule the page holds, also those with no site to draw (none of
+    /// their samples has coordinates, or none is left at the thresholds); empty:
+    /// the ones in `hits`
+    pub molecules: &'a [String],
 }
 
 /// The score column under the name GeoMASST knows (`Cosine`), and collection
@@ -1264,8 +1268,12 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
     let has_facet = hits_t.has("Unit Delta Mass");
     let has_mol = hits_t.has("query_name");
     let mut tidy = prepare(&hits_t, env_col, has_facet.then_some("Unit Delta Mass"), has_mol.then_some("query_name"));
-    let n_mols: usize = tidy.rows.iter().filter_map(|o| o.mol.as_ref()).collect::<HashSet<_>>().len();
-    let multi_mol = has_mol && !tidy.rows.is_empty() && tidy.has.mol && n_mols > 1;
+    let mapped: HashSet<&String> = tidy.rows.iter().filter_map(|o| o.mol.as_ref()).collect();
+    let n_mols = mapped.len();
+    // molecules searched that have no site to draw: listed as such, so a map of
+    // two molecules where one has no coordinates does not look like a map of one
+    let unmapped: Vec<String> = input.molecules.iter().filter(|m| !mapped.contains(m)).cloned().collect();
+    let multi_mol = has_mol && !tidy.rows.is_empty() && tidy.has.mol && n_mols + unmapped.len() > 1;
     let n_facets = tidy.rows.iter().filter_map(|o| o.facet.map(key_f64)).collect::<HashSet<_>>().len();
     let analog = !multi_mol && has_facet && !tidy.rows.is_empty() && tidy.has.facet && n_facets > 1;
     if analog {
@@ -1566,7 +1574,12 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
         let mut order: Vec<(&String, i64)> = totals.into_iter().collect();
         order.sort_by(|a, b| b.1.cmp(&a.1));
         let chosen: Vec<String> = order.iter().take(max_maps).map(|(m, _)| (*m).clone()).collect();
-        card(0, &format!("All molecules ({n_mols})"), &hits, "combined", None, None, "", "");
+        let title = if unmapped.is_empty() {
+            format!("All molecules ({n_mols})")
+        } else {
+            format!("All molecules ({n_mols} of {} with sites)", n_mols + unmapped.len())
+        };
+        card(0, &title, &hits, "combined", None, None, "", "");
         for (i, mol) in chosen.iter().enumerate() {
             let idx = i + 1;
             let part = hits_by_mol.subset(|s| s.mol_key.as_deref() == Some(mol.as_str()));
@@ -1579,6 +1592,14 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
                 PALETTE[(idx - 1) % PALETTE.len()],
                 escape(mol),
                 thousands(n)
+            ));
+        }
+        for mol in &unmapped {
+            let st = struct_svg.get(mol).cloned().unwrap_or_default();
+            side.push(format!(
+                "<div class=\"side-none\" title=\"None of its matched samples has coordinates and an environment material (or none is left at these thresholds), so it has no site on the map\">\
+                 <span class=\"side-name\">{st}{}</span><span class=\"side-count\">no sites</span></div>",
+                escape(mol)
             ));
         }
     } else if !analog {
@@ -1759,6 +1780,36 @@ mod tests {
         assert_eq!(civil_from_days(days_from_civil(2024, 2, 29)), (2024, 2, 29));
         assert_eq!(plausible(s(1899, 12, 31)), None);
         assert_eq!(plausible(s(2020, 1, 1)), Some(s(2020, 1, 1)));
+    }
+
+    #[test]
+    fn a_molecule_without_sites_is_listed_not_dropped() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("external/GeoMASST/geomasst");
+        if !dir.join("assets/map_template.html").exists() {
+            return; // GeoMASST is not checked out
+        }
+        let assets = Assets::load(&dir).unwrap();
+        let cols = ["USI", "Cosine", "query_name", "LatitudeandLongitude", "ENVOEnvironmentMaterial", "SampleType"];
+        let row = |u: &str, mol: &str, ll: &str| vec![json!(u), json!(0.9), json!(mol), json!(ll), json!("river water"), json!("environmental")];
+        let hits = Table {
+            columns: cols.iter().map(|c| c.to_string()).collect(),
+            rows: vec![
+                row("mzspec:MSV1:a.mzML:scan:1", "caffeine", "48.2|16.4"),
+                row("mzspec:MSV1:b.mzML:scan:1", "caffeine", "47.0|15.0"),
+                row("mzspec:MSV2:c.mzML:scan:1", "theobromine", "missing value"),
+            ],
+        };
+        let background = Table { columns: vec!["mri".into()], rows: vec![] };
+        let structures = IndexMap::new();
+        let molecules = vec!["caffeine".to_string(), "theobromine".to_string()];
+        let doc = build(&assets, &MapInput { hits: &hits, background: &background, compound_name: "All molecules", max_molecule_maps: 5, structures: &structures, molecules: &molecules });
+        assert!(doc.contains("data-mol=\"caffeine\""), "the molecule with sites gets its own map");
+        assert!(doc.contains("class=\"side-none\"") && doc.contains(">theobromine</span><span class=\"side-count\">no sites"));
+        assert!(doc.contains("All molecules (1 of 2 with sites)"));
+        assert!(doc.contains("\"multiMol\": true"));
+        // without the list, as before: one molecule with sites is a map of one
+        let doc = build(&assets, &MapInput { hits: &hits, background: &background, compound_name: "All molecules", max_molecule_maps: 5, structures: &structures, molecules: &[] });
+        assert!(!doc.contains("class=\"side-none\"") && doc.contains("\"multiMol\": false"));
     }
 
     #[test]

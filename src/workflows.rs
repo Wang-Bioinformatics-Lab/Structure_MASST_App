@@ -2110,6 +2110,7 @@ pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: G
     let svgs = app.structure_svgs(&structures).await;
     let started = std::time::Instant::now();
     let n_background = background.len();
+    let molecules: Vec<String> = results.keys().cloned().collect();
     let html = tokio::task::spawn_blocking(move || {
         crate::geomasst::build(
             &assets,
@@ -2119,6 +2120,7 @@ pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: G
                 compound_name: &compound_name,
                 max_molecule_maps: max_maps,
                 structures: &svgs,
+                molecules: &molecules,
             },
         )
     })

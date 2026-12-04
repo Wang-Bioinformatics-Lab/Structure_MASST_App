@@ -31,7 +31,7 @@ use tokio::sync::{OnceCell, Semaphore};
 
 const FILES: &str = "https://esa-worldcover.s3.eu-central-1.amazonaws.com/v100/2020/map/ESA_WorldCover_10m_2020_v100_";
 /// Part of the images' URL and cache folder: changes when the drawing does.
-pub const VERSION: &str = "2";
+pub const VERSION: &str = "3";
 pub const MIN_Z: u32 = 8;
 pub const MAX_Z: u32 = 13;
 const SIZE: usize = 256;
@@ -60,20 +60,21 @@ const CLASSES: [(u8, &str); 12] = [
     (100, "moss and lichen"),
 ];
 
-/// Each class's tint (RGBA), laid over the map's land colour.
+/// Each class's tint (RGBA), laid over the map's land colour: a pale wash, so
+/// the sites' markers stay the strongest colour on the map.
 const TINTS: [[u8; 4]; 12] = [
     [0, 0, 0, 0],
-    [46, 125, 50, 107],
-    [190, 150, 60, 97],
-    [160, 180, 70, 87],
-    [196, 128, 206, 107],
-    [196, 72, 62, 128],
-    [140, 140, 140, 77],
-    [255, 255, 255, 190],
+    [46, 125, 50, 51],
+    [190, 150, 60, 43],
+    [160, 180, 70, 38],
+    [196, 128, 206, 51],
+    [196, 72, 62, 56],
+    [140, 140, 140, 31],
+    [255, 255, 255, 140],
     [0, 0, 0, 0],
-    [32, 150, 150, 115],
-    [0, 150, 100, 140],
-    [210, 195, 140, 90],
+    [32, 150, 150, 56],
+    [0, 150, 100, 66],
+    [210, 195, 140, 41],
 ];
 /// The map's `--land` and `--ocean`, in light and dark mode.
 const LAND: [[u8; 3]; 2] = [[201, 212, 222], [44, 59, 72]];
@@ -89,7 +90,7 @@ fn palette(dark: bool) -> [[u8; 4]; 12] {
             0 => [0, 0, 0, 0],
             80 => [sea[0], sea[1], sea[2], 255],
             v => {
-                let a = if v == 70 && dark { 140.0 } else { t[3] as f64 } / 255.0;
+                let a = if v == 70 && dark { 90.0 } else { t[3] as f64 } / 255.0;
                 let mix = |c: u8, l: u8| (c as f64 * a + l as f64 * (1.0 - a)).round() as u8;
                 [mix(t[0], land[0]), mix(t[1], land[1]), mix(t[2], land[2]), 255]
             }
@@ -675,8 +676,8 @@ mod tests {
         assert_eq!(c["minZ"], 8);
         let legend = c["legend"].as_array().unwrap();
         assert_eq!(legend.len(), 11);
-        // built-up: its tint half over the light land colour
-        assert_eq!(legend[4], json!(["built-up", "rgb(198,142,142)", "rgb(120,66,67)"]));
+        // built-up: a fifth of its tint over the land colour, light and dark
+        assert_eq!(legend[4], json!(["built-up", "rgb(200,181,187)", "rgb(77,62,70)"]));
         // water is the sea colour, no data transparent, every class opaque
         assert_eq!(legend[7], json!(["water", "rgb(221,232,241)", "rgb(15,28,40)"]));
         for dark in [false, true] {
