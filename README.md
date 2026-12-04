@@ -221,6 +221,12 @@ and a count ("3 of 17") shows where you are. Nothing is hidden, and the order
 follows the table's sorting. Columns of links or structure images have no field
 (`tableFind` in `static/common.js`).
 
+The raw data results hide the columns in which no row has a value, where every
+row says "missing value" (how ReDU marks metadata that was not given): usually
+15 to 23 of their 79 columns. Next to the row count it says how many are hidden,
+and pointing at that lists them. The CSV download still has them; the column
+choice for selecting rows by value leaves them out (`hideEmpty` of `makeTable`).
+
 ### Scores in FASST mode
 
 FASST mode scores matches by one of FASST's similarity scores (**Score** in the raw

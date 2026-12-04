@@ -189,6 +189,7 @@ details.expander > .body { padding: 0 1rem 1rem; }
 /* finding text in a table (common.js tableFind) */
 .table-tools .find-all { width: 14rem; max-width: 100%; font-size: 0.8rem; padding: 3px 8px; border: 1px solid var(--border); border-radius: 8px; }
 .table-tools .find-status { min-width: 4.5rem; text-align: right; }
+.table-tools .hidden-cols { cursor: help; text-decoration: underline dotted; text-underline-offset: 2px; } /* lists them on hover */
 .table-tools button.find-nav { padding: 2px 7px; margin-left: -0.3rem; }
 .tabulator .tabulator-header .tabulator-header-filter input.find-col {
   width: 100%; min-width: 0; box-sizing: border-box; font: inherit; font-size: 0.75rem; font-weight: normal;

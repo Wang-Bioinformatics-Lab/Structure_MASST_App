@@ -484,7 +484,9 @@ const SMA = (() => {
 
   // ---------- tables (Tabulator) ----------
   // table = {columns:[...], rows:[[...]]}
-  // opts: selectable, titles: {col: header}, links: {col: displayText}, images: {col: {width, height}}, height, name
+  // opts: selectable, titles: {col: header}, links: {col: displayText}, images: {col: {width, height}}, height, name,
+  //   hideEmpty: [texts] hides the columns in which every row is empty or one of these texts
+  //   (e.g. ReDU's "missing value"); they stay in the CSV download
   function makeTable(container, table, opts = {}) {
     const wrap = h("div", { class: "table-wrap" });
     const tools = h("div", { class: "table-tools" });
@@ -500,11 +502,21 @@ const SMA = (() => {
     });
     const links = opts.links || {};
     const images = opts.images || {};
-    const find = tableFind(cols.map((c, j) => (links[c] || images[c] ? null : "c" + j)).filter(Boolean), data);
+    const hidden = new Set(); // fields of the columns with nothing to show
+    if (opts.hideEmpty && data.length) {
+      const empty = new Set(["", ...opts.hideEmpty.map((s) => s.toLowerCase())]);
+      cols.forEach((c, j) => {
+        const f = "c" + j;
+        if (data.every((d) => d[f] === null || d[f] === undefined || empty.has(String(d[f]).trim().toLowerCase()))) hidden.add(f);
+      });
+    }
+    const find = tableFind(cols.map((c, j) => (links[c] || images[c] || hidden.has("c" + j) ? null : "c" + j)).filter(Boolean), data);
     const columns = cols.map((c, j) => {
       // column names can come from uploaded files: escape them
       const def = { title: escapeHtml((opts.titles || {})[c] || c), field: "c" + j, headerTooltip: true, maxWidth: 420 };
-      if (links[c]) {
+      if (hidden.has(def.field)) {
+        Object.assign(def, { visible: false, download: true }); // not shown, but in the CSV
+      } else if (links[c]) {
         // only real web links become clickable (never javascript: or data: URLs)
         def.formatter = (cell) => {
           const v = cell.getValue();
@@ -554,11 +566,20 @@ const SMA = (() => {
     const csvBtn = h("button", {
       onclick: () => tab.download("csv", (opts.name || "table") + ".csv"),
     }, "Download CSV");
+    const hiddenNames = cols.filter((c, j) => hidden.has("c" + j));
     const count = h("span", { class: "muted", style: "margin-right:auto" }, `${data.length} rows`);
+    if (hiddenNames.length) {
+      const n = hiddenNames.length;
+      count.append(" · ", h("span", {
+        class: "hidden-cols",
+        title: `Not shown because no row has a value in ${n === 1 ? "it" : "them"} (the CSV download has ${n === 1 ? "it" : "them"}): ${hiddenNames.join(", ")}`,
+      }, `${n} empty column${n === 1 ? "" : "s"} hidden`));
+    }
     find.attach(tab, target);
     tools.append(count, ...find.tools, csvBtn);
     return {
       tabulator: tab,
+      hidden: hiddenNames,
       selected: () => tab.getSelectedData().map((d) => d.__i).sort((a, b) => a - b),
     };
   }

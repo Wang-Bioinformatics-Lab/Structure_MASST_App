@@ -270,10 +270,12 @@ function renderResultTab(tab, name, table, resultFigId, multi) {
   const t = makeTable(tab, table, {
     selectable: true, name: `${name}_raw_matches`,
     links: { best_spectral_match: "View MS/MS match", modification_site: "View Modification Site", "Check LC peak": "View LC peak" },
+    hideEmpty: ["missing value"],
   });
 
   // selection by column value(s); the values come from the server so they match its rules
-  const colSel = h("select", {}, ["None", ...table.columns].map((c) => h("option", { value: c }, c)));
+  // (columns the table hides for having no values are not offered)
+  const colSel = h("select", {}, ["None", ...table.columns.filter((c) => !t.hidden.includes(c))].map((c) => h("option", { value: c }, c)));
   const valSel = h("select", { multiple: true, disabled: true });
   const applyAll = h("input", { type: "checkbox", disabled: true });
   const updateApplyAll = () => {
