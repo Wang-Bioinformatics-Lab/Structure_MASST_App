@@ -68,13 +68,32 @@ function header(main, title, text) {
   if (text) main.append(h("p", {}, text));
 }
 
+// GeoMASST maps ask this page for their layers (src/geomasst/layers.rs): fetched
+// here once per visit, whichever map asks. A map's page is sandboxed, so the
+// browser would not keep what it fetched itself from one map to the next.
+const LAYER_URL = /^\/geomasst\/layer\/[0-9a-f]+\/[a-z0-9_]+(\/(coarse|g\/\d+_\d+))?$/;
+const layerTexts = new Map();
+function layerText(url) {
+  if (!layerTexts.has(url)) {
+    const p = fetch(url).then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))));
+    layerTexts.set(url, p);
+    p.catch(() => layerTexts.delete(url));
+  }
+  return layerTexts.get(url);
+}
+
 // An iframe that follows the height its document asks for (the GeoMASST map and
 // the LifeMASST tree heatmap post Streamlit's setFrameHeight message).
 function autoFrame(src, height, title) {
   const frame = h("iframe", { class: "report-frame", src, title, style: `height:${height}px`, sandbox: SANDBOX, allowfullscreen: true });
   window.addEventListener("message", (e) => {
     const d = e.data;
-    if (e.source === frame.contentWindow && d && d.type === "streamlit:setFrameHeight" && d.height) frame.style.height = `${Math.ceil(d.height)}px`;
+    if (e.source !== frame.contentWindow || !d) return;
+    if (d.type === "streamlit:setFrameHeight" && d.height) frame.style.height = `${Math.ceil(d.height)}px`;
+    if (d.geomasst === "layer" && typeof d.url === "string" && LAYER_URL.test(d.url)) {
+      const reply = (text) => e.source.postMessage({ geomasst: "layer", url: d.url, text }, "*");
+      layerText(d.url).then(reply, () => reply(null));
+    }
   });
   return frame;
 }

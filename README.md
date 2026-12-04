@@ -40,7 +40,7 @@ search of every user:
   60 MB): an exact or class search reads only its own rows instead of the whole
   1.5-million-row table (0.2 s instead of several seconds);
 - LifeMASST's reference tables and local Wikidata copy, GeoMASST's template and
-  basemap layers.
+  map layers (cut once into the pieces maps ask for, see below).
 
 A FASST search waits minutes for FASST without occupying anything but a little
 memory, and what FASST limits per client - its pacing after a 429, the v2 API's
@@ -249,6 +249,18 @@ There, clients that are not FASST collaborators may run only a few searches at a
 time (8 exact, 2 modification searches; `GET /api/v2/limits`). StructureMASST stays
 within that, so large entropy or reverse cosine searches take longer unless the
 server's address is registered with the FASST operators as a collaborator.
+
+### GeoMASST's map layers
+
+A GeoMASST map page carries its matches and background sites, not its map
+layers (about 1.3 MB instead of 6.6 MB). The server cuts GeoMASST's layers once
+(`src/geomasst/layers.rs`): small ones whole, big ones (base map, detailed land,
+ocean depth, state borders) into a coarse world view and groups of 4x4 grid
+cells, at `/geomasst/layer/<version>/<piece>`. A map asks for the pieces it shows
+and the layers switched on in its "Layers" menu; the map page is sandboxed, so
+the GeoMASST page around it fetches each piece once per visit and hands it over
+(`autoFrame` in `static/pages.js`). The version changes with the pieces, so the
+browser keeps them across visits.
 
 ### Searching from the LifeMASST and GeoMASST pages
 

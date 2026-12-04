@@ -103,6 +103,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/lifemasst/run", post(lifemasst_run).layer(axum::extract::DefaultBodyLimit::max(upload_limit)))
         .route("/api/geomasst", post(geomasst).layer(axum::extract::DefaultBodyLimit::max(upload_limit)))
         .route("/api/geomasst/status", get(geomasst_status))
+        .route("/geomasst/layer/{version}/{*path}", get(geomasst_layer))
         .route("/api/files/{*path}", get(session_file))
         // The session travels in a header, so one address (e.g. /api/state) answers
         // differently per session: the browser must not keep these answers, or Back
@@ -479,6 +480,23 @@ async fn lifemasst_run(State(app): State<Arc<AppState>>, Sess(sid, s): Sess, mp:
     let app2 = app.clone();
     let id = app.jobs.spawn(&sid, "lifemasst", move |ctx| workflows::lifemasst_run(app2, s, ctx, p, upload));
     Ok(Json(json!({"job": id})))
+}
+
+/// A piece of GeoMASST's map layers (src/geomasst/layers.rs): the same for every
+/// session. The version in the path changes with the pieces, so the browser may
+/// keep the current one for good.
+async fn geomasst_layer(State(app): State<Arc<AppState>>, AxPath((version, path)): AxPath<(String, String)>) -> Response {
+    let assets = match app.geo_assets().await {
+        Ok(a) => a,
+        Err(e) => return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    };
+    match assets.layers.get(&path) {
+        Some(body) => {
+            let cache = if version == assets.layers.version { "public, max-age=31536000, immutable" } else { "no-cache" };
+            ([(header::CONTENT_TYPE, HeaderValue::from_static("application/json")), (header::CACHE_CONTROL, HeaderValue::from_static(cache))], body).into_response()
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// The molecules GeoMASST maps now (what "Add to existing" adds to).

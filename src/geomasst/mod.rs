@@ -3,14 +3,16 @@
 //! which documents the reasoning behind each part).
 //!
 //! The page around the maps (styles and script) is GeoMASST's own template
-//! (`geomasst/assets/map_template.html`), and the basemap layers are its assets:
-//! both are read once and shared by every map the server builds. Only the
-//! structure drawings come from RDKit in the Python worker.
+//! (`geomasst/assets/map_template.html`), read once and shared by every map the
+//! server builds. Its map layers are GeoMASST's assets too, but they are not
+//! written into the page: a map asks for the pieces it shows (layers.rs). Only
+//! the structure drawings come from RDKit in the Python worker.
 //!
 //! pandas sorts ties (sites with the same count, molecules with the same number
 //! of files) in an order of its own; here ties keep the order of their keys, so
 //! markers can come out in a different order than the Python version drew them.
 
+pub mod layers;
 pub mod shifts;
 
 use anyhow::{Context, Result};
@@ -83,11 +85,10 @@ const COLOR_FIELDS: [(&str, &str, &str, Kind); 14] = [
 
 pub struct Assets {
     template: String,
-    basemap: String,
-    basins: String,
-    landcover: String,
     detail_svg: String,
     has_landcover: bool,
+    /// the map layers, served in pieces (see layers.rs)
+    pub layers: layers::Layers,
 }
 
 fn read_asset(p: &Path) -> String {
@@ -153,21 +154,11 @@ impl Assets {
     pub fn load(package: &Path) -> Result<Assets> {
         let dir = package.join("assets");
         let template = std::fs::read_to_string(dir.join("map_template.html")).with_context(|| format!("GeoMASST's map template is missing in {}", dir.display()))?;
-        let payload = |file: &str, id: &str| {
-            let raw = read_asset(&dir.join(file));
-            if raw.is_empty() {
-                String::new()
-            } else {
-                format!("<script type=\"application/json\" id=\"{id}\">{raw}</script>")
-            }
-        };
         Ok(Assets {
             template,
-            basemap: payload("world_basemap_lod.json", "baseMapData"),
-            basins: payload("world_basins_equirect.json", "basinData"),
-            landcover: payload("world_landcover_equirect.json", "landCoverData"),
             detail_svg: detail_svg(&dir),
             has_landcover: dir.join("world_landcover_equirect.json").exists(),
+            layers: layers::Layers::load(&dir)?,
         })
     }
 }
@@ -1694,6 +1685,8 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
         "shifts": shifts_cfg,
         "deltaLabels": delta_labels,
         "parentColor": PARENT_COLOR,
+        // where the map asks for its layers (not written into the page)
+        "layers": assets.layers.config(),
         "fixedOrder": {
             "tclass": shifts::CLASSES.iter().map(|c| c.1).collect::<Vec<_>>(),
             "share": SHARE_BINS.iter().map(|c| c.0).collect::<Vec<_>>(),
@@ -1732,9 +1725,9 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
         ("__DETAIL_CHECKED__", if detail { "checked" } else { "" }.into()),
         ("__DETAIL_CLASS__", if detail { " detail-on names-country" } else { "" }.into()),
         ("__DEFS__", if detail { assets.detail_svg.clone() } else { String::new() }),
-        ("__BASEMAP_DATA__", assets.basemap.clone()),
-        ("__LANDCOVER_DATA__", assets.landcover.clone()),
-        ("__BASIN_DATA__", assets.basins.clone()),
+        ("__BASEMAP_DATA__", String::new()),
+        ("__LANDCOVER_DATA__", String::new()),
+        ("__BASIN_DATA__", String::new()),
         ("__CTX_DATA__", context_payload(&bg)),
         ("__CARDS__", cards.concat()),
     ];
