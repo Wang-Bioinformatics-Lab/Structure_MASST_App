@@ -1103,28 +1103,6 @@ pub fn filter_all(tables: &IndexMap<String, Table>, s: Strictness) -> IndexMap<S
     tables.iter().map(|(n, t)| (n.clone(), filter_matches(t, s))).collect()
 }
 
-/// Score and matching peaks of every match, for the sliders: their range, and the
-/// number of samples a setting keeps, counted on the page while a slider moves.
-pub fn strictness_stats(tables: &IndexMap<String, Table>) -> Value {
-    let mut score = None;
-    let mut pairs = Vec::new();
-    for t in tables.values() {
-        let Some(c) = score_column(t) else { continue };
-        score.get_or_insert(c);
-        for r in 0..t.len() {
-            let s = t.cell(r, c).and_then(value_as_f64);
-            let p = t.cell(r, "Matching Peaks").and_then(value_as_f64);
-            if let (Some(s), Some(p)) = (s, p) {
-                pairs.push(json!([(s * 1000.0).round() / 1000.0, p]));
-            }
-        }
-    }
-    match score {
-        Some(c) if !pairs.is_empty() => json!({"score": c, "pairs": pairs}),
-        _ => Value::Null,
-    }
-}
-
 /// The input and matches a GeoMASST or LifeMASST run used, kept in the session
 /// folder so a stricter setting only filters them again. `key` identifies a search
 /// run from those pages, so the same search is not repeated.
@@ -1857,7 +1835,6 @@ pub async fn lifemasst_run(app: Arc<AppState>, session: SessionRef, ctx: JobCtx,
     let (in_path, out_path) = (dir.join("structuremasst_input.tsv"), dir.join("lifemasst_input_summary.tsv"));
 
     let store = dir.join(MATCHES);
-    let mut stats = Value::Null;
     if let Some(search) = &p.search {
         let (query_table, results, key) = stored_shortcut_search(&app, &ctx, &search.input, upload, &search.raw, &session_dir, &dir.join(SEARCH)).await?;
         let current = match read_matches(&store) {
@@ -1876,7 +1853,6 @@ pub async fn lifemasst_run(app: Arc<AppState>, session: SessionRef, ctx: JobCtx,
     // the input files from the matches, at the thresholds chosen (input prepared
     // before matches were stored is used as it is)
     if let Some(m) = read_matches(&store) {
-        stats = strictness_stats(&m.results);
         let results = filter_all(&m.results, Strictness { min_score: p.min_score, min_peaks: p.min_peaks });
         if results.values().all(|t| t.is_empty()) {
             bail!("No matches are left at these thresholds.");
@@ -1913,6 +1889,9 @@ pub async fn lifemasst_run(app: Arc<AppState>, session: SessionRef, ctx: JobCtx,
     if !p.min_specificity.is_empty() {
         argv.extend(["--min-specificity".into(), p.min_specificity.clone()]);
     }
+    if dir.join("tree_strictness.json").exists() {
+        argv.extend(["--strictness".into(), "tree_strictness.json".into()]);
+    }
     app.worker
         .call("tree_heatmap", json!({"argv": argv, "cwd": cwd}))
         .await
@@ -1941,7 +1920,7 @@ pub async fn lifemasst_run(app: Arc<AppState>, session: SessionRef, ctx: JobCtx,
         ctx.warn("No map of plant distributions: its reference data is not prepared (python bin/dependency_prep.py lifemasst).");
     }
     ctx.log("\nLifeMASST completed.");
-    Ok(json!({"message": "LifeMASST completed.", "strictness": stats, "current": current_molecules(&store)}))
+    Ok(json!({"message": "LifeMASST completed.", "current": current_molecules(&store)}))
 }
 
 #[derive(Serialize)]
@@ -2088,7 +2067,6 @@ pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: G
         }
     }
     let compound_name = if results.len() == 1 { results.keys().next().cloned().unwrap_or_default() } else { ALL_MOLECULES.to_string() };
-    let stats = strictness_stats(&results);
     let total = concat_results(&results).0.len();
     let (table, n) = concat_results(&filter_all(&results, Strictness { min_score: p.min_score, min_peaks: p.min_peaks }));
     if table.is_empty() {
@@ -2127,7 +2105,7 @@ pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: G
     .await?;
     tokio::fs::write(&out, html.as_bytes()).await?;
     tracing::info!("GeoMASST map built in {:.2}s ({n_background} background samples)", started.elapsed().as_secs_f64());
-    Ok(json!({"file": "geomasst.html", "caption": caption, "strictness": stats, "current": results.keys().collect::<Vec<_>>()}))
+    Ok(json!({"file": "geomasst.html", "caption": caption, "current": results.keys().collect::<Vec<_>>()}))
 }
 
 #[cfg(test)]
@@ -2242,10 +2220,6 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
         assert_eq!(usis(&filter_matches(&t, Strictness { min_score: Some(0.9), min_peaks: None })), ["b", "c"]);
         assert_eq!(usis(&filter_matches(&t, Strictness { min_score: Some(0.9), min_peaks: Some(5) })), ["c"]);
         assert_eq!(usis(&filter_matches(&t, Strictness { min_score: None, min_peaks: Some(13) })), ["d"]);
-        let stats = strictness_stats(&IndexMap::from([("x".to_string(), t.clone())]));
-        assert_eq!(stats["score"], json!("Entropy"));
-        assert_eq!(stats["pairs"], json!([[0.72, 5.0], [0.91, 4.0], [0.95, 12.0]]));   // a match without a score has no place
-        assert!(strictness_stats(&IndexMap::new()).is_null());
     }
 
     #[test]

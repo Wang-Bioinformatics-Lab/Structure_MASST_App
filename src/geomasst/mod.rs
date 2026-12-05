@@ -340,6 +340,8 @@ struct Obs {
     stype: Option<String>,
     ssub: Option<String>,
     cosine: Option<f64>,
+    /// matching peaks, for the page's strictness sliders
+    peaks: Option<f64>,
     l_mirror: Option<String>,
     l_lc: Option<String>,
     l_analog: Option<String>,
@@ -421,6 +423,7 @@ fn prepare(t: &Table, env_col: &str, facet_col: Option<&str>, mol_col: Option<&s
     let (stype_c, ssub_c) = (c("SampleType"), c("SampleTypeSub1"));
     let usi_c = c("USI");
     let cos_c = c("Cosine");
+    let peaks_c = c("Matching Peaks");
     let (bsm_c, lib_c, lc_c, pmz_c) = (c("best_spectral_match"), c("lib_usi"), c("Check LC peak"), c("Precursor_MZ"));
     let mol_c = mol_col.and_then(|m| c(m));
     let facet_c = facet_col.and_then(|f| c(f));
@@ -471,6 +474,7 @@ fn prepare(t: &Table, env_col: &str, facet_col: Option<&str>, mol_col: Option<&s
                 Some(cc) => to_numeric(&row[cc]),
                 None => Some(0.0),
             },
+            peaks: peaks_c.and_then(|pc| to_numeric(&row[pc])),
             l_mirror,
             l_lc,
             l_analog: Some(analog_search_link(link_clean(usi.as_deref()))),
@@ -1021,6 +1025,84 @@ struct Ctx<'a> {
     analog: bool,
     site_analogues: &'a HashMap<(u64, u64), usize>,
     color_maps: &'a IndexMap<&'static str, ColorMap>,
+    matches: &'a MatchIndex,
+}
+
+/// Every match on the map, with its score and matching peaks, for the page's
+/// strictness sliders: they re-count each marker from the matches it keeps, so
+/// the map follows them without being built again. Sorted by site, material,
+/// molecule and shift, the matches of any marker are one slice (a marker
+/// groups a site's matches in one material, in a molecule's or a shift's own
+/// map also by that). Each is [score, peaks, site, molecule, shift, day, depth].
+struct MatchIndex {
+    rows: Vec<Value>,
+    keys: Vec<(Option<String>, Option<u64>)>,
+    blocks: HashMap<(u64, u64, String), (usize, usize)>,
+    sites: HashMap<(u64, u64), usize>,
+}
+
+impl MatchIndex {
+    fn new(tidy: &Tidy) -> MatchIndex {
+        let mut obs: Vec<&Obs> = tidy.rows.iter().collect();
+        obs.sort_by(|a, b| {
+            cmp_f(a.lat, b.lat)
+                .then(cmp_f(a.lon, b.lon))
+                .then_with(|| a.cat.cmp(&b.cat))
+                .then_with(|| a.mol.cmp(&b.mol))
+                .then(cmp_f(a.facet.unwrap_or(f64::NEG_INFINITY), b.facet.unwrap_or(f64::NEG_INFINITY)))
+        });
+        let mut ix = MatchIndex { rows: Vec::with_capacity(obs.len()), keys: Vec::with_capacity(obs.len()), blocks: HashMap::new(), sites: HashMap::new() };
+        let mut mols: Vec<&String> = Vec::new();
+        let round = |v: Option<f64>, k: f64| v.filter(|f| f.is_finite()).map(|f| json!((f * k).round() / k)).unwrap_or(Value::Null);
+        for (i, o) in obs.iter().enumerate() {
+            let n_sites = ix.sites.len();
+            let site = *ix.sites.entry((key_f64(o.lat), key_f64(o.lon))).or_insert(n_sites);
+            let mol = match &o.mol {
+                Some(m) => match mols.iter().position(|x| *x == m) {
+                    Some(p) => p as i64,
+                    None => {
+                        mols.push(m);
+                        mols.len() as i64 - 1
+                    }
+                },
+                None => -1,
+            };
+            ix.rows.push(json!([
+                round(o.cosine, 1000.0),
+                o.peaks.filter(|f| f.is_finite()).map(|f| json!(f.round() as i64)).unwrap_or(Value::Null),
+                site,
+                mol,
+                o.facet.map(|f| json!(f.round_ties_even() as i64)).unwrap_or(Value::Null),
+                o.date.map(|d| json!(d.div_euclid(86400))).unwrap_or(Value::Null),
+                round(o.depth, 10.0),
+            ]));
+            ix.keys.push((o.mol.clone(), o.facet.map(key_f64)));
+            ix.blocks.entry((key_f64(o.lat), key_f64(o.lon), o.cat.clone())).or_insert((i, i)).1 = i + 1;
+        }
+        ix
+    }
+
+    /// The matches at a marker's site in its material (all molecules and shifts).
+    fn block(&self, s: &Site) -> (usize, usize) {
+        self.blocks.get(&(key_f64(s.lat), key_f64(s.lon), s.cat.clone())).copied().unwrap_or((0, 0))
+    }
+
+    /// A marker's own matches: its block, narrowed to its molecule or shift.
+    fn range(&self, s: &Site) -> (usize, usize) {
+        let (a, b) = self.block(s);
+        let mine = |i: usize| {
+            let k = &self.keys[i];
+            s.mol_key.as_ref().is_none_or(|m| k.0.as_ref() == Some(m)) && s.facet.is_none_or(|f| k.1 == Some(key_f64(f)))
+        };
+        match (a..b).find(|&i| mine(i)) {
+            Some(first) => (first, (first..b).take_while(|&i| mine(i)).last().unwrap_or(first) + 1),
+            None => (a, a),
+        }
+    }
+
+    fn site(&self, s: &Site) -> usize {
+        self.sites.get(&(key_f64(s.lat), key_f64(s.lon))).copied().unwrap_or(0)
+    }
 }
 
 fn color_of(ctx: &Ctx, s: &Site, has_facet: bool) -> String {
@@ -1068,6 +1150,8 @@ fn circles(part: &Sites, ctx: &Ctx, scale: f64, site_obs: Option<&SiteObs>) -> (
             a.push(format!("data-rm=\"{}\"", repr(radius(n_mol as f64, scale * 1.9, floor))));
         }
         a.push(format!("data-nalt=\"{n_alt}\""));
+        let ((m0, m1), (b0, b1)) = (ctx.matches.range(s), ctx.matches.block(s));
+        a.push(format!("data-m=\"{m0},{m1}\" data-mb=\"{b0},{b1}\" data-site=\"{}\"", ctx.matches.site(s)));
         if part.has.npds {
             if let Some(v) = s.npds {
                 a.push(format!("data-npds=\"{v}\""));
@@ -1482,7 +1566,8 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
     let detail = !assets.detail_svg.is_empty();
 
     // ---- the maps ----
-    let ctx = Ctx { colors_delta: &dcolors, material_colors: &material_colors, analog, site_analogues: &site_analogues, color_maps: &cmaps };
+    let match_index = MatchIndex::new(&tidy);
+    let ctx = Ctx { colors_delta: &dcolors, material_colors: &material_colors, analog, site_analogues: &site_analogues, color_maps: &cmaps, matches: &match_index };
     let struct_svg = input.structures;
     let mut cards: Vec<String> = Vec::new();
     let mut side: Vec<String> = Vec::new();
@@ -1659,6 +1744,29 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
         .filter(|f| cmaps.contains_key(f.0))
         .map(|(k, lab, _, _)| format!("<option value=\"{k}\"{}>{lab}</option>", if *k == default_color { " selected" } else { "" }))
         .collect();
+    let thr = {
+        let score_name = ["Cosine", "Entropy", "Reverse Cosine"].into_iter().find(|c| input.hits.has(c));
+        let scores: Vec<f64> = tidy.rows.iter().filter_map(|o| o.cosine).filter(|f| f.is_finite()).collect();
+        let peaks: Vec<f64> = tidy.rows.iter().filter_map(|o| o.peaks).filter(|f| f.is_finite()).collect();
+        match score_name {
+            Some(name) if !scores.is_empty() => {
+                let (lo, hi) = scores.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &v| (l.min(v), h.max(v)));
+                let (plo, phi) = peaks.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &v| (l.min(v), h.max(v)));
+                json!({
+                    "score": name, "sMin": (lo * 100.0).floor() / 100.0, "sMax": (hi * 100.0).ceil() / 100.0,
+                    "pMin": if peaks.is_empty() { Value::Null } else { json!(plo as i64) },
+                    "pMax": if peaks.is_empty() { Value::Null } else { json!(phi as i64) },
+                    "scale": 2.6, "floor": 4.0,
+                })
+            }
+            _ => Value::Null,
+        }
+    };
+    let match_payload = if thr.is_null() {
+        String::new()
+    } else {
+        format!("<script type=\"application/json\" id=\"matchData\">{}</script>", serde_json::to_string(&match_index.rows).unwrap_or_default())
+    };
     let mut numeric_scales = Map::new();
     for (key, label, _col, _kind) in COLOR_FIELDS {
         match cmaps.get(key) {
@@ -1709,6 +1817,8 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
         "parentColor": PARENT_COLOR,
         // where the map asks for its layers (not written into the page)
         "layers": assets.layers.config(),
+        // the strictness sliders: the score's name and the range of the matches
+        "thr": thr,
         "fixedOrder": {
             "tclass": shifts::CLASSES.iter().map(|c| c.1).collect::<Vec<_>>(),
             "share": SHARE_BINS.iter().map(|c| c.0).collect::<Vec<_>>(),
@@ -1750,7 +1860,7 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
         ("__BASEMAP_DATA__", String::new()),
         ("__LANDCOVER_DATA__", String::new()),
         ("__BASIN_DATA__", String::new()),
-        ("__CTX_DATA__", context_payload(&bg)),
+        ("__CTX_DATA__", context_payload(&bg) + &match_payload),
         ("__CARDS__", cards.concat()),
     ];
     let mut doc = assets.template.clone();
@@ -1810,6 +1920,52 @@ mod tests {
         // without the list, as before: one molecule with sites is a map of one
         let doc = build(&assets, &MapInput { hits: &hits, background: &background, compound_name: "All molecules", max_molecule_maps: 5, structures: &structures, molecules: &[] });
         assert!(!doc.contains("class=\"side-none\"") && doc.contains("\"multiMol\": false"));
+    }
+
+    #[test]
+    fn each_marker_points_at_its_own_matches() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("external/GeoMASST/geomasst");
+        if !dir.join("assets/map_template.html").exists() {
+            return; // GeoMASST is not checked out
+        }
+        let assets = Assets::load(&dir).unwrap();
+        let cols = ["USI", "Cosine", "Matching Peaks", "query_name", "LatitudeandLongitude", "ENVOEnvironmentMaterial"];
+        let row = |u: &str, cos: f64, peaks: i64, mol: &str, ll: &str, mat: &str| {
+            vec![json!(u), json!(cos), json!(peaks), json!(mol), json!(ll), json!(mat)]
+        };
+        let hits = Table {
+            columns: cols.iter().map(|c| c.to_string()).collect(),
+            rows: vec![
+                row("mzspec:MSV1:a.mzML:scan:1", 0.91, 9, "caffeine", "48.2|16.4", "river water"),
+                row("mzspec:MSV1:b.mzML:scan:1", 0.72, 4, "caffeine", "48.2|16.4", "river water"),
+                row("mzspec:MSV1:c.mzML:scan:1", 0.80, 6, "theobromine", "48.2|16.4", "river water"),
+                row("mzspec:MSV1:d.mzML:scan:1", 0.75, 5, "theobromine", "48.2|16.4", "soil"),
+                row("mzspec:MSV2:e.mzML:scan:1", 0.88, 7, "caffeine", "10.0|10.0", "sea water"),
+            ],
+        };
+        let background = Table { columns: vec!["mri".into()], rows: vec![] };
+        let structures = IndexMap::new();
+        let doc = build(&assets, &MapInput { hits: &hits, background: &background, compound_name: "All molecules", max_molecule_maps: 5, structures: &structures, molecules: &[] });
+        let cfg: Value = serde_json::from_str(regex::Regex::new(r"var CFG = (\{.*?\});\n").unwrap().captures(&doc).unwrap()[1].trim()).unwrap();
+        assert_eq!(cfg["thr"]["score"], "Cosine");
+        assert_eq!((cfg["thr"]["sMin"].as_f64(), cfg["thr"]["sMax"].as_f64()), (Some(0.72), Some(0.91)));
+        assert_eq!((cfg["thr"]["pMin"].as_i64(), cfg["thr"]["pMax"].as_i64()), (Some(4), Some(9)));
+        let data = regex::Regex::new(r#"id="matchData">(\[.*?\])</script>"#).unwrap().captures(&doc).unwrap()[1].to_string();
+        let matches: Vec<Value> = serde_json::from_str(&data).unwrap();
+        assert_eq!(matches.len(), 5);
+        // every marker - the combined map's and each molecule's - covers as many matches as it counts
+        let marker = regex::Regex::new(r#"<circle class="pt hit"[^>]*data-n="(\d+)"[^>]*data-m="(\d+),(\d+)" data-mb="(\d+),(\d+)""#).unwrap();
+        let mut seen = 0;
+        for c in marker.captures_iter(&doc) {
+            let n: usize = c[1].parse().unwrap();
+            let (m0, m1): (usize, usize) = (c[2].parse().unwrap(), c[3].parse().unwrap());
+            let (b0, b1): (usize, usize) = (c[4].parse().unwrap(), c[5].parse().unwrap());
+            assert_eq!(m1 - m0, n, "a marker's slice holds its matches");
+            assert!(b0 <= m0 && m1 <= b1, "inside its site and material");
+            seen += 1;
+        }
+        // combined map: 3 sites-and-materials; caffeine's map 2, theobromine's 2
+        assert_eq!(seen, 7);
     }
 
     #[test]

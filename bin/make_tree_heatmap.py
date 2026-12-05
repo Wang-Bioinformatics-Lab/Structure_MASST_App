@@ -1458,6 +1458,10 @@ body{{background:white;overflow:hidden;font-family:sans-serif;font-size:11px}}
   pointer-events:all;
 }}
 #filter-panel b{{display:block;margin-bottom:5px;}}
+.f-strict-row{{display:grid;grid-template-columns:1fr 2.6em;align-items:center;gap:1px 6px;font-size:12px;margin:4px 0;}}
+.f-strict-row span{{grid-column:1 / -1;}}
+.f-strict-row input[type=range]{{width:100%;min-width:0;margin:0;}}
+.f-strict-row output{{font-family:monospace;font-size:11px;text-align:right;}}
 #f-level{{width:100%;margin-bottom:5px;font-size:11px;}}
 #f-val-wrap{{display:none;}}
 #f-values{{width:100%;font-size:10px;margin-bottom:5px;}}
@@ -1552,6 +1556,12 @@ body{{background:white;overflow:hidden;font-family:sans-serif;font-size:11px}}
   <label id="f-hits-label">
     <input type="checkbox" id="f-hits-only"> Has molecule hits
   </label>
+  <div id="f-strict" style="display:none" title="Keep only MASST matches at least this close; literature hits stay">
+    <label class="f-strict-row"><span id="f-score-label">min. score</span>
+      <input type="range" id="f-min-score"><output id="f-min-score-v"></output></label>
+    <label class="f-strict-row" id="f-peaks-row"><span>min. matching peaks</span>
+      <input type="range" id="f-min-peaks"><output id="f-min-peaks-v"></output></label>
+  </div>
   <select id="f-level">
     <option value="">— select level —</option>
   </select>
@@ -2661,9 +2671,11 @@ body{{background:white;overflow:hidden;font-family:sans-serif;font-size:11px}}
       matchLevelMode: null, matchLevelVals: null
     }};
 
+    // the strictness sliders are above their lowest (see below)
+    var thrActive = false;
     function isAnyFilterActive() {{
       return fState.hitsOnly || fState.ncbiMode !== null ||
-             fState.excludedMols.size > 0 || fState.matchLevelMode !== null;
+             fState.excludedMols.size > 0 || fState.matchLevelMode !== null || thrActive;
     }}
 
     function updateLegend(keptIndices) {{
@@ -2778,6 +2790,71 @@ body{{background:white;overflow:hidden;font-family:sans-serif;font-size:11px}}
     // Reset all controls to unchecked/blank (overrides browser form-state restore)
     fHitsOnly.checked = false;
     fState.hitsOnly   = false;
+
+    // ── Match strictness: score and matching peaks of the MASST matches ──
+    // Each MASST hit carries, per level it can be painted at, the matches that
+    // decide it (h[4]: the pairs no other match beats on both). The sliders keep
+    // those at least this close and paint the finest level left, or no MASST hit;
+    // literature hits stay. The page is not built again.
+    (function() {{
+      const THR = {thr_json};
+      const MASST_HEX = {masst_hex_json};
+      const box = document.getElementById('f-strict');
+      if (!THR || !box) return;
+      const ORDER = ['subspecies', 'species', 'genus', 'family', 'order', 'class', 'phylum', 'kingdom'];
+      const fScore = document.getElementById('f-min-score'), fPeaks = document.getElementById('f-min-peaks');
+      const vScore = document.getElementById('f-min-score-v'), vPeaks = document.getElementById('f-min-peaks-v');
+      const hasPeaks = THR.pMax !== null && THR.pMax !== undefined;
+      box.style.display = '';
+      document.getElementById('f-score-label').textContent = 'min. ' + THR.score;
+      fScore.min = THR.sMin; fScore.max = THR.sMax; fScore.step = 0.01; fScore.value = THR.sMin;
+      if (hasPeaks) {{ fPeaks.min = THR.pMin; fPeaks.max = THR.pMax; fPeaks.step = 1; fPeaks.value = THR.pMin; }}
+      else document.getElementById('f-peaks-row').style.display = 'none';
+      function show() {{
+        vScore.textContent = (+fScore.value).toFixed(2);
+        if (hasPeaks) vPeaks.textContent = fPeaks.value;
+      }}
+      // a match without peaks counts only at the lowest peaks setting, as on the server
+      function passes(p, sMin, pMin) {{
+        if (p[0] < sMin - 1e-9) return false;
+        if (pMin === null) return true;
+        return p[1] < 0 ? pMin <= THR.pMin : p[1] >= pMin;
+      }}
+      function levelLeft(fr, sMin, pMin) {{
+        for (let k = 0; k < ORDER.length; k++) {{
+          const ps = fr[ORDER[k]];
+          if (ps && ps.some(function(p) {{ return passes(p, sMin, pMin); }})) return ORDER[k];
+        }}
+        return null;
+      }}
+      let frame = 0;
+      function apply() {{
+        frame = 0;
+        const sMin = +fScore.value, pMin = hasPeaks ? +fPeaks.value : null;
+        thrActive = sMin > THR.sMin + 1e-9 || (pMin !== null && pMin > THR.pMin);
+        for (let i = 0; i < N_LEAVES; i++) {{
+          let masst = null, wd = false;
+          (LEAF_HITS[i] || []).forEach(function(h) {{
+            if (h[5] === undefined) h[5] = h[1];          // the level at the search's own settings
+            if (h[4]) h[1] = thrActive ? levelLeft(h[4], sMin, pMin) : h[5];
+            if (h[1] && (masst === null || ORDER.indexOf(h[1]) < ORDER.indexOf(masst))) masst = h[1];
+            if (h[2]) wd = true;
+          }});
+          // the label colour, by the rule the page was built with
+          const ott = (LEAVES[i] || {{}}).ott;
+          if (!ott) continue;
+          if (masst && wd) LEAF_HIT_COLORS[ott] = '#cc6600';
+          else if (masst) LEAF_HIT_COLORS[ott] = MASST_HEX[masst] || '#cc0000';
+          else if (wd) LEAF_HIT_COLORS[ott] = '#0000cc';
+          else delete LEAF_HIT_COLORS[ott];
+        }}
+        if (isAnyFilterActive()) applyActiveFilters(); else restoreDefaultView();
+      }}
+      [fScore, fPeaks].forEach(function(el) {{
+        el.addEventListener('input', function() {{ show(); if (!frame) frame = requestAnimationFrame(apply); }});
+      }});
+      show();
+    }})();
 
     // ── Populate controls ──────────────────────────────────────────────
     // Clear first so saved-HTML re-loads don't duplicate options.
@@ -3587,7 +3664,23 @@ def main():
     ap.add_argument("--min-specificity", default="", dest="min_specificity",
                     choices=["", "subspecies", "species", "genus", "family", "order", "class", "phylum", "kingdom"],
                     help="Only retain flexible MASST matches at this taxonomic level or finer.")
+    ap.add_argument("--strictness", default=None,
+                    help="JSON from the LifeMASST step: the score and matching peaks behind each "
+                         "MASST hit, for the page's strictness sliders")
     args = ap.parse_args()
+
+    # the matches behind each MASST hit, per level, so the page's sliders can
+    # filter by score and matching peaks without building the page again
+    strict, strict_nodes = None, {}
+    if args.strictness and os.path.exists(args.strictness):
+        try:
+            with open(args.strictness, encoding="utf-8") as fh:
+                strict = json.load(fh)
+        except (OSError, ValueError) as e:
+            print(f"  strictness data not read: {e}")
+    if strict:
+        strict_nodes = {_normalize_ott(str(k)): v for k, v in (strict.get("nodes") or {}).items()}
+    strict_min_fin = _TAX_FINENESS.get(args.min_specificity.lower(), 0) if args.min_specificity else 0
 
     # ── metadata ──────────────────────────────────────────────────────────────
     print("Loading metadata …")
@@ -3819,9 +3912,15 @@ def main():
                 _tt_raw = tt_dicts_js.get(suf, {}).get(ott) if suf in tt_dicts_js else None
                 tt = ("" if (_tt_raw is None or str(_tt_raw) in ("nan", "None", "NA", "<NA>", ""))
                       else str(_tt_raw))
-                hits.append([j, mv, wv, tt])
+                # per level this hit can be painted at, the (score, peaks) that decide it
+                fr = (strict_nodes.get(ott) or {}).get(suf) if (mv and strict_nodes) else None
+                if fr and strict_min_fin:
+                    fr = {lv: ps for lv, ps in fr.items() if _TAX_FINENESS.get(lv, -1) >= strict_min_fin}
+                hits.append([j, mv, wv, tt, fr or None])
         leaf_hits.append(hits)
     leaf_hits_json = json.dumps(leaf_hits, ensure_ascii=False)
+    thr_json = json.dumps({k: strict.get(k) for k in ("score", "sMin", "sMax", "pMin", "pMax")}
+                          if (strict and strict_nodes) else None)
 
     # Per-leaf label fill color: orange=both, blue=WD-only,
     # MASST-only → finest match level color from _MASST_HEX
@@ -4015,6 +4114,8 @@ def main():
         masst_colors_json    = masst_colors_json,
         wd_colors_json       = wd_colors_json,
         leaf_hit_colors_json = leaf_hit_colors_json,
+        thr_json = thr_json,
+        masst_hex_json = json.dumps(_MASST_HEX),
         phylo_w      = PHYLO_W,
         col_gap      = COL_GAP,
         strip_gap    = STRIP_GAP,

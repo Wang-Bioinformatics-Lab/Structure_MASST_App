@@ -9,44 +9,6 @@ const { StructureInput, LibraryOptions, RawOptions, logProgress, showLog, prepPa
 // permission (allowfullscreen), not a sandbox flag; the GeoMASST map uses it.
 const SANDBOX = "allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads";
 
-// Sliders for stricter matches than the search returned - it cannot add what the
-// search did not find, so the weakest match found is the lowest setting. While a
-// slider moves, the page counts the matched samples kept; on release, onApply
-// rebuilds the outcome. stats: {score: "Cosine" | ..., pairs: [[score, peaks], ...]}
-function strictnessPanel(stats, current, onApply) {
-  const pairs = stats.pairs;
-  const lo = (i) => pairs.reduce((m, p) => Math.min(m, p[i]), Infinity);
-  const hi = (i) => pairs.reduce((m, p) => Math.max(m, p[i]), -Infinity);
-  const sMin = Math.floor(lo(0) * 100) / 100, sMax = Math.ceil(hi(0) * 100) / 100;
-  const pMin = lo(1), pMax = hi(1);
-  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
-  const s = h("input", { type: "range", min: sMin, max: sMax, step: 0.01, style: "width:100%",
-    value: clamp(current && current.min_score != null ? current.min_score : sMin, sMin, sMax) });
-  const p = h("input", { type: "range", min: pMin, max: pMax, step: 1, style: "width:100%",
-    value: clamp(current && current.min_peaks != null ? current.min_peaks : pMin, pMin, pMax) });
-  const sOut = h("strong"), pOut = h("strong"), count = h("p", { class: "small" });
-  const show = () => {
-    sOut.textContent = Number(s.value).toFixed(2);
-    pOut.textContent = p.value;
-    const kept = pairs.filter(([a, b]) => a >= Number(s.value) - 1e-9 && b >= Number(p.value)).length;
-    count.textContent = `${kept.toLocaleString()} of ${pairs.length.toLocaleString()} matched samples kept.`;
-  };
-  const apply = () => onApply({ min_score: Number(s.value), min_peaks: Number(p.value) });
-  for (const el of [s, p]) {
-    el.addEventListener("input", show);
-    el.addEventListener("change", apply);
-  }
-  show();
-  const el = h("div", { class: "expander", style: "padding:0.8rem 1rem;margin:0.8rem 0" },
-    h("h4", { style: "margin:0 0 0.3rem" }, "Match strictness"),
-    h("p", { class: "small muted", style: "margin-top:0" },
-      `Require closer matches and see how the outcome changes. The lowest settings are the weakest matches the search returned (${stats.score} ${sMin.toFixed(2)}, ${pMin} matching peaks); for looser ones, search again with lower minimums.`),
-    h("div", { class: "row" },
-      h("div", { class: "col" }, h("label", { class: "field" }, `Minimum ${stats.score}: `, sOut), s),
-      h("div", { class: "col" }, h("label", { class: "field" }, "Minimum matching peaks: ", pOut), p)),
-    count);
-  return { el, disable: (v) => { s.disabled = v; p.disabled = v; } };
-}
 
 // "Add to existing" next to a Run button, as next to "Get Available Spectra":
 // shown once the page has molecules (current), and ticked or not as it was.
@@ -93,6 +55,16 @@ function autoFrame(src, height, title) {
     if (d.geomasst === "layer" && typeof d.url === "string" && LAYER_URL.test(d.url)) {
       const reply = (text) => e.source.postMessage({ geomasst: "layer", url: d.url, text }, "*");
       layerText(d.url).then(reply, () => reply(null));
+    }
+    // a map's display settings ("Advanced"): kept here, handed to the next map
+    if (d.geomasst === "look") {
+      if (d.look && typeof d.look === "object") {
+        try { localStorage.setItem("geomasst-look", JSON.stringify(d.look)); } catch (_) { /* storage off */ }
+      } else {
+        let kept = null;
+        try { kept = JSON.parse(localStorage.getItem("geomasst-look") || "null"); } catch (_) { kept = null; }
+        if (kept) e.source.postMessage({ geomasst: "look", look: kept }, "*");
+      }
     }
   });
   return frame;
@@ -246,9 +218,7 @@ async function lifePage(main) {
       const v = await runJob("/api/lifemasst/run", fd, jobProgress(runStatus, "Running LifeMASST…"));
       if (v.status === "error") { jobOutcome(runStatus, v); showLog(runStatus, v); } else {
         runStatus.replaceChildren(...(v.warnings || []).map((w) => msg("warning", w)));
-        const stats = v.result && v.result.strictness;
-        panel = stats ? strictnessPanel(stats, strict, (next) => run(params, file, next)) : null;
-        strictBox.replaceChildren(panel ? panel.el : "");
+        // the match strictness sliders are in the tree viewer itself (they filter it there)
         if (v.result) lifeAppend.show(v.result.current);
       }
       showResults(await api("/api/lifemasst/status"));
@@ -353,10 +323,8 @@ async function geoPage(main) {
       const v = await runJob("/api/geomasst", fd, logProgress(status, "Running GeoMASST…"));
       if (jobOutcome(status, v) && v.result) {
         if (v.result.caption) status.append(h("p", { class: "caption" }, v.result.caption));
+        // the match strictness sliders are in the map itself (they filter it there)
         mapBox.replaceChildren(autoFrame(fileUrl(v.result.file) + `&t=${Date.now()}`, 1100, "GeoMASST map"));
-        const stats = v.result.strictness;
-        panel = stats ? strictnessPanel(stats, strict, (next) => run(params, file, next)) : null;
-        strictBox.replaceChildren(panel ? panel.el : "");
         geoAppend.show(v.result.current);
       }
       showLog(status, v);

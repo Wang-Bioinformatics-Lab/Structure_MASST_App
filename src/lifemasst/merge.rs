@@ -13,6 +13,40 @@ const OTT: &str = "OpenTreeOfLifeTaxonomyID";
 const SPECIAL_OTT: [(&str, &str); 6] =
     [("542509", "1053308"), ("271555", "182319"), ("770315", "5341349"), ("ott542509", "ott1053308"), ("ott271555", "ott182319"), ("ott770315", "ott5341349")];
 
+/// The (score, matching peaks) pairs that decide whether anything of a set of
+/// matches is left at a pair of thresholds: those no other match beats on both.
+/// The tree page's strictness sliders keep a taxon when one of these passes.
+pub fn frontier(mut pairs: Vec<(f64, i64)>) -> Vec<(f64, i64)> {
+    pairs.retain(|p| p.0.is_finite());
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
+    let mut out: Vec<(f64, i64)> = Vec::new();
+    for p in pairs {
+        if out.last().is_none_or(|last| p.1 > last.1) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// A frontier as text in a table cell ("0.91:9;0.85:12"), and back; joined cells
+/// ("a, b") read as one list.
+pub fn frontier_text(f: &[(f64, i64)]) -> String {
+    f.iter().map(|(s, p)| format!("{}:{p}", (s * 1000.0).round() / 1000.0)).collect::<Vec<_>>().join(";")
+}
+
+pub fn parse_frontier(s: &str) -> Vec<(f64, i64)> {
+    s.split([';', ',', ' '])
+        .filter_map(|t| {
+            let (a, b) = t.split_once(':')?;
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        })
+        .collect()
+}
+
+/// Per tree taxon and molecule, the frontier of the matches behind each level it
+/// is painted at (the page's sliders choose the level from these).
+pub type Frontiers = BTreeMap<String, BTreeMap<String, BTreeMap<String, Vec<(f64, i64)>>>>;
+
 pub fn level_label(level: &str) -> &'static str {
     match level {
         "NCBISpecies" => "species",
@@ -201,10 +235,11 @@ fn wd_fallback(df_wd: &Frame, lineage: &Frame, tf: &Frame, key: &str, tree_key: 
 
 /// `build_masst_fallback_table`: per tree taxon, the most specific level at which
 /// a MASST match lies, and the matched taxa that put it there.
-fn masst_fallback(df_masst: &Frame, lineage: &Frame, tf: &Frame, key: &str, tree_key: &str) -> Result<Frame> {
+fn masst_fallback(df_masst: &Frame, lineage: &Frame, tf: &Frame, key: &str, tree_key: &str) -> Result<(Frame, Frontiers)> {
+    let mut frontiers = Frontiers::new();
     let cos_cols = cols_with(df_masst, "masstCosine_");
     if cos_cols.is_empty() {
-        return Ok(tf.select(&[tree_key]).drop_duplicates(tree_key));
+        return Ok((tf.select(&[tree_key]).drop_duplicates(tree_key), frontiers));
     }
     let masst = with_levels(df_masst, lineage, key)?;
     let out = tree_backbone(tf, &[&[tree_key, key, "NCBI_ID", "ItemRank"][..], &LEVELS[..]].concat(), tree_key, lineage, key)?;
@@ -219,10 +254,12 @@ fn masst_fallback(df_masst: &Frame, lineage: &Frame, tf: &Frame, key: &str, tree
         valid.insert("NCBISpecies", species);
     }
     let best = best_levels(&masst, &valid);
+    let node = |i: usize| out.get(i, tree_key).py_str();
     let mut flexible: Vec<(String, Vec<Cell>)> = Vec::new();
     for col in &cos_cols {
         let suffix = col.trim_start_matches("masstCosine_");
         let c = masst.col(col).unwrap();
+        let fc = masst.col(&format!("masstFrontier_{suffix}"));
         let mut labels = vec![Cell::Na; out.len()];
         let obs: Vec<usize> = (0..masst.len()).filter(|&r| present(&masst.rows[r][c]) && best[r].is_some()).collect();
         if !obs.is_empty() {
@@ -231,6 +268,15 @@ fn masst_fallback(df_masst: &Frame, lineage: &Frame, tf: &Frame, key: &str, tree
                 if taxa.is_empty() {
                     continue;
                 }
+                // the matches behind each taxon at this level, for the page's sliders
+                let mut behind: HashMap<String, Vec<(f64, i64)>> = HashMap::new();
+                if let Some(fc) = fc {
+                    for &r in obs.iter().filter(|&&r| best[r] == Some(level)) {
+                        if let Some(v) = masst.get(r, level).key() {
+                            behind.entry(v).or_default().extend(parse_frontier(&masst.rows[r][fc].py_str()));
+                        }
+                    }
+                }
                 for (i, lab) in labels.iter_mut().enumerate() {
                     let mut hit = out.get(i, level).key().map(|v| taxa.contains(&v)).unwrap_or(false);
                     if level == "NCBISpecies" && has_rank {
@@ -238,6 +284,9 @@ fn masst_fallback(df_masst: &Frame, lineage: &Frame, tf: &Frame, key: &str, tree
                     }
                     if hit {
                         *lab = Cell::Str(level_label(level).into());
+                        if let Some(f) = out.get(i, level).key().and_then(|v| behind.get(&v)).filter(|f| !f.is_empty()) {
+                            frontiers.entry(node(i)).or_default().entry(suffix.to_string()).or_default().insert(level_label(level).to_string(), frontier(f.clone()));
+                        }
                     }
                 }
             }
@@ -250,14 +299,22 @@ fn masst_fallback(df_masst: &Frame, lineage: &Frame, tf: &Frame, key: &str, tree
         if !subsp.is_empty() {
             for (col, (_, labels)) in cos_cols.iter().zip(flexible.iter_mut()) {
                 let c = masst.col(col).unwrap();
-                let hit: HashSet<String> = (0..masst.len())
-                    .filter(|&r| present(&masst.rows[r][c]))
-                    .filter_map(|r| masst.get(r, "NCBI_ID").key())
-                    .filter(|id| subsp.contains(id))
-                    .collect();
+                let suffix = col.trim_start_matches("masstCosine_");
+                let fc = masst.col(&format!("masstFrontier_{suffix}"));
+                let mut hit: HashMap<String, Vec<(f64, i64)>> = HashMap::new();
+                for r in (0..masst.len()).filter(|&r| present(&masst.rows[r][c])) {
+                    let Some(id) = masst.get(r, "NCBI_ID").key().filter(|id| subsp.contains(id)) else { continue };
+                    let pairs = fc.map(|fc| parse_frontier(&masst.rows[r][fc].py_str())).unwrap_or_default();
+                    hit.entry(id).or_default().extend(pairs);
+                }
                 for (i, lab) in labels.iter_mut().enumerate() {
-                    if rank(i) == "subspecies" && hit.contains(&out.get(i, "NCBI_ID").py_str()) {
-                        *lab = Cell::Str("subspecies".into());
+                    if rank(i) == "subspecies" {
+                        if let Some(pairs) = hit.get(&out.get(i, "NCBI_ID").py_str()) {
+                            *lab = Cell::Str("subspecies".into());
+                            if !pairs.is_empty() {
+                                frontiers.entry(node(i)).or_default().entry(suffix.to_string()).or_default().insert("subspecies".into(), frontier(pairs.clone()));
+                            }
+                        }
                     }
                 }
             }
@@ -319,11 +376,11 @@ fn masst_fallback(df_masst: &Frame, lineage: &Frame, tf: &Frame, key: &str, tree
     for (name, values) in flexible.into_iter().chain(top_cols) {
         result.set(&name, values);
     }
-    Ok(result)
+    Ok((result, frontiers))
 }
 
 /// The merged table (merged_metadata.tsv) and how many kingdoms it spans.
-pub fn merge(redu: &Frame, masst_in: &Frame, wd_in: &Frame, lineage_in: &Frame, tf_in: &Frame, tax_id: &str, prefix: &str, level: &str) -> Result<(Frame, usize)> {
+pub fn merge(redu: &Frame, masst_in: &Frame, wd_in: &Frame, lineage_in: &Frame, tf_in: &Frame, tax_id: &str, prefix: &str, level: &str) -> Result<(Frame, usize, Frontiers)> {
     let ott = tax_id == "ott" || tax_id == OTT;
     let key = if ott { OTT } else { "NCBI_ID" };
     let tree_key = if ott { OTT } else { tax_id };
@@ -412,7 +469,7 @@ pub fn merge(redu: &Frame, masst_in: &Frame, wd_in: &Frame, lineage_in: &Frame, 
     let ccount: Vec<Cell> = (0..masst2.len()).map(|r| Cell::Int(cos2.iter().filter(|c| !masst2.get(r, c).is_na()).count() as i64)).collect();
     masst2.set("masstCosineColumnCount", ccount);
 
-    let masst_table = masst_fallback(&masst_for_fallback, &lineage, &tf, key, tree_key)?;
+    let (masst_table, frontiers) = masst_fallback(&masst_for_fallback, &lineage, &tf, key, tree_key)?;
 
     // ReDU's sample counts by the match level
     let mut redu = redu.select(&[key, "file_count"]);
@@ -452,5 +509,21 @@ pub fn merge(redu: &Frame, masst_in: &Frame, wd_in: &Frame, lineage_in: &Frame, 
         }
     }
     let kingdoms: HashSet<String> = (0..merged.len()).filter_map(|r| merged.get(r, "NCBIKingdom").key()).collect();
-    Ok((merged, kingdoms.len()))
+    Ok((merged, kingdoms.len(), frontiers))
+}
+
+#[cfg(test)]
+mod strictness_tests {
+    use super::*;
+
+    #[test]
+    fn a_frontier_keeps_the_matches_no_other_beats_on_both() {
+        // (0.9, 10) beats (0.7, 5); (0.95, 4) and (0.9, 12) each win on one count
+        let f = frontier(vec![(0.9, 10), (0.7, 5), (0.95, 4), (0.9, 12), (f64::NAN, 30)]);
+        assert_eq!(f, vec![(0.95, 4), (0.9, 12)]);
+        assert_eq!(frontier_text(&f), "0.95:4;0.9:12");
+        // cells joined by a grouping read back as one list
+        assert_eq!(parse_frontier("0.95:4;0.9:12, 0.8:20"), vec![(0.95, 4), (0.9, 12), (0.8, 20)]);
+        assert!(parse_frontier("nan").is_empty() && frontier(vec![]).is_empty());
+    }
 }

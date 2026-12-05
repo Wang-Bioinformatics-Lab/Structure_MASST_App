@@ -41,10 +41,13 @@ static NCBI_DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d+)").unw
 const BAD_IDS: [&str; 6] = ["", "missing value", "na", "nan", "null", "none"];
 
 /// (NCBI id, best cosine, files) of one molecule's matches (summarize_by_molecule, ncbi).
-fn summarize(t: &Table) -> BTreeMap<String, (f64, i64)> {
-    let mut per: BTreeMap<String, (f64, HashSet<String>)> = BTreeMap::new();
+/// Per NCBI taxon: the best score, the number of files, and the frontier of
+/// (score, matching peaks) pairs for the tree page's sliders (no peaks: -1).
+fn summarize(t: &Table) -> BTreeMap<String, (f64, i64, Vec<(f64, i64)>)> {
+    let mut per: BTreeMap<String, (f64, HashSet<String>, Vec<(f64, i64)>)> = BTreeMap::new();
     let (Some(tax), Some(usi)) = (t.col("NCBITaxonomy"), t.col("USI")) else { return BTreeMap::new() };
     let score = ["Cosine", "Entropy", "Reverse Cosine"].iter().find_map(|c| t.col(c));
+    let peaks = t.col("Matching Peaks");
     for r in &t.rows {
         let Value::String(s) = &r[tax] else { continue };
         let Some(m) = NCBI_DIGITS.captures(s) else { continue };
@@ -53,13 +56,42 @@ fn summarize(t: &Table) -> BTreeMap<String, (f64, i64)> {
             continue;
         }
         let cos = score.and_then(|c| json_cell(&r[c]).num()).unwrap_or(0.0);
-        let e = per.entry(id).or_insert((f64::NEG_INFINITY, HashSet::new()));
+        let pk = peaks.and_then(|c| json_cell(&r[c]).num()).map(|p| p.round() as i64).unwrap_or(-1);
+        let e = per.entry(id).or_insert((f64::NEG_INFINITY, HashSet::new(), Vec::new()));
         e.0 = e.0.max(cos);
+        e.2.push((cos, pk));
         if !r[usi].is_null() {
             e.1.insert(json_cell(&r[usi]).py_str());
         }
     }
-    per.into_iter().map(|(k, (c, u))| (k, (c, u.len() as i64))).collect()
+    per.into_iter().map(|(k, (c, u, f))| (k, (c, u.len() as i64, merge::frontier(f)))).collect()
+}
+
+/// The tree page's strictness sliders: the score's name and the range of every
+/// match (lifemasst_strictness.json; the merge adds what each taxon keeps).
+fn strictness_range(results: &IndexMap<String, Table>) -> Option<Value> {
+    let (mut name, mut s, mut p) = (None, Vec::new(), Vec::new());
+    for t in results.values() {
+        let Some(c) = ["Cosine", "Entropy", "Reverse Cosine"].into_iter().find(|c| t.has(c)) else { continue };
+        name.get_or_insert(c);
+        for r in 0..t.len() {
+            if let Some(v) = t.cell(r, c).map(json_cell).and_then(|v| v.num()) {
+                s.push(v);
+            }
+            if let Some(v) = t.cell(r, "Matching Peaks").map(json_cell).and_then(|v| v.num()) {
+                p.push(v);
+            }
+        }
+    }
+    let (lo, hi) = s.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &v| (l.min(v), h.max(v)));
+    let (plo, phi) = p.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &v| (l.min(v), h.max(v)));
+    (name.is_some() && !s.is_empty()).then(|| {
+        serde_json::json!({
+            "score": name, "sMin": (lo * 100.0).floor() / 100.0, "sMax": (hi * 100.0).ceil() / 100.0,
+            "pMin": if p.is_empty() { Value::Null } else { serde_json::json!(plo as i64) },
+            "pMax": if p.is_empty() { Value::Null } else { serde_json::json!(phi as i64) },
+        })
+    })
 }
 
 /// The first row of each molecule name (`drop_duplicates(subset=["name"])`).
@@ -108,7 +140,7 @@ pub fn setup_files(dir: &Path, query_table: &Table, results: &IndexMap<String, T
     q.set("id", id_col);
     q.write_tsv(&dir.join("structuremasst_input.tsv"))?;
     // matches per NCBI taxon, one pair of columns per molecule
-    let mut molecules: Vec<(String, BTreeMap<String, (f64, i64)>)> = Vec::new();
+    let mut molecules: Vec<(String, BTreeMap<String, (f64, i64, Vec<(f64, i64)>)>)> = Vec::new();
     for t in results.values() {
         let Some(qn) = t.col("query_name") else { continue };
         if t.is_empty() {
@@ -121,9 +153,17 @@ pub fn setup_files(dir: &Path, query_table: &Table, results: &IndexMap<String, T
         molecules.push((uniq.into_iter().next().unwrap(), summarize(t)));
     }
     let out_path = dir.join("lifemasst_input_summary.tsv");
+    let range_path = dir.join("lifemasst_strictness.json");
     if molecules.is_empty() {
         let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(&range_path);
         return Ok(false);
+    }
+    match strictness_range(results) {
+        Some(r) => std::fs::write(&range_path, serde_json::to_vec(&r)?)?,
+        None => {
+            let _ = std::fs::remove_file(&range_path);
+        }
     }
     let all_ids: BTreeSet<&String> = molecules.iter().flat_map(|(_, m)| m.keys()).collect();
     let mut cols = vec!["NCBI_ID".to_string()];
@@ -131,12 +171,16 @@ pub fn setup_files(dir: &Path, query_table: &Table, results: &IndexMap<String, T
         cols.push(format!("masstCosine_{name}"));
         cols.push(format!("masstCounts_{name}"));
     }
+    // read by the merge for the tree page's sliders, not part of its table
+    for (name, _) in &molecules {
+        cols.push(format!("masstFrontier_{name}"));
+    }
     let mut f = Frame::new(cols);
     for id in all_ids {
         let mut row = vec![id.parse::<i64>().map(Cell::Int).unwrap_or(Cell::Str(id.clone()))];
         for (_, m) in &molecules {
             match m.get(id) {
-                Some((c, n)) => {
+                Some((c, n, _)) => {
                     row.push(Cell::Float(*c));
                     row.push(Cell::Int(*n));
                 }
@@ -145,6 +189,9 @@ pub fn setup_files(dir: &Path, query_table: &Table, results: &IndexMap<String, T
                     row.push(Cell::Na);
                 }
             }
+        }
+        for (_, m) in &molecules {
+            row.push(m.get(id).map(|(_, _, f)| Cell::Str(merge::frontier_text(f))).unwrap_or(Cell::Na));
         }
         f.rows.push(row);
     }
@@ -506,12 +553,24 @@ pub async fn wikidata_and_merge(
     let wdsum = Frame::read_tsv(&dir.join("wikidata_summary.tsv"), None)?;
     let tf = data.tree_features(tree)?;
     let (lineage, redu) = (&data.lineage, &data.redu);
-    let (merged, kingdoms) = {
+    let (merged, kingdoms, frontiers) = {
         let (masst, wdsum, tf, tax_id, prefix, level) = (masst, wdsum, tf.clone(), tax_id.to_string(), prefix.to_string(), level.to_string());
         let (lineage, redu) = (lineage.clone(), redu.clone());
         tokio::task::spawn_blocking(move || merge::merge(&redu, &masst, &wdsum, &lineage, &tf, &tax_id, &prefix, &level)).await??
     };
     merged.write_tsv(&dir.join("merged_metadata.tsv"))?;
+    // for the tree page's strictness sliders: the range of the matches and, per
+    // tree taxon and molecule, what decides each level it is painted at
+    let strict_path = dir.join("tree_strictness.json");
+    let _ = std::fs::remove_file(&strict_path);
+    if let Ok(raw) = std::fs::read(dir.join("lifemasst_strictness.json")) {
+        if let Ok(serde_json::Value::Object(mut range)) = serde_json::from_slice::<serde_json::Value>(&raw) {
+            if !frontiers.is_empty() {
+                range.insert("nodes".into(), serde_json::to_value(&frontiers)?);
+                std::fs::write(&strict_path, serde_json::to_vec(&range)?)?;
+            }
+        }
+    }
     let report = if kingdoms <= 1 { "NCBIOrder.report" } else { "NCBIKingdom.report" };
     std::fs::write(dir.join(report), format!("Number of unique kingdoms: {kingdoms}\n"))?;
     ctx.log(format!("merged {} taxa ({} kingdoms)", merged.len(), kingdoms));

@@ -295,13 +295,26 @@ controls live in `static/search.js` (keyed by a page prefix) and the search
 behind them in `src/workflows.rs`, so all three pages share one implementation
 instead of each growing its own subset of the options.
 
-After a run, both pages offer sliders for the minimum score (Cosine, Entropy or
-Reverse Cosine) and the minimum number of matching peaks, to see how stricter
-matches change the map or the tree. They count the matched samples kept while
-they move and rebuild the outcome when released, from the matches already found:
-they can only narrow those down, so the search's own thresholds are the lowest
-settings. A search started on these pages is stored in the session and reused
-while its input and settings stay the same.
+The map and the tree carry sliders of their own for the minimum score (Cosine,
+Entropy or Reverse Cosine) and the minimum number of matching peaks, to see how
+stricter matches change them. They filter in the page, without building it
+again, from the matches already found: they can only narrow those down, so the
+search's own thresholds are the lowest settings.
+
+- GeoMASST: the map holds every match with its score and peaks (`#matchData`,
+  sorted so each marker's matches are one slice, `MatchIndex` in
+  `src/geomasst/mod.rs`); a marker shows when any of its matches is kept and
+  counts only those (size, detection rate, date and depth span, the colours that
+  follow them). Colours by dataset or sample type, the shift classes and a
+  site's list of molecules stay the site's over all its matches.
+- LifeMASST: each NCBI taxon keeps the (score, peaks) pairs no other of its
+  matches beats on both (`masstFrontier_*` in `lifemasst_input_summary.tsv`); the
+  merge collects them per tree taxon and level it is painted at
+  (`tree_strictness.json`, beside `merged_metadata.tsv`, which stays as it was),
+  and the tree viewer paints the finest level left, under "Filter rows".
+
+A search started on these pages is stored in the session and reused while its
+input and settings stay the same.
 
 Once a page shows molecules, "Add to existing" next to its Run button adds the
 next search's molecules to them instead of replacing them, each as a molecule of
