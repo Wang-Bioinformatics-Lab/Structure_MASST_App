@@ -107,6 +107,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/geomasst/layer/{version}/{*path}", get(geomasst_layer))
         .route("/geomasst/wc/{version}/{theme}/{z}/{x}/{y}", get(worldcover_image))
         .route("/api/files/{*path}", get(session_file))
+        .route("/api/session/archive", get(session_archive))
         // The session travels in a header, so one address (e.g. /api/state) answers
         // differently per session: the browser must not keep these answers, or Back
         // shows another session's (or an older) state. Responses that set their own
@@ -548,6 +549,33 @@ async fn geomasst(State(app): State<Arc<AppState>>, Sess(sid, s): Sess, mp: Mult
 }
 
 /// Files produced in the session folder (DomainMASST/GeoMASST html, LifeMASST outputs).
+/// "Download results": every result of the session in one ZIP file
+/// (src/archive.rs).
+async fn session_archive(State(app): State<Arc<AppState>>, Sess(sid, s): Sess) -> ApiResult<Response> {
+    let redu_date = app.redu_date().await;
+    let basemap = app.cfg.root.join("external/GeoMASST/geomasst/assets/world_basemap_lod.json");
+    // the session is held while its results are read: a second or two for a big one
+    let session = s.lock_owned().await;
+    let id = sid.clone();
+    let built = tokio::task::spawn_blocking(move || {
+        let facts = crate::archive::Facts { sid: &id, redu_date: &redu_date, basemap: &basemap };
+        crate::archive::session_archive(&session.dir, &session.data, &facts)
+    })
+    .await??;
+    let Some(bytes) = built else {
+        return Err(ApiError(StatusCode::NOT_FOUND, "This session has no results yet.".into()));
+    };
+    let name = format!("StructureMASST_results_{}_{}.zip", &sid[..sid.len().min(8)], crate::iso_date(std::time::SystemTime::now()));
+    let mut resp = Response::new(Body::from(bytes));
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    Ok(resp)
+}
+
 async fn session_file(Sess(_, s): Sess, AxPath(path): AxPath<String>) -> Response {
     let dir = s.lock().await.dir.clone();
     let rel = std::path::Path::new(&path);

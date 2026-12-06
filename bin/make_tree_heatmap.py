@@ -1381,6 +1381,9 @@ def main():
                          "'matched in 3 of 120 files of this species'")
     ap.add_argument("--data-note", default="", dest="data_note",
                     help="how current Wikidata and ReDU are, for the legend")
+    ap.add_argument("--file-stem", default=None, dest="file_stem",
+                    help="name (without extension) of the SVG, PNG and HTML the page saves "
+                         "(default: lifemasst_<tree file name>)")
     ap.add_argument("--strictness", default=None,
                     help="JSON from the LifeMASST step: the score and matching peaks behind each "
                          "MASST hit, for the page's strictness sliders")
@@ -1843,6 +1846,7 @@ def main():
         thr_json = thr_json,
         sampling_json = sampling_json,
         data_note_json = json.dumps(args.data_note, ensure_ascii=False),
+        file_stem_json = json.dumps(args.file_stem or "lifemasst_" + Path(args.tree).stem, ensure_ascii=False),
         masst_hex_json = json.dumps(_MASST_HEX),
         phylo_w      = PHYLO_W,
         col_gap      = COL_GAP,

@@ -1429,6 +1429,8 @@ pub struct Inputs {
     pub sampling: Option<super::Sampling>,
     /// how current Wikidata and ReDU are, for the legend ("" for none)
     pub data_note: String,
+    /// the name (without extension) of the SVG, PNG and HTML the page saves
+    pub file_stem: String,
 }
 
 /// The page's word for a counting level (NCBIFamily -> family).
@@ -1816,6 +1818,7 @@ impl Page {
             ("LEGEND", legend),
             ("SAMPLING_JSON", js(sampling)),
             ("DATA_NOTE_JSON", js(json!(inp.data_note))),
+            ("FILE_STEM_JSON", js(json!(inp.file_stem))),
         ];
         let summary = format!(
             "{} organisms on the tree, {} molecule{}, {} taxa for silhouettes",
@@ -2175,6 +2178,7 @@ mod tests {
             output: var("TV_OUT").expect("TV_OUT").into(),
             sampling: None,
             data_note: var("TV_DATA_NOTE").unwrap_or_default(),
+            file_stem: var("TV_FILE_STEM").unwrap_or_else(|| "lifemasst".into()),
         };
         let root = std::env::current_dir().unwrap();
         let template = std::fs::read_to_string(root.join(TEMPLATE)).unwrap();

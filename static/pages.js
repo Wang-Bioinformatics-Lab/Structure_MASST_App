@@ -161,10 +161,9 @@ async function lifePage(main) {
   const runStatus = h("div");
   const strictBox = h("div");
   const results = h("div");
-  const restBody = h("div");
+  const prepBox = h("div"); // the reference data panel, below the results
   // the minimum match specificity and the strictness sliders are in the tree viewer
-  rest.append(restBody, h("div", { class: "btn-row" }, runBtn, lifeAppend.box), runStatus, strictBox, results);
-  await prepPanel(restBody, "lifemasst", { log: false });
+  rest.append(h("div", { class: "btn-row" }, runBtn, lifeAppend.box), runStatus, strictBox, results, prepBox);
 
   const update = () => {
     const t = TREES.find((x) => x[0] === treeSel.value);
@@ -243,6 +242,7 @@ async function lifePage(main) {
       append: useSearch && lifeAppend.checked() },
       useSearch ? controls.file() : null, null);
   });
+  await prepPanel(prepBox, "lifemasst", { log: false });
 }
 
 // ---------------------------------------------------------------------------
@@ -292,13 +292,13 @@ async function geoPage(main) {
   SMA.trackUrl("page", () => ({ source: hasResults && source === SRC_SEARCH ? "search" : "" }));
   setSource(source);
 
-  await prepPanel(main, "geomasst");
   const btn = h("button", { type: "button" }, "Run GeoMASST");
   const status = h("div");
   const strictBox = h("div");
   const mapBox = h("div");
+  const prepBox = h("div"); // the reference data panel, below the map
   const geoAppend = appendToggle();
-  main.append(h("div", { class: "btn-row" }, btn, geoAppend.box), status, strictBox, mapBox);
+  main.append(h("div", { class: "btn-row" }, btn, geoAppend.box), status, strictBox, mapBox, prepBox);
   geoAppend.show(geo.current);
   // the session's last map, as it was left
   const showMap = (file, caption) => {
@@ -343,6 +343,7 @@ async function geoPage(main) {
       run({ source: "results", name: nameSel.value, append: geoAppend.checked() }, null, null);
     }
   });
+  await prepPanel(prepBox, "geomasst");
 }
 
 (async function init() {

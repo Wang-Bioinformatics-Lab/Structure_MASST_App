@@ -118,13 +118,15 @@ body{background:white;overflow:hidden;font-family:sans-serif;font-size:11px}
   pointer-events:none;opacity:1;transition:opacity 1s;
 }
 /* ── Fullscreen button ── */
-#fullscreen-btn{
-  position:fixed;top:14px;right:14px;
+/* ── Save / print / fullscreen buttons, top right ── */
+#tool-btns{position:fixed;top:14px;right:14px;display:flex;gap:8px;z-index:51;}
+#tool-btns button{
   background:white;border:1px solid #ccc;border-radius:4px;
   padding:5px 10px;font-size:11px;cursor:pointer;
-  box-shadow:0 2px 8px rgba(0,0,0,.2);z-index:51;
+  box-shadow:0 2px 8px rgba(0,0,0,.2);
 }
-#fullscreen-btn:hover{background:#e8e8e8;}
+#tool-btns button:hover{background:#e8e8e8;}
+#tool-btns button:disabled{opacity:.6;cursor:wait;}
 /* ── Filter panel ── */
 #filter-panel{
   position:fixed;top:14px;left:14px;
@@ -164,30 +166,8 @@ body{background:white;overflow:hidden;font-family:sans-serif;font-size:11px}
 .phylo-label{flex:1;overflow:hidden;font-size:9px;line-height:1.3;color:#333;word-break:break-word;}
 .phylo-label b{display:block;font-size:9px;font-weight:600;}
 .phylo-label span{display:block;font-size:8px;color:#888;}
-/* ── Export / print buttons ── */
-#export-btn{
-  position:fixed;top:14px;right:130px;
-  background:white;border:1px solid #ccc;border-radius:4px;
-  padding:5px 10px;font-size:11px;cursor:pointer;
-  box-shadow:0 2px 8px rgba(0,0,0,.2);z-index:51;
-}
-#export-btn:hover{background:#e8e8e8;}
-#print-btn{
-  position:fixed;top:14px;right:220px;
-  background:white;border:1px solid #ccc;border-radius:4px;
-  padding:5px 10px;font-size:11px;cursor:pointer;
-  box-shadow:0 2px 8px rgba(0,0,0,.2);z-index:51;
-}
-#print-btn:hover{background:#e8e8e8;}
-#save-html-btn{
-  position:fixed;top:14px;right:310px;
-  background:white;border:1px solid #ccc;border-radius:4px;
-  padding:5px 10px;font-size:11px;cursor:pointer;
-  box-shadow:0 2px 8px rgba(0,0,0,.2);z-index:51;
-}
-#save-html-btn:hover{background:#e8e8e8;}
 @media print{
-  #filter-panel,#fullscreen-btn,#export-btn,#print-btn,#save-html-btn,#zoom-hint,#tooltip,#dot-tip{display:none!important;}
+  #filter-panel,#tool-btns,#zoom-hint,#tooltip,#dot-tip{display:none!important;}
   body{overflow:visible!important;}
   #outer{overflow:visible!important;height:auto!important;width:auto!important;}
   #canvas{transform:none!important;position:static!important;}
@@ -305,10 +285,13 @@ __LEGEND__
 </div>
 <div id="dot-tip"></div>
 <div id="zoom-hint">Scroll to zoom &nbsp;·&nbsp; Drag to pan</div>
-<button id="fullscreen-btn" title="Toggle fullscreen">&#x26F6; Fullscreen</button>
-<button id="print-btn" title="Print / Save as PDF">&#x1F5A8; Print</button>
-<button id="export-btn" title="Export current view as SVG">&#x2B07; SVG</button>
+<div id="tool-btns">
 <button id="save-html-btn" title="Save interactive HTML with current view">&#x1F4BE; HTML</button>
+<button id="print-btn" title="Print / Save as PDF">&#x1F5A8; Print</button>
+<button id="export-btn" title="The figure with its current filters as an SVG drawing (for editing; sharp at any size)">&#x2B07; SVG</button>
+<button id="png-btn" title="The figure with its current filters as a PNG image">&#x2B07; PNG</button>
+<button id="fullscreen-btn" title="Toggle fullscreen">&#x26F6; Fullscreen</button>
+</div>
 <script>
 (function(){
   const fsBtn = document.getElementById('fullscreen-btn');
@@ -404,6 +387,7 @@ __LEGEND__
   // how many of them each molecule was matched in; null: not known
   const SAMPLING  = __SAMPLING_JSON__;    // {level, files: [n|null per leaf], matched: [[leaf, pair, n], ...]}
   const DATA_NOTE = __DATA_NOTE_JSON__;   // how current Wikidata and ReDU are
+  const FILE_STEM = __FILE_STEM_JSON__;   // the saved SVG, PNG and HTML are named after it
   const MATCHED_N = {};
   if (SAMPLING && SAMPLING.matched) SAMPLING.matched.forEach(function(m) { MATCHED_N[m[0] + ',' + m[1]] = m[2]; });
   function filesOf(li) {
@@ -2148,8 +2132,50 @@ __LEGEND__
     return p.join('');
   }
 
-  // ── SVG export ───────────────────────────────────────────────────────────────
+  // ── SVG and PNG export ───────────────────────────────────────────────────────
+  function saveBlob(name, blob) {
+    const url = URL.createObjectURL(blob);
+    const a   = document.createElement('a');
+    a.href     = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function() { document.body.removeChild(a); URL.revokeObjectURL(url); }, 500);
+  }
   function exportAsSVG() {
+    const f = figureSVG();
+    saveBlob(FILE_STEM + '.svg', new Blob([f.text], { type: 'image/svg+xml;charset=utf-8' }));
+  }
+  // The SVG drawn on a canvas: three times its size, or less where a browser
+  // could not hold the image (16384 pixels a side, 40 million pixels).
+  function exportAsPNG() {
+    const btn = document.getElementById('png-btn');
+    const label = btn.innerHTML;
+    const f = figureSVG();
+    const k = Math.max(0.1, Math.min(3, 16384 / Math.max(f.w, f.h), Math.sqrt(4e7 / (f.w * f.h))));
+    const done = function(ok) {
+      btn.disabled = false;
+      btn.innerHTML = ok ? label : '&#x2B07; PNG failed';
+      if (!ok) setTimeout(function() { btn.innerHTML = label; }, 4000);
+    };
+    btn.disabled = true;
+    const img = new Image();
+    img.onload = function() {
+      try {
+        const cv = document.createElement('canvas');
+        cv.width = Math.round(f.w * k); cv.height = Math.round(f.h * k);
+        cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+        cv.toBlob(function(b) {
+          if (b) saveBlob(FILE_STEM + '.png', b);
+          done(!!b);
+        }, 'image/png');
+      } catch (e) { done(false); }
+    };
+    img.onerror = function() { done(false); };
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(f.text);
+  }
+  // The whole figure as SVG: tree, silhouettes, heatmaps, headers, legend.
+  function figureSVG() {
     const totalW = Math.round(CONTENT_W);
     const totalH = HDR_H + IMG_H;
     const ser    = new XMLSerializer();
@@ -2263,14 +2289,7 @@ __LEGEND__
     }
 
     p.push('</svg>');
-    const blob = new Blob([p.join('')], { type: 'image/svg+xml;charset=utf-8' });
-    const url  = URL.createObjectURL(blob);
-    const a    = document.createElement('a');
-    a.href     = url;
-    a.download = 'metabotree_heatmap.svg';
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(function() { document.body.removeChild(a); URL.revokeObjectURL(url); }, 500);
+    return { text: p.join(''), w: totalW, h: totalH };
   }
 
   // ── Save as HTML ─────────────────────────────────────────────────────────
@@ -2382,19 +2401,14 @@ __LEGEND__
       : html.slice(0, cbIdx) + '<script>' + restoreCode + '<\/script><' + '/body>' + html.slice(cbIdx + 7);
     const finalHtml = '<!DOCTYPE html>' + injected;
 
-    const blob = new Blob([finalHtml], { type: 'text/html;charset=utf-8' });
-    const url  = URL.createObjectURL(blob);
-    const a    = document.createElement('a');
-    a.href     = url;
-    a.download = 'metabotree_heatmap.html';
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(function() { document.body.removeChild(a); URL.revokeObjectURL(url); }, 500);
+    saveBlob(FILE_STEM + '.html', new Blob([finalHtml], { type: 'text/html;charset=utf-8' }));
   }
 
   (function() {
     const eb = document.getElementById('export-btn');
     if (eb) eb.addEventListener('click', exportAsSVG);
+    const gb = document.getElementById('png-btn');
+    if (gb) gb.addEventListener('click', exportAsPNG);
     const pb = document.getElementById('print-btn');
     if (pb) pb.addEventListener('click', function() { window.print(); });
     const sb = document.getElementById('save-html-btn');

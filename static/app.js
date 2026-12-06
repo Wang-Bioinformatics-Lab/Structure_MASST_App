@@ -16,8 +16,26 @@ let state = null;
 let input, libOpts, rawOpts;
 const $ = (id) => document.getElementById(id);
 
-function plot(el, fig, filename) {
-  Plotly.newPlot(el, fig.data, fig.layout, { responsive: true, displaylogo: false, toImageButtonOptions: { format: "svg", filename } });
+// A file name made of what a plot shows (letters, digits, . _ - only).
+const fileStem = (s) => String(s).replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 120) || "plot";
+
+// A Plotly figure, with buttons under it that save it as SVG or PNG under
+// `stem`. (The toolbar's camera saves the SVG too; its select tools are left
+// out, they do nothing on these diagrams.)
+function plot(el, fig, stem) {
+  el.dataset.stem = fileStem(stem);
+  Plotly.newPlot(el, fig.data, fig.layout, {
+    responsive: true, displaylogo: false, modeBarButtonsToRemove: ["select2d", "lasso2d"],
+    toImageButtonOptions: { format: "svg", filename: el.dataset.stem },
+  });
+  if (el.nextElementSibling && el.nextElementSibling.classList.contains("plot-tools")) return;
+  const save = (format) => () => {
+    if (!el.data || !el.data.length) return; // nothing drawn
+    Plotly.downloadImage(el, { format, filename: el.dataset.stem, scale: format === "png" ? 3 : 1 });
+  };
+  el.after(h("div", { class: "plot-tools" },
+    h("button", { type: "button", onclick: save("svg"), title: "The diagram as an SVG drawing (for editing; sharp at any size)" }, "⬇ SVG"),
+    h("button", { type: "button", onclick: save("png"), title: "The diagram as a PNG image, three times its size on screen" }, "⬇ PNG")));
 }
 
 // ---------------------------------------------------------------------------
@@ -74,7 +92,7 @@ function renderLibrary() {
   const body = h("div", { class: "body" }, h("h3", {}, "Available Library Entries"));
   sec.append(h("details", { class: "expander", open: true }, h("summary", {}, "Available Library Entries"), body));
 
-  tabs(body, "library", state.groups.map((g, figId) => ({
+  tabs(body, "library", state.groups.map((g) => ({
     key: g.name, label: g.name,
     render: (tab) => {
       tab.append(h("h5", { html: md(`Retrieved **${g.total_spectra}** spectra for molecule (${g.name}).`) }));
@@ -83,7 +101,7 @@ function renderLibrary() {
       if (g.sankey) {
         const el = h("div", { class: "plot" });
         tab.append(el);
-        plot(el, g.sankey, `plot_${figId}`);
+        plot(el, g.sankey, `sankey_${g.name}_library_spectra`);
       }
 
       // molecule overview: Compound_Name, Molecular_Formula, structure, others
@@ -212,7 +230,7 @@ function downstreamButton(label, path, body, opts = {}) {
   return h("div", { style: "max-width:520px" }, h("div", { class: "btn-row" }, btn), status);
 }
 
-function renderResultTab(tab, name, table, resultFigId, multi) {
+function renderResultTab(tab, name, table, multi) {
   const n = table.rows.length;
   tab.append(h("p", { html: md(`Retrieved **${n}** matching samples with ReDU metadata for **${name}**.`) }));
   if (!(table.columns.includes("mri_id_int") || table.columns.includes("mri")) || n === 0) {
@@ -242,7 +260,7 @@ function renderResultTab(tab, name, table, resultFigId, multi) {
       return;
     }
     try {
-      plot(plotEl, await api("/api/results/sankey", { body: { name, cols } }), `plot_${resultFigId}`);
+      plot(plotEl, await api("/api/results/sankey", { body: { name, cols } }), `sankey_${name}_${cols.join("-")}`);
     } catch (e) { plotMsg.append(msg("error", e.message)); }
   };
   const presets = PRESETS.filter(([vals]) => !vals.includes("Modified") || table.columns.includes("Modified"));
@@ -365,7 +383,7 @@ function renderResults() {
       h("span", { class: "small muted" }, "from the library entries and from the results below")));
   }
   body.append(pruneStatus);
-  tabs(body, "results", results.map((r, i) => ({ key: r.name, label: r.name, render: (tab) => renderResultTab(tab, r.name, r.table, i, results.length > 1) })));
+  tabs(body, "results", results.map((r) => ({ key: r.name, label: r.name, render: (tab) => renderResultTab(tab, r.name, r.table, results.length > 1) })));
 
   if (results.length > 1 && results.some((r) => r.table.rows.length > 1)) {
     body.append(h("h5", {}, "Downstream tooling for all molecules"));

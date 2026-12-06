@@ -284,6 +284,56 @@ https://<host>/?session=<id>&smiles=CN1C%3DNC2C1C(%3DO)N(C(%3DO)N2C)C&searchtype
 - **↺ New session** in the menu starts an empty session (results and form); the
   previous session stays available under its address, which the new page links to.
 
+### Downloading a session's results
+
+**⬇ Download results** in the menu (every page) saves everything the session has
+to show as one ZIP file (`GET /api/session/archive`, built in memory by
+`src/archive.rs`; about a second and a few MB for a session with every tool run):
+
+- `structuremasst/`: `queries.csv`, and per query `library_molecules/`,
+  `library_spectra/` (all its molecules' spectra in one table) and
+  `raw_data_matches/` (with the samples' ReDU information), as CSV with every column
+  of the stored tables.
+- `domainmasst/`: the trees as pages (`.html`) and as data (`.json`), and their
+  tables (`.tsv`), `topic_masst_` taken off their names.
+- `lifemasst/`: the tree viewer, plant maps if made, `merged_metadata.tsv`,
+  `wikidata_matches.tsv`, `wikidata_summary.tsv`, `lifemasst_input_summary.tsv`.
+- `geomasst/geomasst_map.html`: the last map, with GeoMASST's base map
+  (`world_basemap_lod.json`, as the Python package's pages carry it) put in, since
+  a page opened from a file cannot load layers from the app; the other layers
+  (ocean depth, ice, reefs, state borders, place names, 10 m land cover) are missing
+  there.
+- `lifemasst/searched_here/`, `geomasst/searched_here/`: molecules searched on those
+  pages, `queries.csv` and `raw_data_matches/`. Molecules taken from the
+  StructureMASST results are not repeated (nor, in sessions from before origins were
+  stored, matches equal to the session's own result of the same name).
+- `README.txt` says what is where, with the session, the date and the ReDU date.
+
+The session's own files (state, stored matches, settings, the inputs written for
+the tools) are left out. A session without results gets "This session has no
+results yet." ZIP responses are not gzipped again.
+
+### Saving plots
+
+- **Sankey diagrams** (StructureMASST): "⬇ SVG" and "⬇ PNG" under each diagram
+  (`plot()` in `static/app.js`), named after the query and what it shows
+  (`sankey_<query>_library_spectra`, `sankey_<query>_<the four columns>`); the PNG
+  is three times the size on screen. The Plotly toolbar's camera saves the same
+  SVG; its select tools are left out (they do nothing on a Sankey).
+- **LifeMASST's tree viewer**: "HTML", "Print", "SVG" and "PNG" at its top right,
+  of the whole figure with its current filters, named `lifemasst_<tree>` or, with
+  one molecule, `lifemasst_<molecule>_<tree>` (`FILE_STEM`, from `TreeInfo::name`;
+  on the command line `--file-stem`, by default `lifemasst_<tree file>`). The PNG is
+  the SVG drawn at three times its size, or less where a browser could not hold
+  the image (16,384 pixels a side, 40 million pixels).
+- **DomainMASST's trees**: "Save SVG" and "Save PNG" beside the tree's controls, of
+  the whole tree as it is expanded, whatever part is on screen. microbe_masst's
+  pages have no working export of their own: after each run the app puts
+  `bin/assets/domainmasst_export.js` into the session's tree pages
+  (`add_tree_exports` in `src/workflows.rs`), so pages made before get the buttons
+  when DomainMASST runs again.
+- **GeoMASST's map**: its "Export" menu (SVG, PNG, CSV of the sites).
+
 ### Finding text in tables
 
 Every table has a find field above it, which looks in all its text columns, and one

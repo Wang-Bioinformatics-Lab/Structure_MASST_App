@@ -54,6 +54,39 @@ const SMA = (() => {
     location.assign(location.pathname);
   }
 
+  // "Download results": the server puts every result of the session into one
+  // ZIP file (src/archive.rs); fetched here so the button can say what happens.
+  async function downloadResults(e) {
+    const btn = e.currentTarget;
+    const note = document.getElementById("download-note");
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Preparing…";
+    note.textContent = "";
+    try {
+      await ensureSession();
+      const r = await fetch("/api/session/archive", { headers: { "X-Session-Id": sid } });
+      if (!r.ok) {
+        let text = `The download failed (${r.status}).`;
+        try { const d = await r.json(); if (d && d.error) text = d.error; } catch (_) { /* not JSON */ }
+        note.textContent = text;
+        return;
+      }
+      const blob = await r.blob();
+      const m = /filename="([^"]+)"/.exec(r.headers.get("Content-Disposition") || "");
+      const a = h("a", { href: URL.createObjectURL(blob), download: m ? m[1] : "StructureMASST_results.zip" });
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    } catch (err) {
+      note.textContent = err.message;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
+  }
+
   function sessionStarted(prev) {
     const main = document.getElementById("main");
     if (!main) return;
@@ -233,6 +266,9 @@ const SMA = (() => {
       h("nav", {}, PAGES.map(([href, label]) => h("a", { href, class: href === active ? "active" : null }, label))),
       h("button", { type: "button", class: "new-session", onclick: newSession,
         title: "Start over with an empty session. The current one stays available under its address." }, "↺ New session"),
+      h("button", { type: "button", class: "download-results", onclick: downloadResults,
+        title: "Every result of this session (tables, trees, maps) in one compressed ZIP file." }, "⬇ Download results"),
+      h("div", { class: "download-note small muted", id: "download-note" }),
       h("div", { class: "contributors", html: "<strong>Contributors</strong><br>Yasin El Abiead (BOKU University)<br>Wilhan Nunes (UCSD)<br>Mingxun Wang (UCR)<br>" }),
     );
     const toggle = h("button", { class: "sidebar-toggle", onclick: () => sidebar.classList.toggle("open") }, "☰ Menu");

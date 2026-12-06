@@ -1126,6 +1126,18 @@ pub struct StoredMatches {
 const FROM_SESSION: &str = "structuremasst:";
 
 impl StoredMatches {
+    /// The molecules searched on the page itself, with their matches (the others
+    /// are this session's StructureMASST results, kept there).
+    pub fn searched_here(&self) -> Vec<(&str, &Table)> {
+        self.results
+            .iter()
+            .filter(|(n, _)| !self.from_session.contains(n) && !self.origins.get(*n).is_some_and(|o| o.starts_with(FROM_SESSION)))
+            .map(|(n, t)| (n.as_str(), t))
+            .collect()
+    }
+}
+
+impl StoredMatches {
     /// The matches of the molecules kept in the session (`from_session`), from the
     /// session's results as they are now. A molecule the session no longer has is
     /// left out.
@@ -1675,7 +1687,38 @@ pub async fn domainmasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, n
     ctx.progress("Running DomainMASSTs…");
     // masst_client puts the name into output file names, so pass a file-safe one
     run_topic_massts(&app, &input_path, &dir, &safe_name(&name)).await?;
+    let root = app.cfg.root.clone();
+    tokio::task::spawn_blocking(move || add_tree_exports(&root, &dir)).await?;
     Ok(json!({"message": format!("DomainMASSTs for **{name}** completed.")}))
+}
+
+/// The script that gives DomainMASST's tree pages "Save SVG" and "Save PNG".
+const TREE_EXPORT: &str = "bin/assets/domainmasst_export.js";
+
+/// Puts TREE_EXPORT into the session's DomainMASST tree pages that lack it
+/// (microbe_masst's pages are left as they are made; a new run makes new ones).
+fn add_tree_exports(root: &Path, dir: &Path) {
+    let js = match std::fs::read_to_string(root.join(TREE_EXPORT)) {
+        Ok(js) if !js.to_ascii_lowercase().contains("</script") => js,
+        Ok(_) => return tracing::warn!("{TREE_EXPORT} cannot go into a page: it closes its script"),
+        Err(e) => return tracing::warn!("{TREE_EXPORT}: {e}"),
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with("topic_masst_") && name.ends_with(".html")) {
+            continue;
+        }
+        let path = e.path();
+        let Ok(page) = std::fs::read_to_string(&path) else { continue };
+        let Some(at) = page.rfind("</body>").filter(|_| !page.contains("<script data-sm-export>")) else { continue };
+        let out = format!("{}<script data-sm-export>\n{js}</script>\n{}", &page[..at], &page[at..]);
+        let tmp = path.with_extension("html.tmp");
+        if let Err(e) = std::fs::write(&tmp, out).and_then(|_| std::fs::rename(&tmp, &path)) {
+            tracing::warn!("{}: {e}", path.display());
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }
 
 fn mri_key(t: &Table) -> Option<Vec<Option<String>>> {
@@ -1804,17 +1847,19 @@ pub struct TreeInfo {
     pub key: &'static str,
     pub match_id: &'static str,
     pub id_prefix: &'static str,
+    /// for the names of files saved from the tree viewer
+    pub name: &'static str,
 }
 
 pub const TREES: &[TreeInfo] = &[
-    TreeInfo { key: "trees/OTL_prepared/labelled_supertree_subset_prepped", match_id: "OpenTreeOfLifeTaxonomyID", id_prefix: "ott" },
-    TreeInfo { key: "trees/timetree_prepared/TimeTree_subset_prepped", match_id: "Native_tree_label", id_prefix: "" },
-    TreeInfo { key: "trees/avian_prepared/OW2019_timetree_alltaxa_with_root_constraint", match_id: "Native_tree_label", id_prefix: "" },
-    TreeInfo { key: "trees/avian_prepared/OW2019_CYB_ND2_estBL_alltaxa", match_id: "Native_tree_label", id_prefix: "" },
-    TreeInfo { key: "trees/mammalian_prepared/Foley2022_Concatenation_HRA_neutral_241_10miss_rooted", match_id: "Native_tree_label", id_prefix: "" },
-    TreeInfo { key: "trees/fish_prepared/fish_raxml_12k", match_id: "Native_tree_label", id_prefix: "" },
-    TreeInfo { key: "trees/fish_prepared/fish_treepl_12k", match_id: "Native_tree_label", id_prefix: "" },
-    TreeInfo { key: "trees/plants_prepared/1kp_astral_alltaxa_FAA", match_id: "Native_tree_label", id_prefix: "" },
+    TreeInfo { key: "trees/OTL_prepared/labelled_supertree_subset_prepped", match_id: "OpenTreeOfLifeTaxonomyID", id_prefix: "ott", name: "Open_Tree_of_Life" },
+    TreeInfo { key: "trees/timetree_prepared/TimeTree_subset_prepped", match_id: "Native_tree_label", id_prefix: "", name: "TimeTree" },
+    TreeInfo { key: "trees/avian_prepared/OW2019_timetree_alltaxa_with_root_constraint", match_id: "Native_tree_label", id_prefix: "", name: "Bird_Tree_time" },
+    TreeInfo { key: "trees/avian_prepared/OW2019_CYB_ND2_estBL_alltaxa", match_id: "Native_tree_label", id_prefix: "", name: "Bird_Tree_molecular" },
+    TreeInfo { key: "trees/mammalian_prepared/Foley2022_Concatenation_HRA_neutral_241_10miss_rooted", match_id: "Native_tree_label", id_prefix: "", name: "Mammal_Tree_molecular" },
+    TreeInfo { key: "trees/fish_prepared/fish_raxml_12k", match_id: "Native_tree_label", id_prefix: "", name: "Fish_Tree_molecular" },
+    TreeInfo { key: "trees/fish_prepared/fish_treepl_12k", match_id: "Native_tree_label", id_prefix: "", name: "Fish_Tree_time" },
+    TreeInfo { key: "trees/plants_prepared/1kp_astral_alltaxa_FAA", match_id: "Native_tree_label", id_prefix: "", name: "Plant_Tree_molecular" },
 ];
 
 const MIN_SPECIFICITY: &[&str] = &["", "species", "genus", "family", "order", "class", "phylum"];
@@ -1979,7 +2024,13 @@ pub async fn lifemasst_run(app: Arc<AppState>, session: SessionRef, ctx: JobCtx,
     ctx.log("\n== Tree viewer");
     let t = std::time::Instant::now();
     let strictness = cwd.join("tree_strictness.json");
+    // files saved from the viewer are named after the tree (and the molecule, when one)
+    let file_stem = match current_molecules(&store).as_slice() {
+        [one] => format!("lifemasst_{}_{}", safe_name(one), tree.name),
+        _ => format!("lifemasst_{}", tree.name),
+    };
     let view = crate::lifemasst::tree_viewer::Inputs {
+        file_stem,
         metadata: cwd.join("merged_metadata.tsv"),
         tree: abs(data_dir.join(format!("{}.nwk", tree.key))),
         molecules: Some(abs(unique.clone())),
@@ -2606,5 +2657,23 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
         assert!(!d.raw_results.as_ref().unwrap().contains_key("b"));
         molecule_action(&mut d, "a", RowAction::Keep, &[0]).unwrap();
         assert!(d.groups.contains_key("a"));
+    }
+
+    #[test]
+    fn domainmasst_tree_pages_get_their_save_buttons_once() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let dir = std::env::temp_dir().join(format!("sm_tree_export_{}", crate::session::new_sid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = "<html><body><div id=\"firstMenu\"></div><div id=\"tree-container\"></div><script>tree()</script></body>\n</html>";
+        std::fs::write(dir.join("topic_masst__caffeine_food.html"), page).unwrap();
+        std::fs::write(dir.join("geomasst.html"), page).unwrap();
+        add_tree_exports(&root, &dir);
+        add_tree_exports(&root, &dir);
+        let done = std::fs::read_to_string(dir.join("topic_masst__caffeine_food.html")).unwrap();
+        assert_eq!(done.matches("<script data-sm-export>").count(), 1, "once, however often runs end");
+        assert!(done.find("<script data-sm-export>").unwrap() > done.find("<script>tree()").unwrap(), "after the tree's own script");
+        assert!(done.contains("Save PNG") && done.ends_with("</script>\n</body>\n</html>"));
+        assert_eq!(std::fs::read_to_string(dir.join("geomasst.html")).unwrap(), page, "only DomainMASST's pages");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
