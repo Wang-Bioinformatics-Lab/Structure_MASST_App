@@ -127,12 +127,6 @@ const TREES = [
     "Time-calibrated tree (Actinopterygii 12k; treePL)<br/>→ Branch lengths represent absolute divergence times (millions of years) estimated via fossil-calibrated treePL.<br/>Source: Rabosky et al. (2018), <i>Nature</i> 559, 392–395. https://doi.org/10.1038/s41586-018-0273-1"],
   ["trees/plants_prepared/1kp_astral_alltaxa_FAA", "Plant Tree (molecular tree)",
     "Molecular phylogeny from One Thousand Plant Transcriptomes Initiative (1KP, 2019)<br/>→ Branch lengths represent molecular substitution distances inferred from large-scale transcriptome data.<br/>Source: One Thousand Plant Transcriptomes Initiative (2019), <i>Nature</i> 574, 679–685. https://doi.org/10.1038/s41586-019-1693-2"],
-  ["upload", "Custom Uploaded Tree", ""],
-];
-
-const MIN_SPECIFICITY = [
-  ["", "No minimum (all flexible matches)"], ["species", "Species or finer"], ["genus", "Genus or finer"],
-  ["family", "Family or finer"], ["order", "Order or finer"], ["class", "Class or finer"], ["phylum", "Phylum or finer"],
 ];
 
 async function lifePage(main) {
@@ -153,7 +147,6 @@ async function lifePage(main) {
   }
 
   const treeSel = h("select", {}, TREES.map(([k, l]) => h("option", { value: k }, l)));
-  const specSel = h("select", {}, MIN_SPECIFICITY.map(([k, l]) => h("option", { value: k }, l)));
   const message = h("div");
   const rest = h("div");
   main.append(
@@ -169,22 +162,13 @@ async function lifePage(main) {
   const strictBox = h("div");
   const results = h("div");
   const restBody = h("div");
-  rest.append(
-    h("div", { class: "row" },
-      h("div", { class: "col" }, h("label", { class: "field", title: "Only show tree nodes where the StructureMASST flexible match is at least this specific. 'No minimum' includes all matches, even kingdom-level propagated hits." }, "Minimum StructureMASST match specificity"), specSel),
-      h("div", { class: "col" }), h("div", { class: "col" }), h("div", { class: "col" })),
-    restBody, h("div", { class: "btn-row" }, runBtn, lifeAppend.box), runStatus, strictBox, results);
+  // the minimum match specificity and the strictness sliders are in the tree viewer
+  rest.append(restBody, h("div", { class: "btn-row" }, runBtn, lifeAppend.box), runStatus, strictBox, results);
   await prepPanel(restBody, "lifemasst", { log: false });
 
   const update = () => {
     const t = TREES.find((x) => x[0] === treeSel.value);
     message.replaceChildren(t[2] ? h("div", { class: "lifebox", html: t[2] }) : "");
-    if (treeSel.value === "upload") {
-      message.append(msg("warning", "Custom uploaded tree is still not implemented."));
-      rest.classList.add("hidden");
-    } else {
-      rest.classList.remove("hidden");
-    }
   };
   treeSel.addEventListener("change", update);
   update();
@@ -192,9 +176,28 @@ async function lifePage(main) {
   const showResults = (st) => {
     results.replaceChildren();
     if (st.tree_heatmap) results.append(autoFrame(fileUrl("lifemasst/tree_heatmap.html") + `&t=${Date.now()}`, 900, "LifeMASST tree heatmap"));
-    if (st.metadata) {
-      results.append(h("h3", {}, "Merged Metadata"));
-      makeTable(results, st.metadata, { name: "merged_metadata" });
+    if (st.metadata_rows) {
+      // the table is loaded when opened: on a big tree it has thousands of rows
+      const body = h("div", { class: "body" });
+      const box = h("details", { class: "expander" },
+        h("summary", {}, `Merged metadata (${st.metadata_rows.toLocaleString()} organisms of the tree)`), body);
+      let loaded = false;
+      box.addEventListener("toggle", async () => {
+        if (!box.open || loaded) return;
+        loaded = true;
+        body.replaceChildren(spinner("Loading…"));
+        try {
+          const m = await api("/api/lifemasst/metadata");
+          body.replaceChildren(h("p", { class: "caption" },
+            `The ${m.table.rows.length.toLocaleString()} organisms with a MASST match or a Wikidata report, of ${m.total.toLocaleString()}. `,
+            h("a", { href: fileUrl("lifemasst/merged_metadata.tsv"), download: "merged_metadata.tsv" }, "Download all rows (TSV)"), "."));
+          makeTable(body, m.table, { name: "merged_metadata" });
+        } catch (e) {
+          loaded = false;
+          body.replaceChildren(msg("error", e.message));
+        }
+      });
+      results.append(box);
     }
     if (st.wikidata_matches) {
       results.append(h("div", { class: "btn-row" },
@@ -236,7 +239,7 @@ async function lifePage(main) {
     // use the controls on this page when they hold an input (when the input came
     // from StructureMASST, only if "start fresh" is open)
     const useSearch = controls.hasInput() && (!fresh || fresh.open);
-    run({ tree: treeSel.value, min_specificity: specSel.value, search: useSearch ? controls.search() : null,
+    run({ tree: treeSel.value, search: useSearch ? controls.search() : null,
       append: useSearch && lifeAppend.checked() },
       useSearch ? controls.file() : null, null);
   });
@@ -250,8 +253,9 @@ const ALL = "All molecules";
 async function geoPage(main) {
   header(main, "GeoMASST (preview)",
     "This page maps where a molecule was found. Use the StructureMASST results from this session, or search here directly.");
-  const state = await api("/api/state");
-  const names = (state.raw_results || []).map((r) => r.name);
+  // the session's results to pick from, what is mapped now, and the last map
+  const geo = await api("/api/geomasst/status");
+  const names = geo.results || [];
   const hasResults = names.length > 0;
   const SRC_RESULTS = "This session's StructureMASST results";
   const SRC_SEARCH = "Search from here";
@@ -265,32 +269,18 @@ async function geoPage(main) {
   const searchBox = h("div", { class: "hidden" });
   main.append(resultsBox, searchBox);
 
-  const slider = (label, help) => {
-    const out = h("span", { class: "muted" }, "5");
-    const s = h("input", { type: "range", min: 1, max: 20, value: 5, style: "width:100%", oninput: () => { out.textContent = s.value; } });
-    const wrap = h("div", { style: "max-width:520px;margin-top:0.5rem" }, h("label", { class: "field", title: help }, label, " ", out), s);
-    return { wrap, value: () => parseInt(s.value, 10) };
-  };
-
-  // results source
+  // results source (with several molecules, one map shows them all; the map's
+  // side list gives any of them a map of its own)
   const options = names.length > 1 ? [ALL, ...names] : names;
   const nameSel = h("select", {}, options.map((n) => h("option", { value: n }, n)));
-  const resSlider = slider("Maximum separate molecule maps",
-    "One map shows every molecule at once, sized by how many were matched at each site. Pick molecules in the side list to split them out; this caps how many get their own map.");
   if (hasResults) {
-    resultsBox.append(h("div", { style: "max-width:520px" }, h("label", { class: "field" }, "Select chemical"), nameSel), resSlider.wrap);
+    resultsBox.append(h("div", { style: "max-width:520px" }, h("label", { class: "field" }, "Select chemical"), nameSel));
     SMA.searchable(nameSel, "Type to search molecules…");
-    const syncSlider = () => resSlider.wrap.classList.toggle("hidden", nameSel.value !== ALL);
-    nameSel.addEventListener("change", syncSlider);
-    syncSlider();
   }
 
   // search source
   if (!hasResults) searchBox.append(h("p", { class: "caption" }, "No StructureMASST results in this session - search here instead."));
   const controls = searchControls(searchBox, "geo");
-  const searchSlider = slider("Maximum separate molecule maps",
-    "Only matters for a batch file. One map shows every molecule at once; this caps how many also get their own.");
-  searchBox.append(searchSlider.wrap);
 
   const setSource = (s) => {
     source = s;
@@ -309,7 +299,13 @@ async function geoPage(main) {
   const mapBox = h("div");
   const geoAppend = appendToggle();
   main.append(h("div", { class: "btn-row" }, btn, geoAppend.box), status, strictBox, mapBox);
-  api("/api/geomasst/status").then((st) => geoAppend.show(st.current)).catch(() => {});
+  geoAppend.show(geo.current);
+  // the session's last map, as it was left
+  const showMap = (file, caption) => {
+    status.replaceChildren(...(caption ? [h("p", { class: "caption" }, caption)] : []));
+    mapBox.replaceChildren(autoFrame(fileUrl(file) + `&t=${Date.now()}`, 1100, "GeoMASST map"));
+  };
+  if (geo.file) showMap(geo.file, geo.caption);
 
   // one run: the parameters, the batch file, and thresholds from the sliders (strict)
   let panel = null;
@@ -342,10 +338,9 @@ async function geoPage(main) {
     mapBox.replaceChildren();
     if (source === SRC_SEARCH) {
       if (!controls.hasInput()) { status.replaceChildren(msg("warning", "Enter a name, SMILES/SMARTS, class or USI to search for.")); return; }
-      run({ source: "search", max_maps: searchSlider.value(), search: controls.search(), append: geoAppend.checked() },
-        controls.file(), null);
+      run({ source: "search", search: controls.search(), append: geoAppend.checked() }, controls.file(), null);
     } else {
-      run({ source: "results", name: nameSel.value, max_maps: resSlider.value(), append: geoAppend.checked() }, null, null);
+      run({ source: "results", name: nameSel.value, append: geoAppend.checked() }, null, null);
     }
   });
 }

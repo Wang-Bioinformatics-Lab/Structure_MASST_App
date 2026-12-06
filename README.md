@@ -13,6 +13,8 @@ The web app is a Rust server (`src/`, axum) that serves the browser UI
 | ReDU annotation of the matches | `src/redu.rs` |
 | GeoMASST map | `src/geomasst/` (GeoMASST's own template and layers, `external/GeoMASST/geomasst/assets/`) |
 | LifeMASST setup, Wikidata organisms, merge onto the tree | `src/lifemasst/` |
+| LifeMASST tree viewer | `src/lifemasst/tree_viewer.rs` (its page, `bin/assets/tree_viewer.html`, is also filled by the command line's `bin/make_tree_heatmap.py`) |
+| LifeMASST map of plant distributions | `src/lifemasst/plant_map.rs` |
 
 Structures are cleaned up in the server with oxidane (pure Rust,
 github.com/um-univie/oxidane, `src/chem.rs`): a query is searched as the parent
@@ -23,12 +25,12 @@ tautomer canonicalization and neutralization, which kept salts and took ~60 ms a
 structure; oxidane takes ~0.5 ms). The exact search looks up the InChIKey block of
 the cleaned structure and of the structure as typed, so nothing that was found
 before is missed. What needs RDKit runs in Python - telling SMILES from SMARTS,
-drawing structures, InChIKeys, substructure and similarity matching - as do
-LifeMASST's tree viewer and its map of plant distributions. The server starts one long-lived compute
+drawing structures (also the molecules of LifeMASST's tree viewer), InChIKeys,
+substructure and similarity matching. The server starts one long-lived compute
 worker (`bin/compute_worker.py`) that calls the `bin/` and `external/` modules
 over a JSON-lines pipe, from worker processes forked from a forkserver that has
-imported them (RDKit, pandas, SciPy, Biopython, geopandas, folium) once, so no
-step starts a Python interpreter of its own. Redis and the separate worker
+imported them (RDKit, pandas) once, so no step starts a Python interpreter of
+its own. Redis and the separate worker
 container of the Celery era are no longer needed.
 
 Data everyone's searches use is held once, by the server, and shared by every
@@ -49,11 +51,23 @@ the same time. A session's results stay in memory while it is used and leave it
 after `SESSION_IDLE_MINUTES` (20) without a request; they are read from the
 session folder again when the session is reopened.
 
+Session folders keep their JSON compressed (`src/store.rs`): the state
+(`state.json.zst`) and the matches LifeMASST and GeoMASST keep
+(`lifemasst/matches.json.zst`, `geomasst_matches.json.zst`, and the searches run
+from those pages). A search of a few molecules took about 50 MB per file as plain
+JSON, compressed about 1 MB; folders from before (plain `state.json`) are still
+read and compressed when next saved. When LifeMASST or GeoMASST use the session's
+own StructureMASST results, their matches file only names them (`from_session`,
+a few hundred bytes) and the results are taken from the session when read, so
+rows removed there later are left out there too. The molecule names sit in a
+small file of their own (`*.names.json`) for the pages to list without reading
+the matches.
+
 | Former (Streamlit)                              | Now                                                   |
 |-------------------------------------------------|-------------------------------------------------------|
 | `structureMASST.py`, `pages/*`                  | `static/*.html`, `static/app.js`, `static/pages.js`   |
 | `bin/streamlit_search_ui.py`, `streamlit_prepare.py` | `static/search.js` + `src/workflows.rs`          |
-| `st.session_state`                              | `src/session.rs` (`sessionoutput/<sid>/state.json`)   |
+| `st.session_state`                              | `src/session.rs` (`sessionoutput/<sid>/state.json.zst`) |
 | Celery + Redis (`tasks.py`, `run_worker.sh`)    | `bin/compute_worker.py`, `bin/compute_ops.py`, `src/worker.rs` |
 | spinners blocking the page                      | background jobs with live logs (`src/jobs.rs`)        |
 | `streamlit_ketcher`                             | Ketcher standalone in an iframe (`static/ketcher/`)   |
@@ -67,8 +81,10 @@ spectra, and MB, a batch file (CSV or MGF) may have - `STRUCTUREMASST_CACHE_DIR`
 (`cache/`), `DB_CONNECTIONS` (8, database queries at once), `FASST_API_SERVER_URL`
 (`https://fasst2.gnps2.org`), `FASST_COMPAT_IN_FLIGHT` (100, FASST searches in
 flight at once for the whole server), `SESSION_IDLE_MINUTES` (20),
-`WORLDCOVER_CACHE_MB` (2048, GeoMASST's 10 m land cover images on disk), plus
-`PATH_TO_SQLITE` and `LIFEMASST_SCRATCH` below.
+`WORLDCOVER_CACHE_MB` (2048, GeoMASST's 10 m land cover images on disk),
+`WIKIDATA_REFRESH_DAYS` (30, see below; 0 keeps the copy as it is),
+`LIFEMASST_PLANT_MAPS` (off; 1 makes LifeMASST's maps of plant distributions
+again), plus `PATH_TO_SQLITE` and `LIFEMASST_SCRATCH` below.
 
 The server keeps copies of the compact ReDU table and of the library index in
 `STRUCTUREMASST_CACHE_DIR` (about 12 and 15 MB): the first start after the
@@ -93,6 +109,63 @@ their attribution.) Silhouettes are cached in `phylopic/` of the app's cache
 folder (`STRUCTUREMASST_CACHE_DIR`, `cache/`; `PHYLOPIC_CACHE_DIR` to put them
 elsewhere), which docker-compose keeps on the host; "no public-domain image" is
 cached too and asked again after 30 days, a failed request is not cached.
+
+### LifeMASST's tree viewer and map of plant distributions
+
+The maps of plant distributions are not made for now (2026-12-05): nothing showed
+them, and what they are good for is still to be decided. The code stays
+(`src/lifemasst/plant_map.rs`; `LIFEMASST_PLANT_MAPS=1` for the server,
+`--plant-maps` for `bin/lifemasst_run.py`).
+
+The tree viewer has, under "Filter rows":
+
+- **min. match specificity**: a MASST match counts only when it names this level
+  or a finer one (a match of a genus or family reaches every organism below it).
+  It used to be a setting of the run; now it filters the page like the score and
+  peaks sliders, without a new run, and together with them.
+- **Grey: no ReDU samples** (off by default): the MASST cells of organisms ReDU
+  has no file of turn grey, telling "searched, not found" (white) from "never
+  sampled". Hovering an organism gives its ReDU files and, per molecule, "matched
+  in 3 of 120 ReDU files of this species" (of this family on the Open Tree of
+  Life tree, whose tips are matched by family). Both numbers come from ReDU's own
+  lineage columns - the files per taxon from the shared ReDU table (or, without
+  the database, LifeMASST's table of ReDU's organisms), the matched files from the
+  matches - so a file of several organisms counts for each on both sides and the
+  second never exceeds the first. (`masstCounts_*` and `file_count` of the merged
+  table are not used for this: the first counts matched spectra, the second leaves
+  out files of several organisms.) The command line's pages leave this out.
+
+The legend says how current the data is: the date of the local Wikidata copy and
+of ReDU's counts per organism (made when LifeMASST was set up). The server fetches
+the Wikidata copy again when it is older than `WIKIDATA_REFRESH_DAYS` (30): it
+looks every 12 hours, runs `external/LifeMASST/code/wikidata_local.py fetch` (a
+few minutes), keeps serving the old copy until the new one is complete, and runs
+after that read the new one.
+
+The merged table under the tree is loaded when opened, with only the organisms
+that have a MASST match or a Wikidata report (the download has every row): on a
+fish tree it has over 11,000 rows, nearly all without either.
+
+The server makes the tree page itself (`src/lifemasst/tree_viewer.rs`,
+`src/lifemasst/plant_map.rs`) - the tree viewer in 0.03 to 0.6 s besides the
+molecule drawings (RDKit, in the worker) and any PhyloPic lookups, the maps in
+about 0.1 s, where the Python scripts took about 3 s each in a worker process -
+with the same content as the scripts, which
+the command line (`bin/lifemasst_run.py`) still runs: the tree read, pruned and
+ladderized as Biopython does, the heatmaps pixel for pixel, the grouped heatmap
+in SciPy's average-linkage order, the same silhouettes, regions, counts and
+colours. Two differences:
+
+- With more than 6,000 organisms with MASST hits (a fish tree whose hits reach
+  a whole class), the grouped heatmap puts organisms with the same hits together
+  in tree order and orders those groups by average linkage, instead of SciPy's
+  linkage of every organism, whose distance matrix takes 0.5 GB for 11,000.
+- The map of plant distributions (when switched on) draws the WGSRPD regions as
+  its background: CARTO's light tiles, which folium used, now show "API key
+  required".
+
+Where several PhyloPic groups are equally good, the script's choice depends on
+Python's hash seed and changes from run to run; the server's is always the same.
 
 ### Reference data for LifeMASST and GeoMASST
 
@@ -262,6 +335,33 @@ and the layers switched on in its "Layers" menu; the map page is sandboxed, so
 the GeoMASST page around it fetches each piece once per visit and hands it over
 (`autoFrame` in `static/pages.js`). The version changes with the pieces, so the
 browser keeps them across visits.
+
+### GeoMASST's molecule maps, export, and the page around the map
+
+With several molecules the server sends one map of them all, and the side list
+offers every molecule: picking one shows its own map, drawn in the page from the
+combined one and the matches (`#matchData`) - the sites where it was matched,
+counted from its own matches (files, date and depth span), with the links,
+datasets, sample type and dataset colours of its own matches there (`data-obs`
+carries every molecule of a site). There is no limit on how many molecules get a
+map any more (the "Maximum separate molecule maps" slider is gone). A molecule's
+detection rate divides by every file at the site, each once, whichever molecules
+matched it (`data-nhere`); the maps the server drew before, like the GeoMASST
+package's, left out files only other molecules were matched in. The combined map
+is as before: its markers count a file once per molecule matched in it.
+
+"Export" over the map saves the maps on screen as an image (SVG, or PNG at twice
+the screen's size) - the view, colours and filters as they are, each map's title,
+the legend and the credits; land cover at 10 m is left out - or their sites as a
+table (CSV: coordinates, material, matched files, files at the site, detection
+rate, molecules, dates, depths, datasets, whether in view, links). The credits
+give the date of the ReDU metadata: the day `bin/update_redu_table.py` last
+replaced the database's ReDU table (it stamps the table's index with it), else the
+database file's date.
+
+The GeoMASST page shows the session's last map again when it is opened, and asks
+only for what it shows (`/api/geomasst/status`: the session's result names, the
+molecules mapped and the last map), not for the session's tables.
 
 ### GeoMASST's land cover at 10 m
 

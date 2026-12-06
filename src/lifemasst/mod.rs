@@ -8,6 +8,8 @@
 
 pub mod frame;
 pub mod merge;
+pub mod plant_map;
+pub mod tree_viewer;
 
 use anyhow::{bail, Context, Result};
 use indexmap::IndexMap;
@@ -469,7 +471,8 @@ pub struct LifeData {
     pub lineage: Frame,
     pub redu: Frame,
     trees: Mutex<HashMap<String, Arc<Frame>>>,
-    wikidata: tokio::sync::OnceCell<Arc<Wikidata>>,
+    /// the local Wikidata copy, read on first use and again after a refresh
+    wikidata: tokio::sync::Mutex<Option<Arc<Wikidata>>>,
     data_dir: PathBuf,
 }
 
@@ -479,7 +482,7 @@ impl LifeData {
             lineage: Frame::read_tsv(&data_dir.join("wd_lineage.tsv"), None)?,
             redu: Frame::read_tsv(&data_dir.join("redu_organisms.tsv"), None)?,
             trees: Mutex::new(HashMap::new()),
-            wikidata: tokio::sync::OnceCell::new(),
+            wikidata: tokio::sync::Mutex::new(None),
             data_dir: data_dir.to_path_buf(),
         })
     }
@@ -494,18 +497,162 @@ impl LifeData {
     }
 
     async fn wikidata(&self) -> Result<Arc<Wikidata>> {
+        let mut held = self.wikidata.lock().await;
+        if let Some(w) = held.as_ref() {
+            return Ok(w.clone());
+        }
         let folder = self.data_dir.join("wikidata");
-        let w = self
-            .wikidata
-            .get_or_try_init(|| async move {
-                let started = std::time::Instant::now();
-                let w = tokio::task::spawn_blocking(move || Wikidata::load(&folder)).await??;
-                tracing::info!("Wikidata copy loaded: {} compounds in {:.1}s", w.ids.len(), started.elapsed().as_secs_f64());
-                anyhow::Ok(Arc::new(w))
-            })
-            .await?;
-        Ok(w.clone())
+        let started = std::time::Instant::now();
+        let w = Arc::new(tokio::task::spawn_blocking(move || Wikidata::load(&folder)).await??);
+        tracing::info!("Wikidata copy loaded: {} compounds in {:.1}s", w.ids.len(), started.elapsed().as_secs_f64());
+        *held = Some(w.clone());
+        Ok(w)
     }
+
+    /// Forget the copy in memory: the next run reads the refreshed one.
+    pub async fn forget_wikidata(&self) {
+        *self.wikidata.lock().await = None;
+    }
+}
+
+/// The taxa a ReDU lineage value names: a sample of several organisms ("A||B")
+/// names each of them; missing values name none.
+pub fn taxa_of(v: &str) -> impl Iterator<Item = &str> {
+    let mut seen: Vec<&str> = Vec::new();
+    v.split("||").map(str::trim).filter(move |t| {
+        let fresh = !t.is_empty() && !BAD_IDS.contains(&t.to_lowercase().as_str()) && !seen.contains(t);
+        if fresh {
+            seen.push(t);
+        }
+        fresh
+    })
+}
+
+/// How much of each organism ReDU holds and how much of it each molecule was found
+/// in, at the level a tree's tips are matched at (NCBISpecies, NCBIFamily): files
+/// per taxon, and per molecule the distinct files matched per taxon. Both come
+/// from ReDU's lineage columns, so the second never exceeds the first (a file of
+/// several organisms counts for each, on both sides).
+pub struct Sampling {
+    pub level: String,
+    pub files: HashMap<String, i64>,
+    pub matched: HashMap<String, HashMap<String, i64>>,
+}
+
+impl Sampling {
+    /// `files`: ReDU's files per taxon at `level`; `results`: the matches per molecule.
+    pub fn new(level: &str, mut files: HashMap<String, i64>, results: &IndexMap<String, Table>) -> Sampling {
+        let mut matched: HashMap<String, HashMap<String, i64>> = HashMap::new();
+        for (name, t) in results {
+            let (Some(c), file_col) = (t.col(level), t.col("mri").or_else(|| t.col("USI"))) else { continue };
+            let mut per: HashMap<String, HashSet<String>> = HashMap::new();
+            for (i, r) in t.rows.iter().enumerate() {
+                let Value::String(v) = &r[c] else { continue };
+                // a file once, whichever of its spectra matched
+                let file = file_col.map(|fc| crate::table::value_to_string(&r[fc])).unwrap_or_else(|| format!("\u{0}{i}"));
+                for taxon in taxa_of(v) {
+                    per.entry(taxon.to_string()).or_default().insert(file.clone());
+                }
+            }
+            let counts: HashMap<String, i64> = per.into_iter().map(|(k, v)| (k, v.len() as i64)).collect();
+            // ReDU as the server holds it may be older than the matches: at least as many files as matched
+            for (taxon, n) in &counts {
+                let e = files.entry(taxon.clone()).or_default();
+                *e = (*e).max(*n);
+            }
+            matched.insert(name.clone(), counts);
+        }
+        Sampling { level: level.to_string(), files, matched }
+    }
+}
+
+/// ReDU's files per taxon at a level from LifeMASST's table of ReDU's organisms
+/// (redu_organisms.tsv, made at setup): when the database is not on this server.
+pub fn files_per_taxon(redu_organisms: &Frame, level: &str) -> HashMap<String, i64> {
+    let mut out: HashMap<String, i64> = HashMap::new();
+    let (Some(c), Some(n)) = (redu_organisms.col(level), redu_organisms.col("file_count")) else { return out };
+    for r in &redu_organisms.rows {
+        let files = r[n].num().filter(|v| v.is_finite()).unwrap_or(0.0) as i64;
+        for taxon in taxa_of(&r[c].py_str()) {
+            *out.entry(taxon.to_string()).or_default() += files;
+        }
+    }
+    out
+}
+
+/// The day the local Wikidata copy was fetched (2026-12-02), from its info.json.
+pub fn wikidata_date(data_dir: &Path) -> Option<String> {
+    let info: Value = serde_json::from_str(&std::fs::read_to_string(data_dir.join("wikidata").join("info.json")).ok()?).ok()?;
+    info["fetched_at"].as_str().map(|s| s.chars().take(10).collect())
+}
+
+/// What the tree's legend says about how current its data is: the Wikidata copy
+/// and ReDU's counts of samples per organism (made when LifeMASST was set up).
+pub fn data_note(data_dir: &Path) -> String {
+    let mut parts = Vec::new();
+    if let Some(d) = wikidata_date(data_dir) {
+        parts.push(format!("Wikidata as of {d}"));
+    }
+    if let Ok(t) = std::fs::metadata(data_dir.join("redu_organisms.tsv")).and_then(|m| m.modified()) {
+        parts.push(format!("ReDU sample counts as of {}", crate::iso_date(t)));
+    }
+    parts.join(" \u{b7} ")
+}
+
+/// Whether a Wikidata copy fetched on `fetched` (2026-12-02…) is older than `days` on `today`.
+pub fn refresh_due(fetched: &str, today: &str, days: i64) -> bool {
+    match (crate::days_from_iso(fetched), crate::days_from_iso(today)) {
+        (Some(a), Some(b)) => days > 0 && b - a >= days,
+        _ => false,
+    }
+}
+
+/// Keeps the local Wikidata copy current: every 12 hours it looks at the copy's
+/// date, and one older than WIKIDATA_REFRESH_DAYS (30; 0 turns this off) is
+/// fetched again (external/LifeMASST/code/wikidata_local.py fetch, a few minutes;
+/// the old copy serves until the new one is complete). Runs after that read the
+/// new copy.
+pub fn keep_wikidata_current(app: Arc<crate::AppState>) {
+    let days: i64 = std::env::var("WIKIDATA_REFRESH_DAYS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(30);
+    if days <= 0 {
+        return;
+    }
+    tokio::spawn(async move {
+        let data_dir = app.cfg.root.join("external/LifeMASST/data");
+        let mut wait = std::time::Duration::from_secs(10 * 60);
+        loop {
+            tokio::time::sleep(wait).await;
+            wait = std::time::Duration::from_secs(12 * 3600);
+            // only a copy setup made (a server without LifeMASST data leaves it alone)
+            let Some(fetched) = wikidata_date(&data_dir) else { continue };
+            if !refresh_due(&fetched, &crate::iso_date(std::time::SystemTime::now()), days) {
+                continue;
+            }
+            tracing::info!("refreshing the local Wikidata copy (from {fetched}, older than {days} days)");
+            let started = std::time::Instant::now();
+            let status = tokio::process::Command::new(&app.cfg.python)
+                .current_dir(&app.cfg.root)
+                .arg("-u")
+                .arg("external/LifeMASST/code/wikidata_local.py")
+                .arg("fetch")
+                .arg("--data-dir")
+                .arg(&data_dir)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+            match status {
+                Ok(s) if s.success() => {
+                    if let Ok(data) = app.life_data().await {
+                        data.forget_wikidata().await;
+                    }
+                    tracing::info!("Wikidata copy refreshed in {:.0}s: {}", started.elapsed().as_secs_f64(), wikidata_date(&data_dir).unwrap_or_default());
+                }
+                Ok(s) => tracing::warn!("refreshing the Wikidata copy failed (exit {}); the old copy stays, trying again in 12 hours", s.code().unwrap_or(-1)),
+                Err(e) => tracing::warn!("refreshing the Wikidata copy could not start: {e}"),
+            }
+        }
+    });
 }
 
 /// Removes what an earlier run produced, so a run never shows another run's results.
@@ -576,4 +723,64 @@ pub async fn wikidata_and_merge(
     ctx.log(format!("merged {} taxa ({} kingdoms)", merged.len(), kingdoms));
     ctx.log(format!("== Merging Wikidata, MASST and ReDU onto the tree: done in {:.1}s", t1.elapsed().as_secs_f64()));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(cols: &[&str], rows: Vec<Vec<Value>>) -> Table {
+        Table { columns: cols.iter().map(|s| s.to_string()).collect(), rows }
+    }
+
+    #[test]
+    fn a_sample_of_several_organisms_counts_for_each() {
+        assert_eq!(taxa_of("Bacillaceae||Hypocreaceae").collect::<Vec<_>>(), ["Bacillaceae", "Hypocreaceae"]);
+        assert_eq!(taxa_of("missing value||Bacillaceae||Bacillaceae").collect::<Vec<_>>(), ["Bacillaceae"]);
+        assert_eq!(taxa_of("missing value").count(), 0);
+    }
+
+    #[test]
+    fn matched_files_never_exceed_the_files_there_are() {
+        // ReDU: 10 files of Bacillaceae, 3 of Hypocreaceae
+        let files = HashMap::from([("Bacillaceae".to_string(), 10), ("Hypocreaceae".to_string(), 3)]);
+        let rows = vec![
+            // two spectra of one file: one file
+            vec![json!("f1"), json!("Bacillaceae")],
+            vec![json!("f1"), json!("Bacillaceae")],
+            // a co-culture: a file of both
+            vec![json!("f2"), json!("Hypocreaceae||Bacillaceae")],
+            // a family ReDU (as this server holds it) does not have yet
+            vec![json!("f3"), json!("Streptomycetaceae")],
+        ];
+        let results = IndexMap::from([("caffeine".to_string(), t(&["mri", "NCBIFamily"], rows))]);
+        let s = Sampling::new("NCBIFamily", files, &results);
+        let m = &s.matched["caffeine"];
+        assert_eq!((m["Bacillaceae"], m["Hypocreaceae"], m["Streptomycetaceae"]), (2, 1, 1));
+        assert_eq!((s.files["Bacillaceae"], s.files["Hypocreaceae"], s.files["Streptomycetaceae"]), (10, 3, 1));
+    }
+
+    #[test]
+    fn files_per_taxon_from_the_table_of_redus_organisms() {
+        let mut f = Frame::new(vec!["NCBIFamily".into(), "file_count".into()]);
+        f.rows = vec![
+            vec![Cell::Str("Bacillaceae".into()), Cell::Int(4)],
+            vec![Cell::Str("Hypocreaceae||Bacillaceae".into()), Cell::Int(2)],
+            vec![Cell::Str("missing value".into()), Cell::Int(50)],
+        ];
+        let c = files_per_taxon(&f, "NCBIFamily");
+        assert_eq!((c["Bacillaceae"], c["Hypocreaceae"], c.len()), (6, 2, 2));
+    }
+
+    #[test]
+    fn the_wikidata_copy_is_fetched_again_when_old() {
+        assert!(!refresh_due("2026-12-02T10:01:11+00:00", "2026-12-05", 30));
+        assert!(refresh_due("2026-11-01T10:01:11+00:00", "2026-12-01", 30));
+        assert!(!refresh_due("2026-11-01", "2026-12-01", 0), "0 turns it off");
+        assert!(!refresh_due("an unknown date", "2026-12-01", 30));
+        assert_eq!(crate::days_from_iso("1970-01-01"), Some(0));
+        assert_eq!(crate::days_from_iso("2024-03-01").unwrap() - crate::days_from_iso("2024-02-28").unwrap(), 2);
+        let day = std::time::UNIX_EPOCH + std::time::Duration::from_secs(crate::days_from_iso("2026-12-05").unwrap() as u64 * 86_400 + 3600);
+        assert_eq!(crate::iso_date(day), "2026-12-05");
+    }
 }

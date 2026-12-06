@@ -100,6 +100,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/prep/{tool}", get(prep_status).post(prep_run))
         .route("/api/lifemasst/setup", post(lifemasst_setup))
         .route("/api/lifemasst/status", get(lifemasst_status))
+        .route("/api/lifemasst/metadata", get(lifemasst_metadata))
         .route("/api/lifemasst/run", post(lifemasst_run).layer(axum::extract::DefaultBodyLimit::max(upload_limit)))
         .route("/api/geomasst", post(geomasst).layer(axum::extract::DefaultBodyLimit::max(upload_limit)))
         .route("/api/geomasst/status", get(geomasst_status))
@@ -465,11 +466,19 @@ async fn lifemasst_status(Sess(_, s): Sess) -> ApiResult<Json<Value>> {
         has_results: s.data.raw_results.as_ref().map(|r| !r.is_empty()).unwrap_or(false),
         prepared_from_structuremasst: files_exist && s.data.lifemasst_prepared_source.as_deref() == Some("structuremasst"),
         tree_heatmap: dir.join("tree_heatmap.html").exists(),
-        metadata: workflows::read_tsv(&dir.join("merged_metadata.tsv")),
+        metadata_rows: workflows::count_rows(&dir.join("merged_metadata.tsv")),
         wikidata_matches: dir.join("wikidata_matches.tsv").exists(),
         current: workflows::current_molecules(&dir.join(workflows::MATCHES)),
     };
     Ok(Json(serde_json::to_value(status)?))
+}
+
+/// LifeMASST's merged table, when the page asks for it: the organisms with a match
+/// or a report (the download has every row).
+async fn lifemasst_metadata(Sess(_, s): Sess) -> ApiResult<Json<Value>> {
+    let dir = s.lock().await.dir.join("lifemasst");
+    let (table, total) = tokio::task::spawn_blocking(move || workflows::lifemasst_metadata(&dir)).await.map_err(anyhow::Error::from)?.ok_or_else(|| ApiError::bad("no merged table yet"))?;
+    Ok(Json(json!({"table": table, "total": total})))
 }
 
 async fn lifemasst_run(State(app): State<Arc<AppState>>, Sess(sid, s): Sess, mp: Multipart) -> ApiResult<Json<Value>> {
@@ -516,16 +525,21 @@ async fn worldcover_image(State(app): State<Arc<AppState>>, AxPath((version, the
     }
 }
 
-/// The molecules GeoMASST maps now (what "Add to existing" adds to).
+/// The GeoMASST page's start: the session's results to pick from, the molecules
+/// mapped now (what "Add to existing" adds to) and the last map.
 async fn geomasst_status(Sess(_, s): Sess) -> ApiResult<Json<Value>> {
-    let dir = s.lock().await.dir.clone();
-    Ok(Json(json!({"current": workflows::current_molecules(&dir.join(workflows::GEO_MATCHES))})))
+    let s = s.lock().await;
+    Ok(Json(workflows::geomasst_status(&s.dir, &s.data)))
 }
 
 async fn geomasst(State(app): State<Arc<AppState>>, Sess(sid, s): Sess, mp: Multipart) -> ApiResult<Json<Value>> {
     let (p, upload): (workflows::GeoParams, _) = read_multipart(mp, "params").await?;
     if !["results", "search"].contains(&p.source.as_str()) {
         return Err(ApiError::bad("invalid source"));
+    }
+    // one map at a time per session (a second tab would write the same files)
+    if let Some(id) = app.jobs.running(&sid, "geomasst") {
+        return Ok(Json(json!({"job": id})));
     }
     external::track_event(&app.http, "GeoMASST Button Clicked");
     let app2 = app.clone();
@@ -537,7 +551,9 @@ async fn geomasst(State(app): State<Arc<AppState>>, Sess(sid, s): Sess, mp: Mult
 async fn session_file(Sess(_, s): Sess, AxPath(path): AxPath<String>) -> Response {
     let dir = s.lock().await.dir.clone();
     let rel = std::path::Path::new(&path);
-    if rel.components().any(|c| !matches!(c, std::path::Component::Normal(_))) || path.ends_with("state.json") {
+    // the session state (state.json, state.json.zst, …) is never served
+    let state_file = rel.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(crate::session::STATE));
+    if rel.components().any(|c| !matches!(c, std::path::Component::Normal(_))) || state_file {
         return StatusCode::NOT_FOUND.into_response();
     }
     let full = dir.join(rel);

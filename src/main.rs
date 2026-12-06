@@ -18,6 +18,7 @@ mod pyfmt;
 mod records;
 mod redu;
 mod session;
+mod store;
 mod table;
 mod validate;
 mod worker;
@@ -50,6 +51,56 @@ font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; \
 connect-src 'self' https://analytics.gnps2.org https://analytics-api.gnps2.org; \
 frame-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'";
 
+/// A day as 2026-12-05 (UTC).
+pub fn iso_date(t: std::time::SystemTime) -> String {
+    let days = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 86_400).unwrap_or(0) as i64;
+    // days since 1970-01-01 to a civil date (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Days since 1970-01-01 of a date written 2026-12-05 (anything after the day is ignored).
+pub fn days_from_iso(s: &str) -> Option<i64> {
+    let d = s.get(..10)?;
+    let (y, m, dd): (i64, i64, i64) = (d.get(..4)?.parse().ok()?, d.get(5..7)?.parse().ok()?, d.get(8..10)?.parse().ok()?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&dd) {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + dd - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+/// The date in an index name bin/update_redu_table.py gives the ReDU table's index
+/// (idx_redu_mri_id_int_20261125 -> 2026-11-25).
+fn redu_stamp(name: &str) -> Option<String> {
+    let d = name.strip_prefix("idx_redu_mri_id_int_")?;
+    (d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit())).then(|| format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..]))
+}
+
+#[cfg(test)]
+mod date_tests {
+    #[test]
+    fn the_redu_update_stamps_its_index_with_the_day() {
+        assert_eq!(super::redu_stamp("idx_redu_mri_id_int_20261125").as_deref(), Some("2026-11-25"));
+        assert_eq!(super::redu_stamp("idx_redu_mri_id_int"), None);
+        assert_eq!(super::redu_stamp("idx_redu_mri_id_int_2026112x"), None);
+    }
+}
+
 pub struct Config {
     pub root: PathBuf,
     pub python: String,
@@ -57,6 +108,9 @@ pub struct Config {
     pub port: u16,
     pub session_dir: PathBuf,
     pub smarts_api_key: String,
+    /// LifeMASST's maps of plant distributions (src/lifemasst/plant_map.rs): off
+    /// unless LIFEMASST_PLANT_MAPS=1, while it is being decided what they are for
+    pub plant_maps: bool,
 }
 
 impl Config {
@@ -72,6 +126,7 @@ impl Config {
             port: std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(5000),
             session_dir: std::env::var("SESSION_DIR").map(PathBuf::from).unwrap_or_else(|_| root.join("sessionoutput")),
             smarts_api_key: std::env::var("SMARTS_API_KEY").unwrap_or_default(),
+            plant_maps: std::env::var("LIFEMASST_PLANT_MAPS").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes")),
             root,
         }
     }
@@ -103,6 +158,10 @@ pub struct AppState {
     /// GeoMASST's background layer when the database is not on this machine:
     /// asked from the API once, then kept (see geo_background)
     geo_background: tokio::sync::OnceCell<Arc<table::Table>>,
+    /// how current the ReDU sample metadata is (see redu_date)
+    redu_date: tokio::sync::OnceCell<String>,
+    /// ReDU's files per taxon, per lineage level (see files_per_taxon)
+    taxon_files: Mutex<HashMap<String, Arc<HashMap<String, i64>>>>,
     /// tools whose reference data was found complete (checked once per server)
     ready_tools: Mutex<std::collections::HashSet<String>>,
     /// ESA WorldCover at 10 m for zoomed-in GeoMASST maps (drawn once, kept on disk)
@@ -180,6 +239,49 @@ impl AppState {
             .cloned()
             .collect();
         Ok(out)
+    }
+
+    /// The date of the ReDU sample metadata the maps show, for their credits: the
+    /// day bin/update_redu_table.py last replaced the database's ReDU table (it
+    /// stamps its index with it), else the database file's date; without the
+    /// database here, the day the server asked the API for it.
+    pub async fn redu_date(&self) -> String {
+        self.redu_date
+            .get_or_init(|| async {
+                let Some(db) = self.db.clone() else { return iso_date(std::time::SystemTime::now()) };
+                let path = db.path().to_path_buf();
+                let stamped = db
+                    .run(|conn| {
+                        let mut q = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_redu_mri_id_int_%'")?;
+                        let names: Vec<String> = q.query_map([], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()).collect();
+                        anyhow::Ok(names.iter().filter_map(|n| redu_stamp(n)).max())
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                stamped.unwrap_or_else(|| std::fs::metadata(&path).and_then(|m| m.modified()).map(iso_date).unwrap_or_default())
+            })
+            .await
+            .clone()
+    }
+
+    /// ReDU's files per taxon of a lineage level (NCBISpecies, NCBIFamily, …), for
+    /// the tree page's "matched in 3 of 120 files": from the shared ReDU table, or,
+    /// without the database here, from LifeMASST's table of ReDU's organisms.
+    pub async fn files_per_taxon(&self, level: &str) -> anyhow::Result<Arc<HashMap<String, i64>>> {
+        if let Some(m) = self.taxon_files.lock().unwrap().get(level) {
+            return Ok(m.clone());
+        }
+        let counts = if self.db.is_some() {
+            let redu = self.redu().await?;
+            let level = level.to_string();
+            tokio::task::spawn_blocking(move || redu.files_per_taxon(&level)).await?
+        } else {
+            lifemasst::files_per_taxon(&self.life_data().await?.redu, level)
+        };
+        let counts = Arc::new(counts);
+        self.taxon_files.lock().unwrap().insert(level.to_string(), counts.clone());
+        Ok(counts)
     }
 
     /// Whether a tool's reference data was found complete before (see ensure_ready).
@@ -297,6 +399,8 @@ async fn main() -> anyhow::Result<()> {
         life: tokio::sync::OnceCell::new(),
         lib_index: tokio::sync::OnceCell::new(),
         geo_background: tokio::sync::OnceCell::new(),
+        redu_date: tokio::sync::OnceCell::new(),
+        taxon_files: Mutex::new(HashMap::new()),
         ready_tools: Mutex::new(Default::default()),
         sessions: session::SessionStore::new(cfg.session_dir.clone()),
         jobs: jobs::JobStore::default(),
@@ -308,6 +412,8 @@ async fn main() -> anyhow::Result<()> {
         cfg,
     });
     state.worker.start().await?;
+    // LifeMASST's local Wikidata copy, fetched again when it gets old
+    lifemasst::keep_wikidata_current(state.clone());
     if state.db.is_some() {
         let st = state.clone();
         tokio::spawn(async move {

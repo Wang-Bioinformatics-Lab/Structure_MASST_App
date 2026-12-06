@@ -190,6 +190,26 @@ impl Redu {
         }
     }
 
+    /// Files per taxon of a lineage column (NCBIFamily, NCBISpecies, …): a file of
+    /// several organisms ("A||B") counts for each (see crate::lifemasst::taxa_of).
+    pub fn files_per_taxon(&self, column: &str) -> HashMap<String, i64> {
+        let mut out: HashMap<String, i64> = HashMap::new();
+        let Some(c) = self.col(column) else { return out };
+        if let Col::Text(d) = &self.cols[c] {
+            // count the codes, then name them: a few hundred values for 1.4 million rows
+            let mut per_code = vec![0i64; d.values.len()];
+            for i in 0..self.n {
+                per_code[d.codes.get(i)] += 1;
+            }
+            for (code, n) in per_code.into_iter().enumerate().filter(|(_, n)| *n > 0) {
+                for t in crate::lifemasst::taxa_of(&d.values[code]) {
+                    *out.entry(t.to_string()).or_default() += n;
+                }
+            }
+        }
+        out
+    }
+
     pub fn usi(&self, row: u32) -> String {
         self.text(row, self.usi_col).into_owned()
     }

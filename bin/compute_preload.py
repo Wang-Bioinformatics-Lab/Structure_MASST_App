@@ -15,13 +15,13 @@ import os
 import bin.compute_ops as ops  # noqa: F401  (also imports RDKit/pandas)
 import bin.run_masstRecords_queries  # noqa: F401
 
-# What LifeMASST's tree viewer and plant map import, so a run does not start
-# Python and import them again (each process inherits them from here).
-for _mod in ("Bio.Phylo", "scipy.cluster.hierarchy", "scipy.spatial.distance", "PIL.Image",
-             "geopandas", "folium", "branca.colormap", "rdkit.Chem.Draw"):
+# RDKit's drawing, for the structures the server shows (LifeMASST's tree viewer
+# and map of plant distributions are made by the server itself, src/lifemasst/,
+# so Biopython, SciPy, geopandas and folium are not needed here)
+for _mod in ("rdkit.Chem.Draw",):
     try:
         __import__(_mod)
-    except Exception as e:  # a missing package only matters when LifeMASST runs
+    except Exception as e:
         print(f"[INIT] could not preload {_mod}: {e}", flush=True)
 
 if os.environ.get("PRELOAD_REDU", "0") == "1":

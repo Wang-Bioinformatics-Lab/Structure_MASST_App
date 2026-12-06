@@ -2,7 +2,8 @@
 //!
 //! A session id is 32 hex characters (12 for sessions from the Streamlit app),
 //! and every session has its folder `sessionoutput/<sid>/`. The state is kept in
-//! memory and written to `sessionoutput/<sid>/state.json` after each change, so it
+//! memory and written to `sessionoutput/<sid>/state.json.zst` (compressed JSON;
+//! older folders have a plain `state.json`, still read) after each change, so it
 //! survives server restarts and idle eviction, and a link (?session=<sid>) can
 //! reopen it for as long as the folder is kept.
 
@@ -59,13 +60,13 @@ pub struct Session {
     last_access: Instant,
 }
 
+/// The session state's file (kept compressed: `state.json.zst`, see src/store.rs).
+pub const STATE: &str = "state.json";
+
 impl Session {
     pub fn save(&self) -> Result<()> {
         std::fs::create_dir_all(&self.dir)?;
-        let tmp = self.dir.join("state.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&self.data)?)?;
-        std::fs::rename(tmp, self.dir.join("state.json"))?;
-        Ok(())
+        crate::store::write_json(&self.dir.join(STATE), &self.data)
     }
 }
 
@@ -122,10 +123,7 @@ impl SessionStore {
             return Some(s.clone());
         }
         let dir = self.root.join(sid);
-        let data = std::fs::read(dir.join("state.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<SessionData>(&b).ok())
-            .unwrap_or_default();
+        let data = crate::store::read_json::<SessionData>(&dir.join(STATE)).unwrap_or_default();
         let _ = std::fs::create_dir_all(&dir);
         let s = Arc::new(Mutex::new(Session { sid: sid.to_string(), dir, data, last_access: Instant::now() }));
         map.insert(sid.to_string(), s.clone());

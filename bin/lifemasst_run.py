@@ -8,8 +8,10 @@ now one after another in the app's own Python environment.
   2. merge the Wikidata organisms, the MASST matches and ReDU onto the tree's taxa
      (external/LifeMASST/code/merging_wd_mt_rd.py)
   3. the tree viewer (bin/make_tree_heatmap.py)
-  4. the map of plant distributions (external/LifeMASST/code/make_map_integration.py);
-     a failure here is a warning, as it was in the workflow
+  4. with --plant-maps, the map of plant distributions
+     (external/LifeMASST/code/make_map_integration.py); a failure here is a
+     warning, as it was in the workflow. Off by default for now (as in the app,
+     where LIFEMASST_PLANT_MAPS=1 turns it on) while it is decided what it is for.
 
 Each step runs as its own process in the output folder and writes its files there.
 Lines starting with "[progress] " become the app job's status, lines starting
@@ -50,6 +52,24 @@ def step(title: str, cmd: list, cwd: Path) -> int:
     return code
 
 
+def data_note(data_dir: Path) -> str:
+    """How current the tree's data is, for its legend (as the web server says it)."""
+    import json
+    from datetime import datetime, timezone
+    parts = []
+    try:
+        fetched = json.loads((data_dir / "wikidata" / "info.json").read_text())["fetched_at"][:10]
+        parts.append(f"Wikidata as of {fetched}")
+    except (OSError, KeyError, ValueError):
+        pass
+    try:
+        t = (data_dir / "redu_organisms.tsv").stat().st_mtime
+        parts.append(f"ReDU sample counts as of {datetime.fromtimestamp(t, timezone.utc):%Y-%m-%d}")
+    except OSError:
+        pass
+    return " \u00b7 ".join(parts)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--molecules", required=True, type=Path, help="molecule table (id, name, type, query, searchtype)")
@@ -61,6 +81,7 @@ def main(argv=None) -> int:
                     help="taxonomic level MASST and Wikidata organisms are matched at")
     ap.add_argument("--min-specificity", default="")
     ap.add_argument("--out-dir", required=True, type=Path)
+    ap.add_argument("--plant-maps", action="store_true", help="also make the maps of plant distributions")
     ap.add_argument("--data-dir", type=Path, default=DATA)
     a = ap.parse_args(argv)
 
@@ -91,7 +112,8 @@ def main(argv=None) -> int:
         sys.exit("The merge step wrote no merged_metadata.tsv.")
 
     heatmap = py + [ROOT / "bin" / "make_tree_heatmap.py", "--metadata", "merged_metadata.tsv",
-                    "--tree", tree_nwk, "--molecules", molecules, "--output", "tree_heatmap.html"]
+                    "--tree", tree_nwk, "--molecules", molecules, "--output", "tree_heatmap.html",
+                    "--data-note", data_note(a.data_dir)]
     if a.min_specificity:
         heatmap += ["--min-specificity", a.min_specificity]
     if step("Tree viewer", heatmap, out):
@@ -99,7 +121,9 @@ def main(argv=None) -> int:
 
     distribution = a.data_dir / "organism_metadata" / "wcvp_distribution_with_ncbi_opentree.tsv"
     regions = a.data_dir / "organism_metadata" / "wgsrpd_level3_used.geojson"
-    if distribution.exists() and regions.exists():
+    if not a.plant_maps:
+        pass
+    elif distribution.exists() and regions.exists():
         if step("Map of plant distributions", py + [
                 CODE / "make_map_integration.py", "--organism-table", "merged_metadata.tsv",
                 "--distribution-table", distribution, "--wgsrpd-l3", regions,

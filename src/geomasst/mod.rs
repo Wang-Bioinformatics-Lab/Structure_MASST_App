@@ -1026,6 +1026,10 @@ struct Ctx<'a> {
     site_analogues: &'a HashMap<(u64, u64), usize>,
     color_maps: &'a IndexMap<&'static str, ColorMap>,
     matches: &'a MatchIndex,
+    /// every file at a site in a material: the matched ones (each once, whichever
+    /// molecules matched it) and the site's samples without a match - what a
+    /// molecule's own map divides by for its detection rate
+    files_here: &'a HashMap<(u64, u64, String), i64>,
 }
 
 /// Every match on the map, with its score and matching peaks, for the page's
@@ -1039,6 +1043,8 @@ struct MatchIndex {
     keys: Vec<(Option<String>, Option<u64>)>,
     blocks: HashMap<(u64, u64, String), (usize, usize)>,
     sites: HashMap<(u64, u64), usize>,
+    /// the molecules, in the order of the numbers the rows give them
+    mols: Vec<String>,
 }
 
 impl MatchIndex {
@@ -1051,7 +1057,7 @@ impl MatchIndex {
                 .then_with(|| a.mol.cmp(&b.mol))
                 .then(cmp_f(a.facet.unwrap_or(f64::NEG_INFINITY), b.facet.unwrap_or(f64::NEG_INFINITY)))
         });
-        let mut ix = MatchIndex { rows: Vec::with_capacity(obs.len()), keys: Vec::with_capacity(obs.len()), blocks: HashMap::new(), sites: HashMap::new() };
+        let mut ix = MatchIndex { rows: Vec::with_capacity(obs.len()), keys: Vec::with_capacity(obs.len()), blocks: HashMap::new(), sites: HashMap::new(), mols: Vec::new() };
         let mut mols: Vec<&String> = Vec::new();
         let round = |v: Option<f64>, k: f64| v.filter(|f| f.is_finite()).map(|f| json!((f * k).round() / k)).unwrap_or(Value::Null);
         for (i, o) in obs.iter().enumerate() {
@@ -1079,6 +1085,7 @@ impl MatchIndex {
             ix.keys.push((o.mol.clone(), o.facet.map(key_f64)));
             ix.blocks.entry((key_f64(o.lat), key_f64(o.lon), o.cat.clone())).or_insert((i, i)).1 = i + 1;
         }
+        ix.mols = mols.into_iter().cloned().collect();
         ix
     }
 
@@ -1172,6 +1179,11 @@ fn circles(part: &Sites, ctx: &Ctx, scale: f64, site_obs: Option<&SiteObs>) -> (
                 a.push(format!("data-rate=\"{}\"", fixed(rate, 3)));
                 a.push(format!("data-nsite=\"{}\"", s.nfiles_site.map(|v| v as i64).unwrap_or(0)));
                 a.push(format!("data-rr=\"{}\"", repr(radius_frac(rate, floor.max(3.0), 14.0))));
+            }
+            if site_obs.is_some() {
+                if let Some(n) = ctx.files_here.get(&(key_f64(s.lat), key_f64(s.lon), s.cat.clone())) {
+                    a.push(format!("data-nhere=\"{n}\""));
+                }
             }
         }
         a.push(format!("fill=\"{color}\""));
@@ -1313,7 +1325,9 @@ pub struct MapInput<'a> {
     pub hits: &'a Table,
     pub background: &'a Table,
     pub compound_name: &'a str,
-    pub max_molecule_maps: i64,
+    /// how current the sample metadata is, for the credits ("ReDU of 25 Nov 2026");
+    /// empty: not said
+    pub redu_note: &'a str,
     /// molecule name -> its structure drawing (RDKit SVG markup)
     pub structures: &'a IndexMap<String, String>,
     /// every molecule the page holds, also those with no site to draw (none of
@@ -1366,8 +1380,6 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
     if !analog {
         tidy.has.l_analog = false;
     }
-    let max_maps = input.max_molecule_maps.clamp(1, 20) as usize;
-    let max_maps = if input.max_molecule_maps == 0 { 5 } else { max_maps };
     let mut hits = aggregate(&tidy, max_markers, analog, false);
     let mut hits_by_mol = if multi_mol { aggregate(&tidy, max_markers, false, true) } else { Sites::empty() };
     if multi_mol {
@@ -1386,10 +1398,12 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
     let bg_tidy = prepare(&bg_t, env_col, None, None);
     let bg = aggregate(&bg_tidy, max_markers, false, false);
 
-    // detection rate: the background layer is the rest of the corpus at the same coordinates
+    // detection rate: the background layer is the rest of the corpus at the same
+    // coordinates - counted from every background sample, not only from the sites
+    // the map has room to draw
     let mut misses: HashMap<(u64, u64), i64> = HashMap::new();
-    for s in &bg.rows {
-        *misses.entry((key_f64(s.lat), key_f64(s.lon))).or_default() += s.n;
+    for o in &bg_tidy.rows {
+        *misses.entry((key_f64(o.lat), key_f64(o.lon))).or_default() += 1;
     }
     for frame in [&mut hits, &mut hits_by_mol] {
         if frame.rows.is_empty() {
@@ -1504,49 +1518,80 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
             (None, Some(_)) => std::cmp::Ordering::Greater,
             _ => std::cmp::Ordering::Equal,
         });
-        let mut per_mol: BTreeMap<(u64, u64, String, String), (f64, f64, i64, Option<String>, Option<String>, Option<String>)> = BTreeMap::new();
+        #[derive(Default)]
+        struct PerMol<'o> {
+            n: i64,
+            lc: Option<String>,
+            mi: Option<String>,
+            an: Option<String>,
+            ds: Vec<String>,
+            stypes: Vec<&'o String>,
+            ssubs: Vec<&'o String>,
+            datasets: Vec<&'o String>,
+        }
+        let mut per_mol: BTreeMap<(u64, u64, String, String), PerMol> = BTreeMap::new();
         let mut order: Vec<(f64, f64, String, String)> = Vec::new();
         for o in ranked {
             let Some(m) = &o.mol else { continue };
             let k = (key_f64(o.lat), key_f64(o.lon), o.cat.clone(), m.clone());
             let e = per_mol.entry(k).or_insert_with(|| {
                 order.push((o.lat, o.lon, o.cat.clone(), m.clone()));
-                (o.lat, o.lon, 0, None, None, None)
+                PerMol::default()
             });
-            e.2 += 1;
-            if e.3.is_none() {
-                e.3 = o.l_lc.clone();
+            e.n += 1;
+            if e.lc.is_none() {
+                e.lc = o.l_lc.clone();
             }
-            if e.4.is_none() {
-                e.4 = o.l_mirror.clone();
+            if e.mi.is_none() {
+                e.mi = o.l_mirror.clone();
             }
-            if e.5.is_none() && tidy.has.l_analog {
-                e.5 = o.l_analog.clone();
+            if e.an.is_none() && tidy.has.l_analog {
+                e.an = o.l_analog.clone();
+            }
+            // a molecule's own map lists its datasets at the site as a site does,
+            // and colours by sample type or dataset as its own matches there say
+            if let Some(d) = &o.dataset {
+                if e.ds.len() < 4 && !e.ds.contains(d) {
+                    e.ds.push(d.clone());
+                }
+                e.datasets.push(d);
+            }
+            if let Some(v) = &o.stype {
+                e.stypes.push(v);
+            }
+            if let Some(v) = &o.ssub {
+                e.ssubs.push(v);
             }
         }
         order.sort_by(|a, b| cmp_f(a.0, b.0).then(cmp_f(a.1, b.1)).then_with(|| a.2.cmp(&b.2)).then_with(|| a.3.cmp(&b.3)));
-        let mut by_site: IndexMap<(u64, u64, String), Vec<(String, i64, Option<String>, Option<String>, Option<String>)>> = IndexMap::new();
+        let mut by_site: IndexMap<(u64, u64, String), Vec<(String, &PerMol)>> = IndexMap::new();
         for (lat, lon, cat, m) in order {
             let e = &per_mol[&(key_f64(lat), key_f64(lon), cat.clone(), m.clone())];
-            by_site.entry((key_f64(lat), key_f64(lon), cat)).or_default().push((m, e.2, e.3.clone(), e.4.clone(), e.5.clone()));
+            by_site.entry((key_f64(lat), key_f64(lon), cat)).or_default().push((m, e));
         }
+        // every molecule (the page lists the first MAX_SITE_OBS and draws any
+        // molecule's own map from these)
         for (key, mut part) in by_site {
-            let total = part.len();
-            part.sort_by(|a, b| b.1.cmp(&a.1));
+            part.sort_by(|a, b| b.1.n.cmp(&a.1.n));
             let mut entries: Vec<Value> = Vec::new();
-            for (m, n, lc, mi, an) in part.into_iter().take(MAX_SITE_OBS) {
+            for (m, pm) in part {
                 let mut e = Map::new();
                 e.insert("m".into(), json!(m));
-                e.insert("n".into(), json!(n));
-                for (v, short) in [(lc, "lc"), (mi, "mi"), (an, "an")] {
-                    if let Some(v) = v.filter(|v| v.starts_with("http")) {
+                e.insert("n".into(), json!(pm.n));
+                for (v, short) in [(&pm.lc, "lc"), (&pm.mi, "mi"), (&pm.an, "an")] {
+                    if let Some(v) = v.as_ref().filter(|v| v.starts_with("http")) {
+                        e.insert(short.into(), json!(v));
+                    }
+                }
+                if !pm.ds.is_empty() {
+                    e.insert("ds".into(), json!(pm.ds.join(", ")));
+                }
+                for (vals, short) in [(&pm.datasets, "dm"), (&pm.stypes, "st"), (&pm.ssubs, "ss")] {
+                    if let Some(v) = mode(vals) {
                         e.insert(short.into(), json!(v));
                     }
                 }
                 entries.push(Value::Object(e));
-            }
-            if total > MAX_SITE_OBS {
-                entries.push(json!({"more": total - MAX_SITE_OBS}));
             }
             site_obs.insert(key, entries);
         }
@@ -1567,7 +1612,27 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
 
     // ---- the maps ----
     let match_index = MatchIndex::new(&tidy);
-    let ctx = Ctx { colors_delta: &dcolors, material_colors: &material_colors, analog, site_analogues: &site_analogues, color_maps: &cmaps, matches: &match_index };
+    let mut files_here: HashMap<(u64, u64, String), i64> = HashMap::new();
+    if multi_mol {
+        let mut matched: HashMap<(u64, u64, String), HashSet<String>> = HashMap::new();
+        for (i, o) in tidy.rows.iter().enumerate() {
+            let file = o.file.clone().unwrap_or_else(|| format!("\u{0}{i}"));
+            matched.entry((key_f64(o.lat), key_f64(o.lon), o.cat.clone())).or_default().insert(file);
+        }
+        for (k, files) in matched {
+            let unmatched = *misses.get(&(k.0, k.1)).unwrap_or(&0);
+            files_here.insert(k, files.len() as i64 + unmatched);
+        }
+    }
+    let ctx = Ctx {
+        colors_delta: &dcolors,
+        material_colors: &material_colors,
+        analog,
+        site_analogues: &site_analogues,
+        color_maps: &cmaps,
+        matches: &match_index,
+        files_here: &files_here,
+    };
     let struct_svg = input.structures;
     let mut cards: Vec<String> = Vec::new();
     let mut side: Vec<String> = Vec::new();
@@ -1658,25 +1723,27 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
         }
         let mut order: Vec<(&String, i64)> = totals.into_iter().collect();
         order.sort_by(|a, b| b.1.cmp(&a.1));
-        let chosen: Vec<String> = order.iter().take(max_maps).map(|(m, _)| (*m).clone()).collect();
         let title = if unmapped.is_empty() {
             format!("All molecules ({n_mols})")
         } else {
             format!("All molecules ({n_mols} of {} with sites)", n_mols + unmapped.len())
         };
         card(0, &title, &hits, "combined", None, None, "", "");
-        for (i, mol) in chosen.iter().enumerate() {
-            let idx = i + 1;
-            let part = hits_by_mol.subset(|s| s.mol_key.as_deref() == Some(mol.as_str()));
-            let st = struct_svg.get(mol).cloned().unwrap_or_default();
-            let n = card(idx, mol, &part, "mol", None, Some(mol), &st, "");
+        // every molecule in the side list; the page draws a molecule's own map from
+        // the combined one when it is picked (CFG.molCards)
+        let mol_colors = match cmaps.get("mol") {
+            Some(ColorMap::Cat { colors, .. }) => colors.clone(),
+            _ => HashMap::new(),
+        };
+        for (i, (mol, n)) in order.iter().enumerate() {
+            let st = struct_svg.get(*mol).cloned().unwrap_or_default();
+            let colour = mol_colors.get(*mol).map(String::as_str).unwrap_or(PALETTE[i % PALETTE.len()]);
             side.push(format!(
-                "<label class=\"side-item\" data-mol=\"{}\"><span class=\"sw\" style=\"background:{}\"></span><span class=\"side-name\">{st}{}</span>\
+                "<label class=\"side-item\" data-mol=\"{}\"><span class=\"sw\" style=\"background:{colour}\"></span><span class=\"side-name\">{st}{}</span>\
                  <span class=\"side-count\">{}</span></label>",
                 escape(mol),
-                PALETTE[(idx - 1) % PALETTE.len()],
                 escape(mol),
-                thousands(n)
+                thousands(*n)
             ));
         }
         for mol in &unmapped {
@@ -1762,7 +1829,7 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
             _ => Value::Null,
         }
     };
-    let match_payload = if thr.is_null() {
+    let match_payload = if thr.is_null() && !multi_mol {
         String::new()
     } else {
         format!("<script type=\"application/json\" id=\"matchData\">{}</script>", serde_json::to_string(&match_index.rows).unwrap_or_default())
@@ -1819,6 +1886,28 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
         "layers": assets.layers.config(),
         // the strictness sliders: the score's name and the range of the matches
         "thr": thr,
+        // a molecule's own map, drawn by the page from the combined map and the
+        // matches (#matchData): the molecules in the matches' order, their colours
+        "molCards": multi_mol,
+        "matchMols": if multi_mol { json!(match_index.mols) } else { Value::Null },
+        "molColors": match cmaps.get("mol") {
+            Some(ColorMap::Cat { colors, .. }) if multi_mol => json!(colors.iter().collect::<BTreeMap<_, _>>()),
+            _ => Value::Null,
+        },
+        "marks": {"scale": 2.6, "floor": 4.0},
+        "catColors": if multi_mol {
+            let mut m = Map::new();
+            for key in ["stype", "ssub", "ds"] {
+                if let Some(ColorMap::Cat { colors, .. }) = cmaps.get(key) {
+                    m.insert(key.into(), json!(colors.iter().collect::<BTreeMap<_, _>>()));
+                }
+            }
+            Value::Object(m)
+        } else {
+            Value::Null
+        },
+        "siteObsShown": MAX_SITE_OBS,
+        "redu": input.redu_note,
         "fixedOrder": {
             "tclass": shifts::CLASSES.iter().map(|c| c.1).collect::<Vec<_>>(),
             "share": SHARE_BINS.iter().map(|c| c.0).collect::<Vec<_>>(),
@@ -1827,7 +1916,7 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
     let side_on = analog || multi_mol;
     let bg_has_ds = !bg.rows.is_empty() && bg.rows.iter().any(|s| s.dataset.is_some());
     let hint = if multi_mol {
-        format!("Showing every molecule on one map, sized by how many were matched at each site. Pick molecules to give each its own map (up to {max_maps}).")
+        "Showing every molecule on one map, sized by how many were matched at each site. Pick molecules to give each its own map.".to_string()
     } else {
         "Showing the parent and all analogues together. Pick deltas to give each its own map.".to_string()
     };
@@ -1912,13 +2001,13 @@ mod tests {
         let background = Table { columns: vec!["mri".into()], rows: vec![] };
         let structures = IndexMap::new();
         let molecules = vec!["caffeine".to_string(), "theobromine".to_string()];
-        let doc = build(&assets, &MapInput { hits: &hits, background: &background, compound_name: "All molecules", max_molecule_maps: 5, structures: &structures, molecules: &molecules });
+        let doc = build(&assets, &MapInput { hits: &hits, background: &background, compound_name: "All molecules", redu_note: "", structures: &structures, molecules: &molecules });
         assert!(doc.contains("data-mol=\"caffeine\""), "the molecule with sites gets its own map");
         assert!(doc.contains("class=\"side-none\"") && doc.contains(">theobromine</span><span class=\"side-count\">no sites"));
         assert!(doc.contains("All molecules (1 of 2 with sites)"));
         assert!(doc.contains("\"multiMol\": true"));
         // without the list, as before: one molecule with sites is a map of one
-        let doc = build(&assets, &MapInput { hits: &hits, background: &background, compound_name: "All molecules", max_molecule_maps: 5, structures: &structures, molecules: &[] });
+        let doc = build(&assets, &MapInput { hits: &hits, background: &background, compound_name: "All molecules", redu_note: "", structures: &structures, molecules: &[] });
         assert!(!doc.contains("class=\"side-none\"") && doc.contains("\"multiMol\": false"));
     }
 
@@ -1945,7 +2034,7 @@ mod tests {
         };
         let background = Table { columns: vec!["mri".into()], rows: vec![] };
         let structures = IndexMap::new();
-        let doc = build(&assets, &MapInput { hits: &hits, background: &background, compound_name: "All molecules", max_molecule_maps: 5, structures: &structures, molecules: &[] });
+        let doc = build(&assets, &MapInput { hits: &hits, background: &background, compound_name: "All molecules", redu_note: "", structures: &structures, molecules: &[] });
         let cfg: Value = serde_json::from_str(regex::Regex::new(r"var CFG = (\{.*?\});\n").unwrap().captures(&doc).unwrap()[1].trim()).unwrap();
         assert_eq!(cfg["thr"]["score"], "Cosine");
         assert_eq!((cfg["thr"]["sMin"].as_f64(), cfg["thr"]["sMax"].as_f64()), (Some(0.72), Some(0.91)));
@@ -1964,8 +2053,58 @@ mod tests {
             assert!(b0 <= m0 && m1 <= b1, "inside its site and material");
             seen += 1;
         }
-        // combined map: 3 sites-and-materials; caffeine's map 2, theobromine's 2
-        assert_eq!(seen, 7);
+        // the combined map: 3 sites-and-materials (each molecule's own map is drawn
+        // by the page from these, see the next test)
+        assert_eq!(seen, 3);
+    }
+
+    #[test]
+    fn the_page_gets_what_it_needs_to_draw_each_molecules_map() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("external/GeoMASST/geomasst");
+        if !dir.join("assets/map_template.html").exists() {
+            return; // GeoMASST is not checked out
+        }
+        let assets = Assets::load(&dir).unwrap();
+        let cols = ["USI", "mri", "Cosine", "query_name", "LatitudeandLongitude", "ENVOEnvironmentMaterial", "ATTRIBUTE_DatasetAccession"];
+        let row = |u: &str, f: &str, cos: f64, mol: &str, ll: &str, ds: &str| vec![json!(u), json!(f), json!(cos), json!(mol), json!(ll), json!("river water"), json!(ds)];
+        // one site: caffeine in files a and b, theobromine in file b (the same file) and c;
+        // seven molecules elsewhere, more than the side list ever capped
+        let mut rows = vec![
+            row("mzspec:MSV1:a.mzML:scan:1", "mzspec:MSV1:a.mzML", 0.91, "caffeine", "48.2|16.4", "MSV1"),
+            row("mzspec:MSV1:b.mzML:scan:7", "mzspec:MSV1:b.mzML", 0.8, "caffeine", "48.2|16.4", "MSV1"),
+            row("mzspec:MSV1:b.mzML:scan:9", "mzspec:MSV1:b.mzML", 0.85, "theobromine", "48.2|16.4", "MSV9"),
+            row("mzspec:MSV1:c.mzML:scan:2", "mzspec:MSV1:c.mzML", 0.75, "theobromine", "48.2|16.4", "MSV9"),
+        ];
+        for i in 0..7 {
+            rows.push(row(&format!("mzspec:MSV3:m{i}.mzML:scan:1"), &format!("mzspec:MSV3:m{i}.mzML"), 0.9, &format!("molecule{i}"), "10.0|10.0", "MSV3"));
+        }
+        let hits = Table { columns: cols.iter().map(|c| c.to_string()).collect(), rows };
+        // the site's samples without a match
+        let background = Table {
+            columns: vec!["mri".into(), "LatitudeandLongitude".into(), "ENVOEnvironmentMaterial".into()],
+            rows: (0..5).map(|i| vec![json!(format!("mzspec:MSV1:x{i}.mzML")), json!("48.2|16.4"), json!("river water")]).collect(),
+        };
+        let structures = IndexMap::new();
+        let doc = build(&assets, &MapInput { hits: &hits, background: &background, compound_name: "All molecules", redu_note: "as of 2026-11-26", structures: &structures, molecules: &[] });
+        // every molecule in the side list, none drawn by the server
+        assert_eq!(doc.matches("class=\"side-item\" data-mol=").count(), 9);
+        assert!(!regex::Regex::new(r#"<div class="facet" data-facet="\d+" data-kind="mol""#).unwrap().is_match(&doc));
+        let cfg: Value = serde_json::from_str(regex::Regex::new(r"var CFG = (\{.*?\});\n").unwrap().captures(&doc).unwrap()[1].trim()).unwrap();
+        assert_eq!(cfg["molCards"], true);
+        assert_eq!(cfg["matchMols"].as_array().unwrap().len(), 9);
+        assert_eq!(cfg["redu"], "as of 2026-11-26");
+        assert!(cfg["molColors"]["caffeine"].as_str().unwrap().starts_with('#'));
+        // the shared site: every file there once (a, b, c matched; 5 without a match)
+        let site = regex::Regex::new(r#"<circle class="pt hit"[^>]*data-lat="48\.20000"[^>]*>"#).unwrap().find(&doc).unwrap().as_str().to_string();
+        assert!(site.contains("data-nhere=\"8\""), "{site}");
+        assert!(site.contains("data-nsite=\"9\""), "the combined map counts a file per molecule, as before");
+        // each molecule's own count, links and datasets there
+        let obs = regex::Regex::new(r#"data-obs="([^"]*)""#).unwrap().captures(&site).unwrap()[1].replace("&quot;", "\"").replace("&amp;", "&");
+        let obs: Vec<Value> = serde_json::from_str(&obs).unwrap();
+        let of = |m: &str| obs.iter().find(|o| o["m"] == m).unwrap().clone();
+        assert_eq!((of("caffeine")["n"].as_i64(), of("theobromine")["n"].as_i64()), (Some(2), Some(2)));
+        assert_eq!(of("theobromine")["ds"], "MSV9");
+        assert_eq!(of("caffeine")["dm"], "MSV1");
     }
 
     #[test]

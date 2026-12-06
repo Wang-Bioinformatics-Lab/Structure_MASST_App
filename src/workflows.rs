@@ -1115,12 +1115,49 @@ pub struct StoredMatches {
     /// molecule name -> the search it came from ("<search>:<name in that search>")
     #[serde(default)]
     pub origins: IndexMap<String, String>,
+    /// Molecules whose matches are this session's StructureMASST results (origin
+    /// "structuremasst:<name>"): on disk they are not copied but taken from the
+    /// session when read (`with_session_results`), so they also follow rows
+    /// removed there since.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from_session: Vec<String>,
+}
+
+const FROM_SESSION: &str = "structuremasst:";
+
+impl StoredMatches {
+    /// The matches of the molecules kept in the session (`from_session`), from the
+    /// session's results as they are now. A molecule the session no longer has is
+    /// left out.
+    pub fn with_session_results(mut self, session_results: Option<&IndexMap<String, Table>>) -> StoredMatches {
+        if self.from_session.is_empty() {
+            return self;
+        }
+        for name in std::mem::take(&mut self.from_session) {
+            let source = self.origins.get(&name).and_then(|o| o.strip_prefix(FROM_SESSION)).map(String::from);
+            match source.and_then(|s| session_results.and_then(|r| r.get(&s)).map(|t| (s, t))) {
+                Some((s, t)) => {
+                    let mut t = t.clone();
+                    if s != name {
+                        let n = t.len();
+                        t.set_column("query_name", vec![json!(name); n]);
+                    }
+                    self.results.insert(name, t);
+                }
+                None => {
+                    self.results.shift_remove(&name);
+                    self.origins.shift_remove(&name);
+                }
+            }
+        }
+        self
+    }
 }
 
 /// A page's molecules after a run: these replace what it showed.
 pub fn new_matches(query_table: Table, results: IndexMap<String, Table>, origin: &str) -> StoredMatches {
     let origins = results.keys().map(|n| (n.clone(), format!("{origin}:{n}"))).collect();
-    StoredMatches { key: String::new(), query_table, results, origins }
+    StoredMatches { key: String::new(), query_table, results, origins, from_session: Vec::new() }
 }
 
 /// "Add to existing": the new molecules join the current ones as molecules of their
@@ -1180,20 +1217,72 @@ fn name_typed_search(input: &SearchInput, query_table: &mut Table, results: &mut
     results.insert(typed, t);
 }
 
+/// The names of a matches file's molecules, kept next to it (`matches.names.json`
+/// for `matches.json`) so a page can list them without reading the matches.
+fn names_path(path: &Path) -> PathBuf {
+    path.with_extension("names.json")
+}
+
 /// Names of the molecules a page currently shows, from its stored matches.
 pub fn current_molecules(path: &Path) -> Vec<String> {
+    if let Some(names) = std::fs::read(names_path(path)).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+        return names;
+    }
     read_matches(path).map(|m| m.results.keys().cloned().collect()).unwrap_or_default()
 }
 
+/// Stored matches as written: the molecules kept in the session (`from_session`)
+/// have no table yet, see `StoredMatches::with_session_results`.
 pub fn read_matches(path: &Path) -> Option<StoredMatches> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    crate::store::read_json(path)
 }
 
+/// Stored matches with the tables of the molecules the session keeps, taken from
+/// the session's results as they are now (only those tables are copied).
+pub async fn resolve_matches(session: &SessionRef, m: StoredMatches) -> StoredMatches {
+    if m.from_session.is_empty() {
+        return m;
+    }
+    let wanted: HashSet<&str> = m.from_session.iter().filter_map(|n| m.origins.get(n)).filter_map(|o| o.strip_prefix(FROM_SESSION)).collect();
+    let tables: IndexMap<String, Table> = {
+        let s = session.lock().await;
+        s.data
+            .raw_results
+            .as_ref()
+            .map(|r| r.iter().filter(|(k, _)| wanted.contains(k.as_str())).map(|(k, t)| (k.clone(), t.clone())).collect())
+            .unwrap_or_default()
+    };
+    m.with_session_results(Some(&tables))
+}
+
+/// Store matches compressed (`<path>.zst`, src/store.rs), with the names of their
+/// molecules next to them. Molecules that came from this session's StructureMASST
+/// results are not copied: the session keeps them.
 pub fn write_matches(path: &Path, m: &StoredMatches) -> Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(m)?)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    #[derive(Serialize)]
+    struct OnDisk<'a> {
+        key: &'a str,
+        query_table: &'a Table,
+        results: IndexMap<&'a str, &'a Table>,
+        origins: &'a IndexMap<String, String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        from_session: Vec<&'a str>,
+    }
+    let empty = Table::default();
+    let mut from_session: Vec<&str> = m.from_session.iter().map(String::as_str).collect();
+    let results = m
+        .results
+        .iter()
+        .map(|(name, t)| {
+            let kept = m.origins.get(name).is_some_and(|o| o.starts_with(FROM_SESSION));
+            if kept && !from_session.contains(&name.as_str()) {
+                from_session.push(name);
+            }
+            (name.as_str(), if kept { &empty } else { t })
+        })
+        .collect();
+    crate::store::write_json(path, &OnDisk { key: &m.key, query_table: &m.query_table, results, origins: &m.origins, from_session })?;
+    crate::store::write_plain(&names_path(path), &m.results.keys().collect::<Vec<_>>())
 }
 
 fn search_key(input: &SearchInput, raw: &RawSearchParams, upload: Option<&Upload>) -> String {
@@ -1852,8 +1941,16 @@ pub async fn lifemasst_run(app: Arc<AppState>, session: SessionRef, ctx: JobCtx,
     }
     // the input files from the matches, at the thresholds chosen (input prepared
     // before matches were stored is used as it is)
+    let level = if tree.key.starts_with("trees/OTL_prepared/") { "NCBIFamily" } else { "NCBISpecies" };
+    let mut sampling = None;
     if let Some(m) = read_matches(&store) {
+        let m = resolve_matches(&session, m).await;
         let results = filter_all(&m.results, Strictness { min_score: p.min_score, min_peaks: p.min_peaks });
+        // how much of each organism ReDU holds, and how much of it each molecule was found in
+        match app.files_per_taxon(level).await {
+            Ok(files) => sampling = Some(crate::lifemasst::Sampling::new(level, (*files).clone(), &results)),
+            Err(e) => ctx.log(format!("ReDU's files per organism are not known here: {e:#}")),
+        }
         if results.values().all(|t| t.is_empty()) {
             bail!("No matches are left at these thresholds.");
         }
@@ -1867,7 +1964,6 @@ pub async fn lifemasst_run(app: Arc<AppState>, session: SessionRef, ctx: JobCtx,
     crate::lifemasst::dedup_molecules(&in_path, &unique)?;
 
     let abs = |p: PathBuf| std::path::absolute(&p).unwrap_or(p);
-    let level = if tree.key.starts_with("trees/OTL_prepared/") { "NCBIFamily" } else { "NCBISpecies" };
     let data_dir = app.cfg.root.join("external/LifeMASST/data");
     for f in [unique.clone(), out_path.clone(), data_dir.join(format!("{}.nwk", tree.key)), data_dir.join(format!("{}.tsv", tree.key))] {
         if !f.exists() {
@@ -1877,50 +1973,61 @@ pub async fn lifemasst_run(app: Arc<AppState>, session: SessionRef, ctx: JobCtx,
     // the Wikidata organisms and the merge onto the tree's taxa (src/lifemasst)
     let data = app.life_data().await?;
     crate::lifemasst::wikidata_and_merge(&app, &ctx, &data, &dir, tree.key, tree.match_id, tree.id_prefix, level).await?;
-    // the tree viewer and the map of plant distributions (Python, in the worker's
-    // processes, which have their libraries loaded already)
+    // the tree viewer (src/lifemasst/tree_viewer.rs)
     let cwd = abs(dir.clone());
     ctx.progress("Running LifeMASST: Tree viewer…");
     ctx.log("\n== Tree viewer");
     let t = std::time::Instant::now();
-    let mut argv: Vec<String> = vec!["--metadata".into(), "merged_metadata.tsv".into(), "--tree".into()];
-    argv.push(abs(data_dir.join(format!("{}.nwk", tree.key))).to_string_lossy().into());
-    argv.extend(["--molecules".into(), abs(unique.clone()).to_string_lossy().into(), "--output".into(), "tree_heatmap.html".into()]);
-    if !p.min_specificity.is_empty() {
-        argv.extend(["--min-specificity".into(), p.min_specificity.clone()]);
-    }
-    if dir.join("tree_strictness.json").exists() {
-        argv.extend(["--strictness".into(), "tree_strictness.json".into()]);
-    }
-    app.worker
-        .call("tree_heatmap", json!({"argv": argv, "cwd": cwd}))
-        .await
-        .map_err(|e| anyhow!("The tree viewer failed: {e:#}"))?;
+    let strictness = cwd.join("tree_strictness.json");
+    let view = crate::lifemasst::tree_viewer::Inputs {
+        metadata: cwd.join("merged_metadata.tsv"),
+        tree: abs(data_dir.join(format!("{}.nwk", tree.key))),
+        molecules: Some(abs(unique.clone())),
+        min_specificity: p.min_specificity.clone(),
+        strictness: strictness.exists().then_some(strictness),
+        output: cwd.join("tree_heatmap.html"),
+        sampling,
+        data_note: crate::lifemasst::data_note(&data_dir),
+    };
+    let summary = crate::lifemasst::tree_viewer::build(&app, view).await.map_err(|e| anyhow!("The tree viewer failed: {e:#}"))?;
+    ctx.log(summary);
     ctx.log(format!("== Tree viewer: done in {:.1}s", t.elapsed().as_secs_f64()));
-    let distribution = data_dir.join("organism_metadata/wcvp_distribution_with_ncbi_opentree.tsv");
-    let regions = data_dir.join("organism_metadata/wgsrpd_level3_used.geojson");
-    if distribution.exists() && regions.exists() {
-        ctx.progress("Running LifeMASST: Map of plant distributions…");
-        ctx.log("\n== Map of plant distributions");
-        let t = std::time::Instant::now();
-        let argv = json!([
-            "--organism-table", "merged_metadata.tsv",
-            "--distribution-table", abs(distribution),
-            "--wgsrpd-l3", abs(regions),
-            "--ncbi-level", "NCBIOrder", "--remove-introduced"
-        ]);
-        match app.worker.call("plant_map", json!({"argv": argv, "cwd": cwd})).await {
-            Ok(_) => ctx.log(format!("== Map of plant distributions: done in {:.1}s", t.elapsed().as_secs_f64())),
-            Err(e) => {
-                ctx.log(format!("map of plant distributions: {e:#}"));
-                ctx.warn("The map of plant distributions could not be made; the tree is complete. See the log.");
-            }
-        }
-    } else {
-        ctx.warn("No map of plant distributions: its reference data is not prepared (python bin/dependency_prep.py lifemasst).");
+    // the maps of plant distributions are made only when switched on (LIFEMASST_PLANT_MAPS=1)
+    if app.cfg.plant_maps {
+        plant_maps(&ctx, &data_dir, &cwd).await;
     }
     ctx.log("\nLifeMASST completed.");
     Ok(json!({"message": "LifeMASST completed.", "current": current_molecules(&store)}))
+}
+
+/// LifeMASST's maps of plant distributions (src/lifemasst/plant_map.rs), one per
+/// molecule; a failure leaves the tree complete.
+async fn plant_maps(ctx: &JobCtx, data_dir: &Path, cwd: &Path) {
+    let abs = |p: PathBuf| std::path::absolute(&p).unwrap_or(p);
+    let distribution = data_dir.join("organism_metadata/wcvp_distribution_with_ncbi_opentree.tsv");
+    let regions = data_dir.join("organism_metadata/wgsrpd_level3_used.geojson");
+    if !distribution.exists() || !regions.exists() {
+        ctx.warn("No map of plant distributions: its reference data is not prepared (python bin/dependency_prep.py lifemasst).");
+        return;
+    }
+    ctx.progress("Running LifeMASST: Map of plant distributions…");
+    ctx.log("\n== Map of plant distributions");
+    let t = std::time::Instant::now();
+    let map = crate::lifemasst::plant_map::Inputs {
+        organisms: cwd.join("merged_metadata.tsv"),
+        distribution: abs(distribution),
+        regions: abs(regions),
+        level: "NCBIOrder".into(),
+        remove_introduced: true,
+        out_dir: cwd.to_path_buf(),
+    };
+    match tokio::task::spawn_blocking(move || crate::lifemasst::plant_map::build(&map)).await.map_err(anyhow::Error::from).and_then(|r| r) {
+        Ok(pages) => ctx.log(format!("{} map{}\n== Map of plant distributions: done in {:.1}s", pages.len(), if pages.len() == 1 { "" } else { "s" }, t.elapsed().as_secs_f64())),
+        Err(e) => {
+            ctx.log(format!("map of plant distributions: {e:#}"));
+            ctx.warn("The map of plant distributions could not be made; the tree is complete. See the log.");
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -1928,11 +2035,34 @@ pub struct LifeStatus {
     pub has_results: bool,
     pub prepared_from_structuremasst: bool,
     pub tree_heatmap: bool,
-    pub metadata: Option<Table>,
+    /// rows of merged_metadata.tsv (the table itself comes with `lifemasst_metadata`)
+    pub metadata_rows: Option<usize>,
     /// wikidata_matches.tsv: the Wikidata compounds, organisms and references matched
     pub wikidata_matches: bool,
     /// the molecules LifeMASST has now (what "Add to existing" adds to)
     pub current: Vec<String>,
+}
+
+/// The organisms of merged_metadata.tsv with a MASST match or a Wikidata report
+/// (most tips of a big tree have neither), and how many rows the file has.
+pub fn lifemasst_metadata(dir: &Path) -> Option<(Table, usize)> {
+    let t = read_tsv(&dir.join("merged_metadata.tsv"))?;
+    let total = t.len();
+    let cols: Vec<usize> = t
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.starts_with("masstCosine_") || c.starts_with("masstFlexibleMatch_") || c.starts_with("wd_"))
+        .map(|(i, _)| i)
+        .collect();
+    let rows = t.rows.into_iter().filter(|r| cols.iter().any(|&c| !r[c].is_null())).collect();
+    Some((Table { columns: t.columns, rows }, total))
+}
+
+/// Rows of a tab-separated file (its header not counted).
+pub fn count_rows(path: &Path) -> Option<usize> {
+    let mut rdr = csv::ReaderBuilder::new().delimiter(b'\t').flexible(true).from_path(path).ok()?;
+    Some(rdr.records().count())
 }
 
 pub fn read_tsv(path: &Path) -> Option<Table> {
@@ -1958,8 +2088,6 @@ pub struct GeoParams {
     pub source: String,
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default = "default_max_maps")]
-    pub max_maps: i64,
     #[serde(default)]
     pub search: Option<ShortcutSearch>,
     /// stricter thresholds than the search's, set with the sliders
@@ -1974,10 +2102,6 @@ pub struct GeoParams {
 
 /// What GeoMASST maps now (StoredMatches), in the session folder.
 pub const GEO_MATCHES: &str = "geomasst_matches.json";
-
-fn default_max_maps() -> i64 {
-    5
-}
 
 fn concat_results(results: &IndexMap<String, Table>) -> (Table, usize) {
     let mut frames = Vec::new();
@@ -2020,7 +2144,6 @@ fn structures_for_results(query_table: Option<&Table>, query_by_name: &IndexMap<
 }
 
 pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: GeoParams, upload: Option<Upload>) -> Result<Value> {
-    let max_maps = p.max_maps.clamp(1, 20);
     ensure_ready(&app, &ctx, "geomasst", false).await?;
     let session_dir = session.lock().await.dir.clone();
     // the molecules to add: a search from this page, or this session's results
@@ -2049,7 +2172,7 @@ pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: G
     // with "Add to existing", what was mapped before as well
     let store = session_dir.join(GEO_MATCHES);
     let current = match read_matches(&store) {
-        Some(cur) if p.append => add_matches(cur, &query_table, &results, &origin),
+        Some(cur) if p.append => add_matches(resolve_matches(&session, cur).await, &query_table, &results, &origin),
         _ => new_matches(query_table, results, &origin),
     };
     write_matches(&store, &current)?;
@@ -2089,6 +2212,7 @@ pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: G
     let started = std::time::Instant::now();
     let n_background = background.len();
     let molecules: Vec<String> = results.keys().cloned().collect();
+    let redu_note = format!("as of {}", app.redu_date().await);
     let html = tokio::task::spawn_blocking(move || {
         crate::geomasst::build(
             &assets,
@@ -2096,21 +2220,61 @@ pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: G
                 hits: &table,
                 background: &background,
                 compound_name: &compound_name,
-                max_molecule_maps: max_maps,
+                redu_note: &redu_note,
                 structures: &svgs,
                 molecules: &molecules,
             },
         )
     })
     .await?;
-    tokio::fs::write(&out, html.as_bytes()).await?;
+    let tmp = session_dir.join("geomasst.html.tmp");
+    tokio::fs::write(&tmp, html.as_bytes()).await?;
+    tokio::fs::rename(&tmp, &out).await?;
     tracing::info!("GeoMASST map built in {:.2}s ({n_background} background samples)", started.elapsed().as_secs_f64());
+    let view = json!({"file": "geomasst.html", "caption": caption});
+    crate::store::write_plain(&session_dir.join(GEO_VIEW), &view)?;
     Ok(json!({"file": "geomasst.html", "caption": caption, "current": results.keys().collect::<Vec<_>>()}))
+}
+
+/// The last GeoMASST map of a session and its caption, shown again when the page
+/// is opened.
+pub const GEO_VIEW: &str = "geomasst_view.json";
+
+/// What the GeoMASST page shows when it opens: the session's StructureMASST
+/// results to choose from, the molecules mapped now, and the last map.
+pub fn geomasst_status(dir: &Path, data: &crate::session::SessionData) -> Value {
+    let results: Vec<&String> = data.raw_results.as_ref().map(|r| r.keys().collect()).unwrap_or_default();
+    let view: Option<Value> = std::fs::read(dir.join(GEO_VIEW)).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let view = view.filter(|v| v["file"].as_str().is_some_and(|f| dir.join(f).exists()));
+    json!({
+        "results": results,
+        "current": current_molecules(&dir.join(GEO_MATCHES)),
+        "file": view.as_ref().map(|v| v["file"].clone()),
+        "caption": view.as_ref().map(|v| v["caption"].clone()),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The input of a session's last GeoMASST map, for comparing with the Python
+    /// package's map (GEO_SESSION=<session folder> GEO_DB=<database> GEO_CACHE=<cache
+    /// folder> GEO_OUT=<json>): the matches, and the background from the database.
+    #[test]
+    #[ignore]
+    fn geomasst_input_from_env() {
+        let dir = PathBuf::from(std::env::var("GEO_SESSION").unwrap());
+        let m = read_matches(&dir.join(GEO_MATCHES)).unwrap();
+        let (table, _) = concat_results(&m.results);
+        let db = PathBuf::from(std::env::var("GEO_DB").unwrap());
+        let conn = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let redu = crate::redu::load(&conn, &db, &PathBuf::from(std::env::var("GEO_CACHE").unwrap())).unwrap();
+        let hit_files: HashSet<String> = table.column_values("mri").iter().filter(|v| !v.is_null()).map(value_to_string).collect();
+        let background = redu.background_table(&hit_files);
+        let out = json!({"table": table, "background": background, "compound_name": ALL_MOLECULES, "max_molecule_maps": 20, "structures": {}});
+        std::fs::write(std::env::var("GEO_OUT").unwrap(), serde_json::to_vec(&out).unwrap()).unwrap();
+    }
 
     fn t(cols: &[&str], rows: Vec<Vec<Value>>) -> Table {
         Table { columns: cols.iter().map(|s| s.to_string()).collect(), rows }
@@ -2235,6 +2399,39 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
         let m = StoredMatches { key: "k".into(), results: IndexMap::from([("x".to_string(), Table::default())]), ..Default::default() };
         write_matches(&dir.join(MATCHES), &m).unwrap();
         assert_eq!(read_matches(&dir.join(MATCHES)).unwrap().key, "k");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn matches_from_the_session_are_kept_there_not_copied() {
+        let qt = t(&["name", "query"], vec![vec![json!("caffeine"), json!("C")], vec![json!("nicotine"), json!("N")]]);
+        let m = |n: &str, u: &str| t(&["USI", "Cosine", "query_name"], vec![vec![json!(u), json!(0.9), json!(n)]]);
+        // caffeine from the session's results, nicotine from a search on the page
+        let first = new_matches(t(&["name", "query"], vec![vec![json!("caffeine"), json!("C")]]), IndexMap::from([("caffeine".to_string(), m("caffeine", "a"))]), "structuremasst");
+        let both = add_matches(first, &qt.take_rows(&[1]), &IndexMap::from([("nicotine".to_string(), m("nicotine", "b"))]), "s1");
+        let dir = std::env::temp_dir().join(format!("sm_refs_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(MATCHES);
+        write_matches(&path, &both).unwrap();
+        assert!(!path.exists() && dir.join("matches.json.zst").exists(), "stored compressed");
+        assert_eq!(current_molecules(&path), ["caffeine", "nicotine"], "names without reading the matches");
+        let stored = read_matches(&path).unwrap();
+        assert_eq!(stored.from_session, ["caffeine"]);
+        assert!(stored.results["caffeine"].is_empty(), "not copied");
+        assert_eq!(stored.results["nicotine"].len(), 1);
+        // read back with the session's results as they are now: two rows by then
+        let session = IndexMap::from([("caffeine".to_string(), t(&["USI", "Cosine", "query_name"], vec![vec![json!("a"), json!(0.9), json!("caffeine")], vec![json!("c"), json!(0.8), json!("caffeine")]]))]);
+        let back = read_matches(&path).unwrap().with_session_results(Some(&session));
+        assert_eq!(back.results["caffeine"].len(), 2);
+        assert_eq!(back.results.keys().collect::<Vec<_>>(), ["caffeine", "nicotine"]);
+        // a molecule the session no longer has is left out
+        let gone = read_matches(&path).unwrap().with_session_results(Some(&IndexMap::new()));
+        assert_eq!(gone.results.keys().collect::<Vec<_>>(), ["nicotine"]);
+        // a file from before: plain JSON, still read
+        std::fs::remove_file(dir.join("matches.json.zst")).unwrap();
+        std::fs::remove_file(dir.join("matches.names.json")).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&both).unwrap()).unwrap();
+        assert_eq!(current_molecules(&path), ["caffeine", "nicotine"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

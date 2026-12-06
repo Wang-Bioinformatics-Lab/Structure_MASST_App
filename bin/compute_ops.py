@@ -298,33 +298,29 @@ def op_geomasst_background(args):
     return _df_to_table(load_environmental_context(None))
 
 
-def _run_script(path, argv, cwd):
-    """Run a script's __main__ in this (preloaded) process: no interpreter start,
-    no re-import of pandas, SciPy, geopandas... - the libraries are already here."""
-    import runpy
-    old_argv, old_cwd = sys.argv, os.getcwd()
-    try:
-        os.chdir(cwd)
-        sys.argv = [str(path)] + [str(a) for a in argv]
+def op_mol_pngs(args):
+    """RDKit drawings as base64 PNG ([{smiles, w, h}] -> [base64 or None]), drawn
+    as LifeMASST's tree viewer shows them (the server builds the viewer itself,
+    src/lifemasst/tree_viewer.rs; bin/make_tree_heatmap.py draws them the same way)."""
+    from rdkit import Chem, RDLogger
+    from rdkit.Chem import Draw
+    RDLogger.DisableLog("rdApp.*")
+    out = []
+    for item in args.get("items") or []:
+        smiles = item.get("smiles")
+        mol = Chem.MolFromSmiles(smiles) if smiles else None
+        if mol is None:
+            out.append(None)
+            continue
         try:
-            runpy.run_path(str(path), run_name="__main__")
-        except SystemExit as e:
-            if e.code not in (None, 0):
-                raise RuntimeError(str(e.code)) from None
-    finally:
-        sys.argv = old_argv
-        os.chdir(old_cwd)
-    return True
-
-
-def op_tree_heatmap(args):
-    """LifeMASST's tree viewer (bin/make_tree_heatmap.py) for a run folder."""
-    return _run_script(os.path.join(ROOT, "bin", "make_tree_heatmap.py"), args["argv"], args["cwd"])
-
-
-def op_plant_map(args):
-    """LifeMASST's map of plant distributions (make_map_integration.py) for a run folder."""
-    return _run_script(os.path.join(ROOT, "external", "LifeMASST", "code", "make_map_integration.py"), args["argv"], args["cwd"])
+            img = Draw.MolToImage(mol, size=(int(item["w"]), int(item["h"])))
+            buf = io.BytesIO()
+            img.save(buf, "PNG")
+            out.append(base64.b64encode(buf.getvalue()).decode())
+        except Exception as e:
+            print(f"Could not draw {smiles}: {e}", flush=True)
+            out.append(None)
+    return out
 
 
 def op_exact_keys(args):
@@ -420,8 +416,7 @@ HEAVY_OPS = {
     "dedup_molecules": op_dedup_molecules,
     "geomasst_background": op_geomasst_background,
     "substructure_hits": op_substructure_hits,
-    "tree_heatmap": op_tree_heatmap,
-    "plant_map": op_plant_map,
+    "mol_pngs": op_mol_pngs,
 }
 
 
