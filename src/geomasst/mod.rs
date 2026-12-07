@@ -1336,13 +1336,37 @@ pub struct MapInput<'a> {
     pub molecules: &'a [String],
 }
 
+const SCORE_COLUMNS: [&str; 3] = ["Cosine", "Entropy", "Reverse Cosine"];
+
 /// The score column under the name GeoMASST knows (`Cosine`), and collection
 /// date ranges ("2020-09-18/2020-09-22") by their start, as the worker op did.
+///
+/// Molecules added to a map one search at a time can come with different
+/// columns: a search with another score has no `Cosine`, one without
+/// modifications no `Unit Delta Mass` while one with them has it. Those rows get
+/// theirs here - the score they have, and the mass shift of an exact match (its
+/// own `Delta Mass` rounded, or 0) - or the map would drop them: all of such a
+/// molecule's matches, as rows with no mass shift.
 fn prepared_table(t: &Table) -> Table {
     let mut t = t.clone();
-    if !t.has("Cosine") {
-        if let Some(c) = ["Entropy", "Reverse Cosine"].iter().find_map(|c| t.col(c)) {
-            t.columns[c] = "Cosine".into();
+    let scores: Vec<usize> = SCORE_COLUMNS.iter().filter_map(|c| t.col(c)).collect();
+    if let Some((&keep, others)) = scores.split_first() {
+        for r in t.rows.iter_mut() {
+            if r[keep].is_null() {
+                if let Some(v) = others.iter().map(|&o| &r[o]).find(|v| !v.is_null()).cloned() {
+                    r[keep] = v;
+                }
+            }
+        }
+        t.columns[keep] = "Cosine".into();
+    }
+    if let Some(unit) = t.col("Unit Delta Mass") {
+        let delta = t.col("Delta Mass");
+        for r in t.rows.iter_mut() {
+            if to_numeric(&r[unit]).is_none() {
+                let d = delta.and_then(|c| to_numeric(&r[c])).map(|d| d.round_ties_even() as i64).unwrap_or(0);
+                r[unit] = json!(d);
+            }
         }
     }
     if let Some(c) = t.col("SampleCollectionDateandTime") {
@@ -1812,7 +1836,13 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
         .map(|(k, lab, _, _)| format!("<option value=\"{k}\"{}>{lab}</option>", if *k == default_color { " selected" } else { "" }))
         .collect();
     let thr = {
-        let score_name = ["Cosine", "Entropy", "Reverse Cosine"].into_iter().find(|c| input.hits.has(c));
+        // molecules searched with different scores share the slider: "score"
+        let present: Vec<&str> = SCORE_COLUMNS.into_iter().filter(|c| input.hits.has(c)).collect();
+        let score_name = match present.as_slice() {
+            [] => None,
+            [one] => Some(*one),
+            _ => Some("score"),
+        };
         let scores: Vec<f64> = tidy.rows.iter().filter_map(|o| o.cosine).filter(|f| f.is_finite()).collect();
         let peaks: Vec<f64> = tidy.rows.iter().filter_map(|o| o.peaks).filter(|f| f.is_finite()).collect();
         match score_name {
@@ -2009,6 +2039,54 @@ mod tests {
         // without the list, as before: one molecule with sites is a map of one
         let doc = build(&assets, &MapInput { hits: &hits, background: &background, compound_name: "All molecules", redu_note: "", structures: &structures, molecules: &[] });
         assert!(!doc.contains("class=\"side-none\"") && doc.contains("\"multiMol\": false"));
+    }
+
+    #[test]
+    fn molecules_added_from_other_kinds_of_search_keep_their_sites() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("external/GeoMASST/geomasst");
+        if !dir.join("assets/map_template.html").exists() {
+            return; // GeoMASST is not checked out
+        }
+        let assets = Assets::load(&dir).unwrap();
+        let table = |cols: &[&str], rows: Vec<Vec<Value>>| Table { columns: cols.iter().map(|c| c.to_string()).collect(), rows };
+        // added to the map one search after another: codeine without modifications
+        // (no mass shift column), theobromine with them, triclosan scored by entropy
+        let plain = table(
+            &["USI", "Cosine", "Matching Peaks", "Delta Mass", "query_name", "LatitudeandLongitude", "ENVOEnvironmentMaterial"],
+            vec![
+                vec![json!("mzspec:MSV1:a.mzML:scan:1"), json!(0.9), json!(8), json!(0.002), json!("codeine"), json!("48.2|16.4"), json!("river water")],
+                vec![json!("mzspec:MSV1:b.mzML:scan:1"), json!(0.8), json!(6), json!(-0.001), json!("codeine"), json!("10.0|10.0"), json!("sea water")],
+            ],
+        );
+        let modified = table(
+            &["USI", "Cosine", "Matching Peaks", "Delta Mass", "Unit Delta Mass", "query_name", "LatitudeandLongitude", "ENVOEnvironmentMaterial"],
+            vec![
+                vec![json!("mzspec:MSV2:c.mzML:scan:1"), json!(0.85), json!(7), json!(0.0), json!(0), json!("theobromine"), json!("47.0|15.0"), json!("soil")],
+                vec![json!("mzspec:MSV2:d.mzML:scan:1"), json!(0.75), json!(5), json!(15.995), json!(16), json!("theobromine"), json!("47.0|15.0"), json!("soil")],
+            ],
+        );
+        let entropy = table(
+            &["USI", "Entropy", "Matching Peaks", "query_name", "LatitudeandLongitude", "ENVOEnvironmentMaterial"],
+            vec![vec![json!("mzspec:MSV3:e.mzML:scan:1"), json!(0.7), json!(5), json!("triclosan"), json!("40.0|-3.7"), json!("wastewater")]],
+        );
+        let hits = Table::concat(&[&plain, &modified, &entropy]);
+        let background = Table { columns: vec!["mri".into()], rows: vec![] };
+        let structures = IndexMap::new();
+        let molecules: Vec<String> = ["codeine", "theobromine", "triclosan"].iter().map(|m| m.to_string()).collect();
+        let doc = build(&assets, &MapInput { hits: &hits, background: &background, compound_name: "All molecules", redu_note: "", structures: &structures, molecules: &molecules });
+        assert!(!doc.contains("class=\"side-none\""), "no molecule is listed without sites");
+        for m in &molecules {
+            assert!(doc.contains(&format!("data-mol=\"{m}\"")), "{m} has its sites");
+        }
+        assert!(doc.contains("All molecules (3)"));
+        // every match is there with its score, under one slider for both kinds of score
+        let data = regex::Regex::new(r#"id="matchData">(\[.*?\])</script>"#).unwrap().captures(&doc).unwrap()[1].to_string();
+        let matches: Vec<Value> = serde_json::from_str(&data).unwrap();
+        assert_eq!(matches.len(), 5);
+        assert!(matches.iter().all(|m| m[0].is_number()), "{matches:?}");
+        let cfg: Value = serde_json::from_str(regex::Regex::new(r"var CFG = (\{.*?\});\n").unwrap().captures(&doc).unwrap()[1].trim()).unwrap();
+        assert_eq!(cfg["thr"]["score"], "score");
+        assert_eq!((cfg["thr"]["sMin"].as_f64(), cfg["thr"]["sMax"].as_f64()), (Some(0.7), Some(0.9)));
     }
 
     #[test]

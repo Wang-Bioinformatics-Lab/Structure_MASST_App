@@ -52,6 +52,10 @@ function renderAppendToggle() {
 
 async function getSpectra() {
   const box = $("library-status");
+  // a name just typed is looked up first: one click searches it
+  $("get-spectra").disabled = true;
+  await input.ready();
+  $("get-spectra").disabled = false;
   if (!input.hasInput()) {
     box.replaceChildren(msg("warning", "Please enter a USI, SMILES/SMARTS, upload a CSV, or select a class label."));
     return;

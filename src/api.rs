@@ -164,10 +164,19 @@ async fn state(Sess(sid, s): Sess) -> ApiResult<Json<Value>> {
     })))
 }
 
-/// ClassyFire class labels for the "Class Label" dropdown (loaded once).
+/// ClassyFire class labels for the "Class Label" dropdown (loaded once), with the
+/// number of molecules a search for each finds (when the database is on this
+/// server; the remote API does not tell).
 async fn classes(State(app): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
     let labels = app.classes().await?;
-    Ok(Json(json!({"classes": labels})))
+    let counts = match &app.db {
+        Some(_) => {
+            let ix = app.lib_index().await?;
+            (ix.class_labels.len() == labels.len()).then(|| ix.class_counts.clone())
+        }
+        None => None,
+    };
+    Ok(Json(json!({"classes": labels, "counts": counts})))
 }
 
 // ---------------------------------------------------------------------------

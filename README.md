@@ -40,7 +40,9 @@ search of every user:
   dictionary of its values and a one- or two-byte code per row);
 - an index of the library table by InChIKey block and ClassyFire class (about
   60 MB): an exact or class search reads only its own rows instead of the whole
-  1.5-million-row table (0.2 s instead of several seconds);
+  1.5-million-row table (0.2 s instead of several seconds). It also counts the
+  molecules a search for each class finds (at any of the four levels, with the
+  spectra the search keeps), which the class list shows in grey and is sorted by;
 - LifeMASST's reference tables and local Wikidata copy, GeoMASST's template and
   map layers (cut once into the pieces maps ask for, see below).
 
@@ -195,8 +197,9 @@ python bin/dependency_prep.py lifemasst
 python bin/dependency_prep.py geomasst
 ```
 
-Both pages also carry a "reference data" panel showing the same thing, with a
-button to build it without starting a search.
+The LifeMASST page also has a "reference data" panel below its results, showing
+the same thing, with a button to build it without starting a search. GeoMASST,
+which downloads nothing, has no such panel.
 
 Two environment variables matter for a local (non-docker) checkout:
 
@@ -443,7 +446,13 @@ search controls directly — name, SMILES/SMARTS, class label or USI, a batch CS
 and the same advanced options — and run the same search behind them. Those
 controls live in `static/search.js` (keyed by a page prefix) and the search
 behind them in `src/workflows.rs`, so all three pages share one implementation
-instead of each growing its own subset of the options.
+instead of each growing its own subset of the options. The library search type
+is offered only where the input leaves a choice: a SMARTS pattern is always
+searched as a substructure, and a class label or a USI has no structure to
+compare (the class search takes every library molecule in the class), so for
+those the search is stated instead. The fixed formula and the allowed element
+difference show only for substructure searches, the one kind that applies them,
+and only then are they sent.
 
 The map and the tree carry sliders of their own for the minimum score (Cosine,
 Entropy or Reverse Cosine) and the minimum number of matching peaks, to see how
@@ -464,7 +473,9 @@ search's own thresholds are the lowest settings.
   and the tree viewer paints the finest level left, under "Filter rows".
 
 A search started on these pages is stored in the session and reused while its
-input and settings stay the same.
+input and settings stay the same. A name typed and not yet looked up is looked
+up on PubChem when Run is clicked, and its first suggestion searched, in the
+same click (also for "Get Available Spectra").
 
 Once a page shows molecules, "Add to existing" next to its Run button adds the
 next search's molecules to them instead of replacing them, each as a molecule of
@@ -473,7 +484,11 @@ typed into the name field (otherwise Input_query), and a name another search
 already uses gets a number (Input_query_2). Repeating a search - the sliders do -
 only refreshes its own molecules. What a page shows is kept in the session folder
 (`geomasst_matches.json`, `lifemasst/matches.json`); the last search run from it
-separately (`geomasst_search.json`, `lifemasst/search.json`).
+separately (`geomasst_search.json`, `lifemasst/search.json`). Molecules added
+from different kinds of search share the map as they are: one searched without
+modifications counts as exact matches (mass shift 0) beside an analogue
+search's molecule, and with different scores (Cosine, Entropy, Reverse Cosine)
+the map's slider reads "min. score" and applies to each match's own score.
 
 An analogue search (modification search on) gets a bar of switches on the GeoMASST
 map, to try out ways of reading one before we settle on some: names for the mass

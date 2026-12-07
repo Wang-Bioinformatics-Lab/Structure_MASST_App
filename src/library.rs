@@ -12,7 +12,7 @@
 use anyhow::{bail, Context, Result};
 use rusqlite::types::ValueRef;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use crate::db::Db;
 use crate::pyfmt;
 use crate::table::Table;
 
-const MAGIC: &[u8; 8] = b"SMLIBX01";
+const MAGIC: &[u8; 8] = b"SMLIBX02";
 const CLASS_COLS: [&str; 4] = ["classyfire_superclass", "classyfire_class", "classyfire_subclass", "classyfire_direct_parent"];
 const EXCLUDED: [&str; 4] = ["fp_pattern", "fp_morgan", "fp_morgan_popcnt", "fp_popcnt"];
 
@@ -32,6 +32,14 @@ pub struct LibIndex {
     by_class: HashMap<Box<str>, Vec<u32>>,
     /// class labels of the class search, most molecules first
     pub class_labels: Vec<String>,
+    /// for each class label: the molecules (InChIKey first blocks) a class search
+    /// finds - at any of the four levels, with spectra the search keeps (ANALYZER)
+    pub class_counts: Vec<u64>,
+}
+
+/// Is a spectrum from this mass analyzer one the searches keep (ANALYZER)?
+fn analyzer_kept(analyzer: Option<&str>) -> bool {
+    analyzer.is_none_or(|a| !["quadrupole", "ion trap", "qqq"].contains(&a.to_lowercase().as_str()))
 }
 
 fn text(v: ValueRef<'_>) -> Option<String> {
@@ -47,7 +55,13 @@ impl LibIndex {
     fn build(conn: &rusqlite::Connection, columns: Vec<String>) -> Result<LibIndex> {
         let mut by_block: HashMap<Box<str>, Vec<u32>> = HashMap::new();
         let mut by_class: HashMap<Box<str>, Vec<u32>> = HashMap::new();
-        let mut st = conn.prepare(&format!("SELECT rowid, InChIKey_smiles_firstBlock, {} FROM library_table", CLASS_COLS.join(", ")))?;
+        // the molecules of each class (as numbers standing for their InChIKey block)
+        let mut block_ids: HashMap<Box<str>, u32> = HashMap::new();
+        let mut members: HashMap<Box<str>, HashSet<u32>> = HashMap::new();
+        let mut st = conn.prepare(&format!(
+            "SELECT rowid, InChIKey_smiles_firstBlock, {}, msMassAnalyzer FROM library_table",
+            CLASS_COLS.join(", ")
+        ))?;
         let mut rows = st.query([])?;
         let mut n = 0usize;
         while let Some(r) = rows.next()? {
@@ -56,11 +70,22 @@ impl LibIndex {
             if let Some(b) = &block {
                 by_block.entry(b.as_str().into()).or_default().push(rowid);
             }
+            let kept = analyzer_kept(text(r.get_ref(2 + CLASS_COLS.len())?).as_deref());
+            let molecule = match (&block, kept) {
+                (Some(b), true) => {
+                    let next = block_ids.len() as u32;
+                    Some(*block_ids.entry(b.as_str().into()).or_insert(next))
+                }
+                _ => None,
+            };
             let mut seen: Vec<String> = Vec::new();
             for i in 0..CLASS_COLS.len() {
                 if let Some(label) = text(r.get_ref(2 + i)?) {
                     if !seen.contains(&label) {
                         by_class.entry(label.as_str().into()).or_default().push(rowid);
+                        if let Some(m) = molecule {
+                            members.entry(label.as_str().into()).or_default().insert(m);
+                        }
                         seen.push(label);
                     }
                 }
@@ -71,10 +96,18 @@ impl LibIndex {
             }
         }
         drop(rows);
-        // the class list in the order its query gives (most molecules first; ties
-        // as SQLite orders them), computed once per database version
-        let class_labels = crate::records::class_labels(conn)?;
-        Ok(LibIndex { columns, by_block, by_class, class_labels })
+        // the class list (computed once per database version), most molecules
+        // first by the number shown; ties in the order its query gives them
+        let mut classes: Vec<(String, u64)> = crate::records::class_labels(conn)?
+            .into_iter()
+            .map(|l| {
+                let n = members.get(l.as_str()).map_or(0, |m| m.len() as u64);
+                (l, n)
+            })
+            .collect();
+        classes.sort_by(|a, b| b.1.cmp(&a.1));
+        let (class_labels, class_counts) = classes.into_iter().unzip();
+        Ok(LibIndex { columns, by_block, by_class, class_labels, class_counts })
     }
 
     fn write(&self, path: &Path, key: &str) -> Result<()> {
@@ -100,6 +133,9 @@ impl LibIndex {
             put_u64(&mut w, self.class_labels.len() as u64)?;
             for l in &self.class_labels {
                 put_str(&mut w, l)?;
+            }
+            for c in &self.class_counts {
+                put_u64(&mut w, *c)?;
             }
             w.flush()?;
         }
@@ -129,9 +165,10 @@ impl LibIndex {
             maps.push(m);
         }
         let class_labels = (0..get_u64(&mut r)?).map(|_| get_str(&mut r)).collect::<Result<Vec<_>>>()?;
+        let class_counts = (0..class_labels.len()).map(|_| get_u64(&mut r)).collect::<Result<Vec<_>>>()?;
         let by_class = maps.pop().unwrap();
         let by_block = maps.pop().unwrap();
-        Ok(LibIndex { columns, by_block, by_class, class_labels })
+        Ok(LibIndex { columns, by_block, by_class, class_labels, class_counts })
     }
 
     /// The index for this database: from the copy on disk when it is current.

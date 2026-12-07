@@ -33,15 +33,45 @@ const SearchUI = (() => {
     return limitsPromise;
   }
 
+  // the class labels, and how many molecules a search for each finds (null when
+  // the server cannot tell)
   let classesPromise = null;
   function classes() {
-    if (!classesPromise) classesPromise = api("/api/classes").then((r) => r.classes || []).catch(() => []);
+    if (!classesPromise) {
+      classesPromise = api("/api/classes")
+        .then((r) => ({ labels: r.classes || [], counts: Array.isArray(r.counts) ? r.counts : null }))
+        .catch(() => ({ labels: [], counts: null }));
+    }
     return classesPromise;
   }
 
   // -------------------------------------------------------------------------
   // Name | SMILES/SMARTS | Class label | USI, batch file, structure preview/editor
   // -------------------------------------------------------------------------
+  // A mouse button that is down: the page must not move under it, or the click it
+  // is making lands beside the button and is lost. Leaving an input box by
+  // pressing "Run…" changes the input (a name starts its PubChem lookup), so what
+  // that shows waits for the release, and for the click that follows it.
+  let pressed = false;
+  addEventListener("pointerdown", () => { pressed = true; }, true);
+  addEventListener("pointerup", () => { pressed = false; }, true);
+  addEventListener("pointercancel", () => { pressed = false; }, true);
+  const released = () => new Promise((resolve) => {
+    const later = () => setTimeout(resolve, 0); // after the click, which comes with the release
+    if (!pressed) { later(); return; }
+    let timer = null;
+    const go = () => {
+      clearTimeout(timer);
+      removeEventListener("pointerup", go, true);
+      removeEventListener("pointercancel", go, true);
+      pressed = false;
+      later();
+    };
+    addEventListener("pointerup", go, true);
+    addEventListener("pointercancel", go, true);
+    timer = setTimeout(go, 2000); // a release this page did not see (outside the window)
+  });
+
   class StructureInput {
     constructor(container, prefix, opts = {}) {
       this.prefix = prefix;
@@ -54,6 +84,7 @@ const SearchUI = (() => {
       this.file = null;
       this.type = null; // smiles | smarts | Invalid | class_label | usi | null
       this.listeners = [];
+      this.lookup = null; // the name lookup under way (track)
       const link = SMA.linkParams("input");
       if (link && !sameSettings(link, this.urlParams())) this.fromLink(link);
       this.render(container);
@@ -154,7 +185,7 @@ const SearchUI = (() => {
             smilesInput),
         or(),
         col(h("label", { class: "field", for: id("class") }, "Class Label",
-              help("Select a (Classyfire) molecule class to find spectra for all molecules in this class. This is under development and not comprehensive yet.")),
+              help("Select a (Classyfire) molecule class to find spectra for all molecules in this class. The grey number is how many molecules with spectra the library has in the class. This is under development and not comprehensive yet.")),
             classSel),
         or(),
         col(h("label", { class: "field", for: id("usi") }, "USI", help("Provide a USI to directly search this spectrum. No structure is required.")), usiInput)));
@@ -170,21 +201,32 @@ const SearchUI = (() => {
       usiInput.addEventListener("change", () => this.onUsi());
       SMA.searchable(classSel, "Type to search class labels…");
 
-      classes().then((labels) => {
-        classSel.append(...labels.map((l) => h("option", { value: l, selected: l === this.st.classLabel }, l)));
+      classes().then(({ labels, counts }) => {
+        // each with its number of molecules, shown in grey (SMA.searchable)
+        classSel.append(...labels.map((l, i) => h("option", { value: l, selected: l === this.st.classLabel,
+          "data-count": counts && Number.isFinite(counts[i]) ? String(counts[i]) : null }, l)));
         SMA.refreshSelect(classSel);
       });
       this.sync();
       this.updatePreview();
     }
 
-    sync() {
-      const { nameInput, nameSuggest, nameStatus, smilesInput, classSel, usiInput } = this.el;
+    sync() { this.syncValues(); this.syncLayout(); }
+
+    // what the boxes hold: at once, as it does not move the page (later, it could
+    // undo what is typed into a box meanwhile)
+    syncValues() {
+      const { nameInput, smilesInput, classSel, usiInput } = this.el;
       nameInput.value = this.st.nameQuery;
       smilesInput.value = this.st.smiles;
       usiInput.value = this.st.usi;
       classSel.value = this.st.classLabel;
       SMA.refreshSelect(classSel);
+    }
+
+    // the suggestions and the name's warning, which change the page's height
+    syncLayout() {
+      const { nameSuggest, nameStatus } = this.el;
       const sel = nameSuggest.querySelector("select");
       if (this.st.suggestions.length) {
         nameSuggest.classList.remove("hidden");
@@ -195,48 +237,93 @@ const SearchUI = (() => {
       nameStatus.replaceChildren(this.st.nameWarning ? msg("warning", this.st.nameWarning) : "");
     }
 
-    async onName() {
-      const q = this.el.nameInput.value;
-      Object.assign(this.st, { nameQuery: q, editorOpen: false, newSmiles: "", smiles: "", classLabel: "", usi: "" });
-      if (q && q !== this.st.lastFetched) {
-        this.el.nameStatus.replaceChildren(spinner("Searching PubChem…"));
-        try {
-          const r = await api(`/api/pubchem/suggest?q=${encodeURIComponent(q)}`);
-          Object.assign(this.st, { suggestions: r.suggestions || [], lastFetched: q, nameWarning: null });
-          if (this.st.suggestions.length) Object.assign(this.st, { nameChoice: this.st.suggestions[0], smiles: r.smiles || "", nameWarning: r.warning });
-        } catch (e) { this.st.nameWarning = e.message; }
-      } else if (!q) {
-        Object.assign(this.st, { suggestions: [], lastFetched: null, nameWarning: null });
-      }
-      this.save(); this.sync(); this.updatePreview();
+    // The input changes at once (a click on "Run…" that left the box searches
+    // it), and so do the boxes; what changes the page's layout waits until the
+    // click is over (see released).
+    redraw() {
+      this.syncValues();
+      released().then(() => { this.syncLayout(); this.updatePreview(); });
     }
 
-    async onChoice(choice) {
+    // Before a search: a name still being looked up (or a suggestion being
+    // resolved) is waited for, so that one click on "Run…" searches its structure.
+    async ready() {
+      while (this.lookup) await this.lookup.done;
+    }
+
+    // One lookup at a time: a newer one, or another kind of input, replaces it
+    // (what it finds later is dropped). Resolves when it is done.
+    track(q, work) {
+      const mine = (this.lookup = { q });
+      const current = () => this.lookup === mine;
+      mine.done = work(current)
+        .catch((e) => { if (current()) { this.st.nameWarning = e.message; this.redraw(); } })
+        .finally(() => { if (current()) this.lookup = null; });
+      return mine.done;
+    }
+
+    // A name: its PubChem suggestions, and the structure of the first.
+    onName() {
+      const q = this.el.nameInput.value;
+      if (this.lookup && this.lookup.q === q) return this.lookup.done; // under way
+      if (q === this.st.nameQuery && (!q || q === this.st.lastFetched)) return Promise.resolve(); // nothing new
+      Object.assign(this.st, { nameQuery: q, editorOpen: false, newSmiles: "", smiles: "", classLabel: "", usi: "" });
+      if (!q) {
+        this.lookup = null;
+        Object.assign(this.st, { suggestions: [], lastFetched: null, nameWarning: null });
+        this.save(); this.redraw();
+        return Promise.resolve();
+      }
+      this.save();
+      return this.track(q, async (current) => {
+        const asked = api(`/api/pubchem/suggest?q=${encodeURIComponent(q)}`);
+        asked.catch(() => {}); // read below
+        await released();
+        if (!current()) return;
+        this.el.nameStatus.replaceChildren(spinner("Searching PubChem…"));
+        let r;
+        try { r = await asked; } catch (e) {
+          if (current()) { this.st.nameWarning = e.message; this.save(); this.redraw(); }
+          return;
+        }
+        if (!current()) return;
+        Object.assign(this.st, { suggestions: r.suggestions || [], lastFetched: q, nameWarning: null });
+        if (this.st.suggestions.length) Object.assign(this.st, { nameChoice: this.st.suggestions[0], smiles: r.smiles || "", nameWarning: r.warning });
+        this.save(); this.redraw();
+      });
+    }
+
+    onChoice(choice) {
       this.st.nameChoice = choice;
-      this.el.nameStatus.replaceChildren(spinner("Resolving structure…"));
-      try {
-        const r = await api(`/api/pubchem/resolve?name=${encodeURIComponent(choice)}`);
-        Object.assign(this.st, { smiles: r.smiles || "", nameWarning: r.warning });
-      } catch (e) { Object.assign(this.st, { smiles: "", nameWarning: e.message }); }
-      Object.assign(this.st, { editorOpen: false, newSmiles: this.st.smiles });
-      this.save(); this.sync(); this.updatePreview();
+      return this.track(null, async (current) => {
+        this.el.nameStatus.replaceChildren(spinner("Resolving structure…"));
+        let r = null, warning = null;
+        try { r = await api(`/api/pubchem/resolve?name=${encodeURIComponent(choice)}`); } catch (e) { warning = e.message; }
+        if (!current()) return;
+        Object.assign(this.st, r ? { smiles: r.smiles || "", nameWarning: r.warning } : { smiles: "", nameWarning: warning });
+        Object.assign(this.st, { editorOpen: false, newSmiles: this.st.smiles });
+        this.save(); this.redraw();
+      });
     }
 
     onSmiles() {
+      this.lookup = null;
       Object.assign(this.st, { smiles: this.el.smilesInput.value.trim(), editorOpen: false, newSmiles: "", nameQuery: "",
         suggestions: [], lastFetched: null, nameWarning: null, classLabel: "", usi: "" });
-      this.save(); this.sync(); this.updatePreview();
+      this.save(); this.redraw();
     }
 
     onClass() {
+      this.lookup = null;
       Object.assign(this.st, { classLabel: this.el.classSel.value, editorOpen: false, newSmiles: "", smiles: "", usi: "" });
-      this.save(); this.sync(); this.updatePreview();
+      this.save(); this.redraw();
     }
 
     onUsi() {
+      this.lookup = null;
       Object.assign(this.st, { usi: this.el.usiInput.value.trim(), smiles: "", newSmiles: "", editorOpen: false, classLabel: "",
         nameQuery: "", suggestions: [], lastFetched: null, nameWarning: null });
-      this.save(); this.sync(); this.updatePreview();
+      this.save(); this.redraw();
     }
 
     async updatePreview() {
@@ -313,6 +400,16 @@ const SearchUI = (() => {
   // Library search type + optional formula / element filters / Tanimoto
   // -------------------------------------------------------------------------
   const SEARCH_OPTIONS = [["exact", "Exact structure match"], ["substructure", "Substructure match"], ["tanimoto", "Tanimoto similarity"]];
+  // Inputs that leave no choice get the search stated instead of a lone radio
+  // button: a SMARTS pattern can only be searched as a substructure, and a class
+  // label or a USI has no structure to compare (the server takes every library
+  // molecule in the class, or the USI's spectrum as it is). The choice made for
+  // a structure is kept for the next one.
+  const FIXED_SEARCH = {
+    smarts: ["substructure", "Substructure match (a SMARTS pattern is always searched as a substructure)"],
+    class_label: ["exact", "Class search: all library molecules in the class (a class has no structure to compare)"],
+    usi: ["exact", "None: the spectrum the USI points to is searched as it is"],
+  };
 
   class LibraryOptions {
     constructor(container, prefix, input, opts = {}) {
@@ -337,19 +434,23 @@ const SearchUI = (() => {
       SMA.trackUrl("lib", () => this.urlParams());
     }
 
+    // The search type that applies to what was entered.
+    current() {
+      const fixed = FIXED_SEARCH[this.input.type];
+      return fixed ? fixed[0] : this.st.searchtype;
+    }
+
     urlParams() {
       if (!this.input.hasInput()) return {}; // nothing entered yet: keep the address short
-      const { searchtype: t, tanimoto, formula, elements } = this.st;
+      const { tanimoto, formula, elements } = this.st;
+      const t = this.current();
       return { searchtype: t, tanimoto: t === "tanimoto" ? tanimoto : "",
-        formula: t !== "exact" ? formula : "", elements: t !== "exact" ? elements : "" };
+        formula: t === "substructure" ? formula : "", elements: t === "substructure" ? elements : "" };
     }
 
     render() {
-      const type = this.input.type;
-      let opts = SEARCH_OPTIONS;
-      if (type === "class_label") opts = SEARCH_OPTIONS.filter((o) => o[0] === "exact");
-      else if (type === "smarts") opts = SEARCH_OPTIONS.filter((o) => o[0] === "substructure");
-      if (!opts.some((o) => o[0] === this.st.searchtype)) this.st.searchtype = opts[0][0];
+      const fixed = FIXED_SEARCH[this.input.type];
+      const t = this.current();
       const set = (k) => (e) => { this.st[k] = e.target.value; saveState(this.key, this.st); };
       const text = (label, k, helpText) => h("div", { class: "col" },
         h("label", { class: "field", title: helpText || "" }, label),
@@ -357,14 +458,15 @@ const SearchUI = (() => {
       const row = h("div", { class: "row" },
         h("div", { class: "col", style: "flex:2" },
           h("label", { class: "field" }, this.label),
-          h("div", { class: "radio-group" }, opts.map(([v, label]) => h("label", {},
-            h("input", { type: "radio", name: `${this.key}_st`, value: v, checked: v === this.st.searchtype,
+          h("div", { class: "radio-group" }, fixed ? h("span", {}, fixed[1]) : SEARCH_OPTIONS.map(([v, label]) => h("label", {},
+            h("input", { type: "radio", name: `${this.key}_st`, value: v, checked: v === t,
               onchange: () => { this.st.searchtype = v; saveState(this.key, this.st); this.render(); } }), label)))));
-      if (this.st.searchtype !== "exact") {
+      // the formula and element filters are applied by substructure searches only
+      if (t === "substructure") {
         row.append(text("Fixed molecular formula (optional)", "formula", "Specify a fixed molecular formula that must be matched by returned molecules."));
       }
-      if (this.st.searchtype === "tanimoto") row.append(text("Tanimoto threshold", "tanimoto"));
-      if (this.st.searchtype !== "exact") {
+      if (t === "tanimoto") row.append(text("Tanimoto threshold", "tanimoto"));
+      if (t === "substructure") {
         row.append(text("Allowed element difference (optional)", "elements",
           "Specify what elements can differ between input structure (if specied as SMILES) and library structures (e.g. 'NO' allows for difference in nitrogen and oxygen content)"));
       }
@@ -373,8 +475,12 @@ const SearchUI = (() => {
       SMA.syncUrl(); // the search type may have been narrowed to fit the input
     }
 
+    // What is sent: filters the search does not apply are left out, so a value
+    // left in a hidden field neither fails the search nor makes it a new one.
     values() {
-      return { searchtype: this.st.searchtype, tanimoto: this.st.tanimoto, allowed_formula: this.st.formula, allowed_elements: this.st.elements };
+      const t = this.current();
+      return { searchtype: t, tanimoto: this.st.tanimoto,
+        allowed_formula: t === "substructure" ? this.st.formula : "", allowed_elements: t === "substructure" ? this.st.elements : "" };
     }
   }
 

@@ -281,6 +281,13 @@ const SMA = (() => {
   // Tom Select draws the control; the <select> stays the source of truth, so code
   // keeps reading .value / .selectedOptions and listening to "change". After code
   // changes a select's options, value or disabled state, call refreshSelect().
+  // An option's number (its data-count, e.g. the molecules of a class), in grey
+  // after its name; options without one look as before.
+  const withCount = (d, esc) => {
+    const n = d.count === undefined || d.count === "" ? null : Number(d.count);
+    return `<div>${esc(d.text)}${Number.isFinite(n) ? ` <span class="opt-count">${esc(n.toLocaleString("en-US"))}</span>` : ""}</div>`;
+  };
+
   function searchable(select, placeholder) {
     if (typeof TomSelect === "undefined" || select.tomselect) return select; // without the library: a plain select
     // an empty choice ("") shows the hint instead, and × clears the box back to it
@@ -290,7 +297,7 @@ const SMA = (() => {
       allowEmptyOption: false,
       placeholder: placeholder || "Type to search…",
       plugins: select.multiple ? ["remove_button"] : clearable ? ["clear_button"] : [],
-      render: { no_results: () => '<div class="no-results">No matches</div>' },
+      render: { no_results: () => '<div class="no-results">No matches</div>', option: withCount, item: withCount },
     });
     return select;
   }

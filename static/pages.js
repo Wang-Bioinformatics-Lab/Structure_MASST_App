@@ -79,6 +79,7 @@ function searchControls(container, prefix) {
   const raw = new RawOptions(advBody, prefix, {});
   return {
     input,
+    ready: () => input.ready(),
     hasInput: () => input.hasInput(),
     search: () => ({ input: Object.assign(input.input(), lib.values()), raw: raw.params() }),
     file: () => input.file,
@@ -232,12 +233,19 @@ async function lifePage(main) {
     }
   };
 
-  runBtn.addEventListener("click", () => {
+  runBtn.addEventListener("click", async () => {
     panel = null; // a new run starts at the search's own thresholds
     strictBox.replaceChildren();
+    const here = !fresh || fresh.open;
+    if (here) {
+      // a name just typed is looked up first: one click searches it and runs
+      runBtn.disabled = true;
+      await controls.ready();
+      runBtn.disabled = false;
+    }
     // use the controls on this page when they hold an input (when the input came
     // from StructureMASST, only if "start fresh" is open)
-    const useSearch = controls.hasInput() && (!fresh || fresh.open);
+    const useSearch = controls.hasInput() && here;
     run({ tree: treeSel.value, search: useSearch ? controls.search() : null,
       append: useSearch && lifeAppend.checked() },
       useSearch ? controls.file() : null, null);
@@ -296,9 +304,8 @@ async function geoPage(main) {
   const status = h("div");
   const strictBox = h("div");
   const mapBox = h("div");
-  const prepBox = h("div"); // the reference data panel, below the map
   const geoAppend = appendToggle();
-  main.append(h("div", { class: "btn-row" }, btn, geoAppend.box), status, strictBox, mapBox, prepBox);
+  main.append(h("div", { class: "btn-row" }, btn, geoAppend.box), status, strictBox, mapBox);
   geoAppend.show(geo.current);
   // the session's last map, as it was left
   const showMap = (file, caption) => {
@@ -332,18 +339,21 @@ async function geoPage(main) {
     }
   };
 
-  btn.addEventListener("click", () => {
+  btn.addEventListener("click", async () => {
     panel = null; // a new run starts at the search's own thresholds
     strictBox.replaceChildren();
     mapBox.replaceChildren();
     if (source === SRC_SEARCH) {
+      // a name just typed is looked up first: one click searches it and maps it
+      btn.disabled = true;
+      await controls.ready();
+      btn.disabled = false;
       if (!controls.hasInput()) { status.replaceChildren(msg("warning", "Enter a name, SMILES/SMARTS, class or USI to search for.")); return; }
       run({ source: "search", search: controls.search(), append: geoAppend.checked() }, controls.file(), null);
     } else {
       run({ source: "results", name: nameSel.value, append: geoAppend.checked() }, null, null);
     }
   });
-  await prepPanel(prepBox, "geomasst");
 }
 
 (async function init() {

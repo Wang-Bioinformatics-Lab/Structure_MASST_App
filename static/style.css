@@ -105,6 +105,8 @@ select[multiple] { min-height: 6.5em; }
 .ts-dropdown { font-size: clamp(13px, 1.0vw, 17px); color: var(--text); border-color: var(--border); border-radius: 8px; }
 .ts-dropdown .active { background: var(--primary-soft); color: var(--text); }
 .ts-dropdown .no-results { padding: 6px 10px; color: var(--muted); }
+/* an option's number after its name (e.g. a class's molecules) */
+.ts-wrapper .opt-count, .ts-dropdown .opt-count { color: var(--muted); font-size: 0.85em; margin-left: 0.3em; }
 .radio-group { display: flex; gap: 1rem; flex-wrap: wrap; }
 .radio-group label, .check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .help { cursor: help; color: var(--muted); font-size: 0.85em; }
