@@ -82,6 +82,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/session", post(new_session))
         .route("/api/state", get(state))
         .route("/api/classes", get(classes))
+        .route("/api/records", get(records_release))
         .route("/api/pubchem/suggest", get(pubchem_suggest))
         .route("/api/pubchem/resolve", get(pubchem_resolve))
         .route("/api/preview", post(preview))
@@ -165,18 +166,22 @@ async fn state(Sess(sid, s): Sess) -> ApiResult<Json<Value>> {
 }
 
 /// ClassyFire class labels for the "Class Label" dropdown (loaded once), with the
-/// number of molecules a search for each finds (when the database is on this
-/// server; the remote API does not tell).
+/// number of molecules a search for each finds.
 async fn classes(State(app): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
     let labels = app.classes().await?;
-    let counts = match &app.db {
-        Some(_) => {
-            let ix = app.lib_index().await?;
-            (ix.class_labels.len() == labels.len()).then(|| ix.class_counts.clone())
-        }
-        None => None,
-    };
+    let ix = app.lib_index().await?;
+    let counts = (ix.class_labels.len() == labels.len()).then(|| ix.class_counts.clone());
     Ok(Json(json!({"classes": labels, "counts": counts})))
+}
+
+/// The FASSTrecords release the server reads (its version_table): the search
+/// form says how current it is.
+async fn records_release(State(app): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "version": app.db.release("version"),
+        "date": app.db.release("date"),
+        "redu_date": app.redu_date().await,
+    }))
 }
 
 // ---------------------------------------------------------------------------

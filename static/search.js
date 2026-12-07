@@ -33,6 +33,13 @@ const SearchUI = (() => {
     return limitsPromise;
   }
 
+  // the FASSTrecords release the server reads: {version, date, redu_date}
+  let releasePromise = null;
+  function release() {
+    if (!releasePromise) releasePromise = api("/api/records").catch(() => ({}));
+    return releasePromise;
+  }
+
   // the class labels, and how many molecules a search for each finds (null when
   // the server cannot tell)
   let classesPromise = null;
@@ -487,7 +494,6 @@ const SearchUI = (() => {
   // -------------------------------------------------------------------------
   // Raw data search options (mode, cosine, peaks, rank, FASST + modifications)
   // -------------------------------------------------------------------------
-  const LAST_ITERATION = "09/2025";
   const MOD_CONDITIONS = ["Raw file", "ATTRIBUTE_DatasetAccession", "NCBITaxonomy"];
   // What FASST can score matches by; `column` is the results column it fills and
   // the name of the minimum. FASSTrecords holds cosine scores only.
@@ -580,8 +586,15 @@ const SearchUI = (() => {
       if (this.opts.forceFasst) root.append(h("div", { class: "small muted" }, "USI and MGF queries have no library spectrum ids, so only FASST can search them."));
 
       if (this.opts.cards) {
+        const records = h("div", { class: "col card", html: `<h4><strong>FASSTrecords</strong></h4><p>This generally takes less than 1 minute even for hundreds of spectra as it relies on precomputed annotations, and is therefore especially recommended for large numbers of spectra or molecules expected in large numbers of samples.</p>` });
+        release().then((r) => {
+          if (!r.version) return;
+          const line = [h("br"), "Release: ", h("strong", {}, r.version), r.date ? ` of ${r.date}` : ""];
+          if (r.redu_date && r.redu_date !== r.date) line.push(`, ReDU metadata of ${r.redu_date}`);
+          records.querySelector("p").append(...line, ".");
+        });
         root.append(h("div", { class: "row" },
-          h("div", { class: "col card", html: `<h4><strong>FASSTrecords</strong></h4><p>This generally takes less than 1 minute even for hundreds of spectra as it relies on precomputed annotations, and is therefore especially recommended for large numbers of spectra or molecules expected in large numbers of samples.<br/>Last iteration: <strong>${LAST_ITERATION}</strong>.</p>` }),
+          records,
           h("div", { class: "col card orange", html: `<h4><strong>FASST</strong></h4><p>Can be slow especially for molecules expected to be present in many datasets or large numbers of spectra. Searches can take several minutes and even fail depending on current traffic.<br/>Allows the discovery of unknown chemical analogues through modification search, and scoring by cosine, spectral entropy or reverse cosine.<br/>Always up to date with the latest raw data indexed at <a href="https://fasst.gnps2.org/" target="_blank" style="color:#e76f51;">fasst.gnps2.org</a>.</p>` })));
       }
 

@@ -9,9 +9,11 @@ services:
     container_name: structure-masst-server
     volumes:
       - ./logs:/app/logs:rw
+      # the FASSTrecords release: database/masst_records.duckdb (read-only)
       - ./database/:/app/database:ro
       - ./sessionoutput:/app/sessionoutput:rw
-      # the compact copy of the ReDU table, so a restart does not rebuild it
+      # the compact copies of the ReDU table and the library index, so a restart
+      # does not rebuild them; also DuckDB's spill space for large queries
       - ./cache:/app/cache:rw
       # LifeMASST's and GeoMASST's prepared reference data lives under external/
       - ./external:/app/external:rw
@@ -34,34 +36,6 @@ services:
       VIRTUAL_HOST: structure-masst.gnps2.org
       VIRTUAL_PORT: 5000
       LETSENCRYPT_HOST: structure-masst.gnps2.org
-      LETSENCRYPT_EMAIL: mwang87@gmail.com
-
-  structure-masst-datasette:
-    ports:
-      - "5235:5234" # This port selection of the internal port matching the external port of the web server is to get around a datasette bug
-    image: datasetteproject/datasette:0.64.6
-    container_name: structure-masst-datasette
-    volumes:
-      - ./database/:/app/database:ro
-      - ./run_datasette.sh:/app/run_datasette.sh
-    networks:
-      - nginx-net
-      - default
-    restart: always
-    command: /app/run_datasette.sh
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"      # Maximum size of a single log file
-        max-file: "3"        # Maximum number of log files to keep (rotates after 3 files)
-    deploy:
-      resources:
-        limits:
-          memory: 8000M
-    environment:
-      VIRTUAL_HOST: masst-records.gnps2.org
-      VIRTUAL_PORT: 5234
-      LETSENCRYPT_HOST: masst-records.gnps2.org
       LETSENCRYPT_EMAIL: mwang87@gmail.com
 
 networks:

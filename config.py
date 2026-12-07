@@ -1,17 +1,19 @@
 import os
 
-# Path to the local masst_records SQLite copy: PATH_TO_SQLITE when set, else
-# database/masst_records.sqlite of this checkout (the folder docker-compose mounts
-# at /app/database), else the in-container path. The Rust server (src/db.rs) uses
-# the same rule. A database kept elsewhere is named with
-#   export PATH_TO_SQLITE=/your/path/masst_records.sqlite
-# If the file does not exist, _get_fetcher() silently falls back to MASSTRECORDS_ENDPOINT,
-# which is much slower.
-_CHECKOUT_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "database", "masst_records.sqlite")
-PATH_TO_SQLITE = (os.environ.get("PATH_TO_SQLITE", "").strip()
-                  or (_CHECKOUT_DB if os.path.isfile(_CHECKOUT_DB) else "/app/database/masst_records.sqlite"))
+# The FASSTrecords database (release 1.1 or later, a DuckDB file): FASSTRECORDS_DB
+# when set, else database/masst_records.duckdb of this checkout (the folder
+# docker-compose mounts at /app/database), else the in-container path. The Rust
+# server (src/db.rs) uses the same rule. A database kept elsewhere is named with
+#   export FASSTRECORDS_DB=/your/path/masst_records.duckdb
+# There is no remote fallback: the app runs on its local database.
+_CHECKOUT_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "database", "masst_records.duckdb")
+FASSTRECORDS_DB = (os.environ.get("FASSTRECORDS_DB", "").strip()
+                   or (_CHECKOUT_DB if os.path.isfile(_CHECKOUT_DB) else "/app/database/masst_records.duckdb"))
 
-MASSTRECORDS_ENDPOINT =  "https://masst-records.gnps2.org/masst_records"
+# Names the Streamlit-era modules (structureMASST.py, pages/, tasks.py) and the
+# command-line scripts pass on: the same local database, no remote endpoint.
+PATH_TO_SQLITE = FASSTRECORDS_DB
+MASSTRECORDS_ENDPOINT = None
 MASSTRECORDS_TIMEOUT = 1000
 MASSTRECORDS_ROWLIMIT = 1000000
 

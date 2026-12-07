@@ -92,18 +92,19 @@ pub fn days_from_iso(s: &str) -> Option<i64> {
 
 /// The date in an index name bin/update_redu_table.py gives the ReDU table's index
 /// (idx_redu_mri_id_int_20261125 -> 2026-11-25).
-fn redu_stamp(name: &str) -> Option<String> {
-    let d = name.strip_prefix("idx_redu_mri_id_int_")?;
-    (d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit())).then(|| format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..]))
+/// The day of the ReDU dump a release was linked with: its `redu_last_modified`
+/// ("Mon, 07 Dec 2026 02:28:17 GMT", the dump's Last-Modified) as 2026-12-07.
+fn redu_day(last_modified: &str) -> Option<String> {
+    fasst::httpdate_parse(last_modified.trim()).map(iso_date)
 }
 
 #[cfg(test)]
 mod date_tests {
     #[test]
-    fn the_redu_update_stamps_its_index_with_the_day() {
-        assert_eq!(super::redu_stamp("idx_redu_mri_id_int_20261125").as_deref(), Some("2026-11-25"));
-        assert_eq!(super::redu_stamp("idx_redu_mri_id_int"), None);
-        assert_eq!(super::redu_stamp("idx_redu_mri_id_int_2026112x"), None);
+    fn the_redu_date_is_the_day_of_the_dump() {
+        assert_eq!(super::redu_day("Mon, 07 Dec 2026 02:28:17 GMT").as_deref(), Some("2026-12-07"));
+        assert_eq!(super::redu_day(""), None);
+        assert_eq!(super::redu_day("2026-12-07"), None);
     }
 }
 
@@ -147,8 +148,8 @@ pub struct AppState {
     /// ClassyFire class labels (loaded once from the worker)
     pub classes: tokio::sync::OnceCell<Vec<String>>,
     render_cache: Mutex<HashMap<(String, u32), Vec<u8>>>,
-    /// The FASSTrecords database, when it is on this machine (`PATH_TO_SQLITE`).
-    pub db: Option<Arc<db::Db>>,
+    /// The FASSTrecords database (`FASSTRECORDS_DB`, src/db.rs).
+    pub db: Arc<db::Db>,
     /// The ReDU table, loaded once and shared by every search (src/redu.rs).
     redu: tokio::sync::OnceCell<Arc<redu::Redu>>,
     /// FASST client shared by every search (its pacing and limits are per server)
@@ -161,9 +162,6 @@ pub struct AppState {
     life: tokio::sync::OnceCell<Arc<lifemasst::LifeData>>,
     /// the library table's index by InChIKey block and class (src/library.rs)
     lib_index: tokio::sync::OnceCell<Arc<library::LibIndex>>,
-    /// GeoMASST's background layer when the database is not on this machine:
-    /// asked from the API once, then kept (see geo_background)
-    geo_background: tokio::sync::OnceCell<Arc<table::Table>>,
     /// how current the ReDU sample metadata is (see redu_date)
     redu_date: tokio::sync::OnceCell<String>,
     /// ReDU's files per taxon, per lineage level (see files_per_taxon)
@@ -178,7 +176,7 @@ impl AppState {
     /// The shared ReDU table. It is loaded when the server starts; a search that
     /// needs it earlier waits for it.
     pub async fn redu(&self) -> anyhow::Result<Arc<redu::Redu>> {
-        let db = self.db.clone().ok_or_else(|| anyhow::anyhow!("the FASSTrecords database is not on this server"))?;
+        let db = self.db.clone();
         let cache = redu::cache_dir(&self.cfg.root);
         let r = self
             .redu
@@ -192,22 +190,14 @@ impl AppState {
         Ok(r.clone())
     }
 
-    /// ClassyFire class labels for the class search: from the library index when
-    /// the database is on this machine, else from the Python worker (remote API).
+    /// ClassyFire class labels for the class search (from the library index).
     pub async fn classes(&self) -> anyhow::Result<&Vec<String>> {
-        self.classes
-            .get_or_try_init(|| async {
-                match &self.db {
-                    Some(_) => Ok(self.lib_index().await?.class_labels.clone()),
-                    None => self.worker.call_as::<Vec<String>>("molecule_classes", serde_json::json!({})).await,
-                }
-            })
-            .await
+        self.classes.get_or_try_init(|| async { anyhow::Ok(self.lib_index().await?.class_labels.clone()) }).await
     }
 
     /// The library table's index (built at start, or read from its copy on disk).
     pub async fn lib_index(&self) -> anyhow::Result<Arc<library::LibIndex>> {
-        let db = self.db.clone().ok_or_else(|| anyhow::anyhow!("the FASSTrecords database is not on this server"))?;
+        let db = self.db.clone();
         let cache = redu::cache_dir(&self.cfg.root);
         let ix = self
             .lib_index
@@ -221,70 +211,34 @@ impl AppState {
     }
 
     /// GeoMASST's background layer - ReDU's environmental samples with coordinates
-    /// and a material - without the files among the matches: from the shared ReDU
-    /// table, or, without the database here, asked from the API once and kept.
+    /// and a material - without the files among the matches (from the shared ReDU table).
     pub async fn geo_background(&self, hit_files: &std::collections::HashSet<String>) -> anyhow::Result<table::Table> {
-        if self.db.is_some() {
-            return Ok(self.redu().await?.background_table(hit_files));
-        }
-        let all = self
-            .geo_background
-            .get_or_try_init(|| async {
-                let started = std::time::Instant::now();
-                let t: table::Table = self.worker.call_as("geomasst_background", serde_json::json!({})).await?;
-                tracing::info!("GeoMASST background from the API: {} samples in {:.1}s, kept for later maps", t.len(), started.elapsed().as_secs_f64());
-                anyhow::Ok(Arc::new(t))
-            })
-            .await?;
-        let mut out = table::Table::new(all.columns.clone());
-        let mri = all.col("mri");
-        out.rows = all
-            .rows
-            .iter()
-            .filter(|r| mri.map_or(true, |c| !hit_files.contains(&table::value_to_string(&r[c]))))
-            .cloned()
-            .collect();
-        Ok(out)
+        Ok(self.redu().await?.background_table(hit_files))
     }
 
     /// The date of the ReDU sample metadata the maps show, for their credits: the
-    /// day bin/update_redu_table.py last replaced the database's ReDU table (it
-    /// stamps its index with it), else the database file's date; without the
-    /// database here, the day the server asked the API for it.
+    /// day of the ReDU dump the release was linked with (`redu_last_modified` of
+    /// its version_table), else the database file's date.
     pub async fn redu_date(&self) -> String {
         self.redu_date
             .get_or_init(|| async {
-                let Some(db) = self.db.clone() else { return iso_date(std::time::SystemTime::now()) };
-                let path = db.path().to_path_buf();
-                let stamped = db
-                    .run(|conn| {
-                        let mut q = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_redu_mri_id_int_%'")?;
-                        let names: Vec<String> = q.query_map([], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()).collect();
-                        anyhow::Ok(names.iter().filter_map(|n| redu_stamp(n)).max())
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                stamped.unwrap_or_else(|| std::fs::metadata(&path).and_then(|m| m.modified()).map(iso_date).unwrap_or_default())
+                self.db.release("redu_last_modified").and_then(redu_day).unwrap_or_else(|| {
+                    std::fs::metadata(self.db.path()).and_then(|m| m.modified()).map(iso_date).unwrap_or_default()
+                })
             })
             .await
             .clone()
     }
 
     /// ReDU's files per taxon of a lineage level (NCBISpecies, NCBIFamily, …), for
-    /// the tree page's "matched in 3 of 120 files": from the shared ReDU table, or,
-    /// without the database here, from LifeMASST's table of ReDU's organisms.
+    /// the tree page's "matched in 3 of 120 files" (from the shared ReDU table).
     pub async fn files_per_taxon(&self, level: &str) -> anyhow::Result<Arc<HashMap<String, i64>>> {
         if let Some(m) = self.taxon_files.lock().unwrap().get(level) {
             return Ok(m.clone());
         }
-        let counts = if self.db.is_some() {
-            let redu = self.redu().await?;
-            let level = level.to_string();
-            tokio::task::spawn_blocking(move || redu.files_per_taxon(&level)).await?
-        } else {
-            lifemasst::files_per_taxon(&self.life_data().await?.redu, level)
-        };
+        let redu = self.redu().await?;
+        let level_name = level.to_string();
+        let counts = tokio::task::spawn_blocking(move || redu.files_per_taxon(&level_name)).await?;
         let counts = Arc::new(counts);
         self.taxon_files.lock().unwrap().insert(level.to_string(), counts.clone());
         Ok(counts)
@@ -385,15 +339,13 @@ async fn main() -> anyhow::Result<()> {
     let static_dir = cfg.root.join("static");
 
     let db_path = db::configured_path(&cfg.root);
-    let db = db::Db::open(&db_path)?;
-    match &db {
-        Some(_) => tracing::info!("FASSTrecords database: {}", db_path.display()),
-        None => tracing::warn!(
-            "no FASSTrecords database at {} (set PATH_TO_SQLITE, or put it in {}): searches and ReDU go to the remote masst-records API, which is much slower",
-            db_path.display(),
-            cfg.root.join("database").display()
-        ),
-    }
+    let db = db::Db::open(&db_path, &redu::cache_dir(&cfg.root).join("duckdb_tmp"))?;
+    tracing::info!(
+        "FASSTrecords database: {} (release {}, {})",
+        db_path.display(),
+        db.release("version").unwrap_or("?"),
+        db.release("date").unwrap_or("undated")
+    );
     let http = reqwest::Client::builder().build()?;
     let worldcover = Arc::new(geomasst::worldcover::WorldCover::new(http.clone(), &redu::cache_dir(&cfg.root)));
     let state = Arc::new(AppState {
@@ -404,7 +356,6 @@ async fn main() -> anyhow::Result<()> {
         svg_cache: Mutex::new(HashMap::new()),
         life: tokio::sync::OnceCell::new(),
         lib_index: tokio::sync::OnceCell::new(),
-        geo_background: tokio::sync::OnceCell::new(),
         redu_date: tokio::sync::OnceCell::new(),
         taxon_files: Mutex::new(HashMap::new()),
         ready_tools: Mutex::new(Default::default()),
@@ -420,7 +371,7 @@ async fn main() -> anyhow::Result<()> {
     state.worker.start().await?;
     // LifeMASST's local Wikidata copy, fetched again when it gets old
     lifemasst::keep_wikidata_current(state.clone());
-    if state.db.is_some() {
+    {
         let st = state.clone();
         tokio::spawn(async move {
             if let Err(e) = st.redu().await {
@@ -428,6 +379,21 @@ async fn main() -> anyhow::Result<()> {
             }
             if let Err(e) = st.lib_index().await {
                 tracing::error!("could not index the library table: {e:#}");
+            }
+            // the first query of a fresh DuckDB instance reads the tables'
+            // metadata (seconds on a cold disk): done now, not in the first search
+            let started = std::time::Instant::now();
+            let warm = st
+                .db
+                .run(|conn| {
+                    conn.query_row("SELECT count(*) FROM library_table WHERE rowid = 0", [], |r| r.get::<_, i64>(0))?;
+                    conn.query_row("SELECT count(*) FROM hits_by_spectrum WHERE spectrum_id_int = 1", [], |r| r.get::<_, i64>(0))?;
+                    anyhow::Ok(())
+                })
+                .await;
+            match warm {
+                Ok(()) => tracing::info!("FASSTrecords database ready ({:.1}s)", started.elapsed().as_secs_f64()),
+                Err(e) => tracing::error!("could not read the FASSTrecords database: {e:#}"),
             }
         });
     }

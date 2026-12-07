@@ -23,6 +23,17 @@ CACHE_DIR = Path(os.environ.get("STRUCTUREMASST_CACHE_DIR")
                  or Path(__file__).resolve().parent.parent / "cache")
 KEY_COLUMNS = ("USI", "mri")   # unique per row: plain strings, merge keys
 
+# ReDU columns the result tables leave out (the server's list: src/redu.rs EXCLUDED)
+REDU_EXCLUDED = (
+    "filename", "TermsofPosition", "ComorbidityListDOIDIndex", "ENVOBroadScale", "ENVOLocalScale",
+    "ENVOMediumScale", "qiita_sample_name", "UniqueSubjectID", "UBERONOntologyIndex",
+    "DOIDOntologyIndex", "ENVOEnvironmentBiomeIndex", "ENVOEnvironmentMaterialIndex",
+    "ENVOLocalScaleIndex", "ENVOBroadScaleIndex", "ENVOMediumScaleIndex", "classification",
+    "MS2spectra_count", "InternalStandardsUsed", "HumanPopulationDensity", "HPOOntologyIndex",
+    "ExposureIndex", "OrganismExposureAgentIndex", "CellLineIndex", "FoodOntologyIndex",
+    "IsolationSourceUBERONOntologyIndex", "IsolationSourceENVOEnvironmentMaterialIndex", "redu_link",
+)
+
 
 def decategorize(df):
     """The frame with its category columns as plain object columns again."""
@@ -43,30 +54,44 @@ def _compact(df):
     return df
 
 
-def _cache_path(sqlite_path, columns):
-    st = os.stat(sqlite_path)
-    key = json.dumps([str(Path(sqlite_path).resolve()), st.st_size, st.st_mtime_ns, list(columns)])
+def _cache_path(db_path, columns):
+    st = os.stat(db_path)
+    key = json.dumps([str(Path(db_path).resolve()), st.st_size, st.st_mtime_ns, list(columns)])
     return CACHE_DIR / f"redu_table_{hashlib.sha1(key.encode()).hexdigest()[:16]}.feather"
 
 
-def _read_sqlite_compact(sqlite_path, columns, chunk_rows):
+def _read_db_compact(db_path, columns, chunk_rows):
     """
-    One pass over redu_table in chunks, each typed like _fetch_sqlite and then
-    compacted. The chunks are the pages the former paged loader fetched: pandas types
-    each by its own content (an integer column with a NULL in it becomes "368.0" and
-    "nan", without one "368"), so the same boundaries give the same strings.
+    One pass over ReDU's rows in chunks, each typed like _fetch_duckdb and then
+    compacted: redu_table (the rows linked to a file FASSTrecords indexed), then
+    redu_unlinked (rows of files it has not indexed, mri_id_int NULL), which FASST
+    mode needs. pandas types each chunk by its own content (an integer column
+    with a NULL in it becomes "368.0" and "nan", without one "368").
+
+    One row per ReDU sample (USI): copies of one acquisition that FASSTrecords
+    indexed under other paths each have ReDU's row, under ReDU's USI; the first
+    of them stands for the sample (as in the server, src/redu.rs).
     """
     from pandas.api.types import union_categoricals
-    from bin.run_masstRecords_queries import _coerce_types_except_blobs, _sqlite_ro_connect
+    from bin.run_masstRecords_queries import _coerce_types_except_blobs, _duckdb_ro_connect
 
-    sql = "SELECT " + ", ".join(columns) + " FROM redu_table"
+    quote = lambda c: '"' + c.replace('"', '""') + '"'
+    con = _duckdb_ro_connect(db_path).cursor()
     parts = []
-    with _sqlite_ro_connect(sqlite_path) as conn:
-        conn.execute("PRAGMA query_only=ON;")
-        conn.text_factory = bytes       # as _fetch_sqlite: TEXT as bytes, then str below
-        for chunk in pd.read_sql_query(sql, conn, chunksize=chunk_rows):
-            parts.append(_compact(_coerce_types_except_blobs(chunk)))
-            print(f"[INIT] ReDU rows read: {sum(len(p) for p in parts):,}", flush=True)
+    try:
+        unlinked = {r[0] for r in con.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'redu_unlinked'").fetchall()}
+        queries = (
+            "SELECT " + ", ".join(quote(c) for c in columns) + " FROM redu_table",
+            "SELECT " + ", ".join(quote(c) if c in unlinked and c != "mri_id_int" else f"CAST(NULL AS BIGINT) AS {quote(c)}"
+                                  for c in columns) + " FROM redu_unlinked",
+        )
+        for sql in queries:
+            for batch in con.execute(sql).fetch_record_batch(chunk_rows):
+                parts.append(_compact(_coerce_types_except_blobs(batch.to_pandas())))
+                print(f"[INIT] ReDU rows read: {sum(len(p) for p in parts):,}", flush=True)
+    finally:
+        con.close()
     if not parts:
         return pd.DataFrame(columns=list(columns))
     out = {}
@@ -76,7 +101,10 @@ def _read_sqlite_compact(sqlite_path, columns, chunk_rows):
             out[c] = pd.Series(union_categoricals([s.array for s in pieces]))
         else:
             out[c] = pd.concat(pieces, ignore_index=True)
-    return pd.DataFrame(out)
+    df = pd.DataFrame(out)
+    if "USI" in df.columns:
+        df = df[~df["USI"].duplicated()].reset_index(drop=True)
+    return df
 
 
 def _give_back_memory():
@@ -97,11 +125,7 @@ def _give_back_memory():
 
 def _load_redu_table(fetch_func, columns, sqlite_path, page_size):
     if not (sqlite_path and os.path.isfile(sqlite_path)):
-        # the remote API fallback: its pages as before, compacted once loaded
-        from bin.run_masstRecords_queries import _batched_fetch
-        df = _batched_fetch(f"SELECT {', '.join(columns)} FROM redu_table", None, fetch_func,
-                            chunk_size=0, paginate=True, page_size=page_size, max_pages=50000)
-        return _compact(df)
+        raise FileNotFoundError(f"no FASSTrecords database at {sqlite_path!r}: set FASSTRECORDS_DB (see config.py)")
 
     cache = _cache_path(sqlite_path, columns)
     if cache.exists():
@@ -112,7 +136,7 @@ def _load_redu_table(fetch_func, columns, sqlite_path, page_size):
                 return df
         except Exception as e:
             print(f"[INIT] ReDU cache unreadable ({e}); reading the database", flush=True)
-    df = _read_sqlite_compact(sqlite_path, columns, page_size)
+    df = _read_db_compact(sqlite_path, columns, page_size)
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         tmp = cache.with_name(f"{cache.name}.{os.getpid()}.tmp")
@@ -129,8 +153,8 @@ def _load_redu_table(fetch_func, columns, sqlite_path, page_size):
 
 def get_redu_table_cached(fetch_func, redu_columns_list, sqlite_path, page_size=50000):
     """
-    The full redu_table, loaded once per process (in the app: once, in the
-    forkserver every worker is forked from) and reused for all later tasks.
+    ReDU's samples, indexed by FASSTrecords or not (one row each, see
+    _read_db_compact), loaded once per process and reused for all later tasks.
     Columns repeating a few values are categories: select rows, then decategorize.
     """
     global _redu_df_cache

@@ -92,7 +92,7 @@ impl PyWorker {
         Ok(Running { stdin, _child: child, alive })
     }
 
-    /// Start the worker eagerly (it preloads the ReDU table).
+    /// Start the worker eagerly (its forkserver imports RDKit and pandas once).
     pub async fn start(&self) -> Result<()> {
         let mut guard = self.running.lock().await;
         if guard.is_none() {

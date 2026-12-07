@@ -466,8 +466,8 @@ pub async fn library_groups(
 
         // exact and class searches read the library through the server's index
         // (src/library.rs); substructure and similarity searches need RDKit
-        let lib: Result<Table> = match (&app.db, searchtype.as_str()) {
-            (Some(db), "exact") => async {
+        let lib: Result<Table> = match searchtype.as_str() {
+            "exact" => async {
                 // the cleaned structure, and the structure as typed: what found
                 // a molecule before the clean-up finds it still
                 let original = get("original_smiles");
@@ -486,10 +486,10 @@ pub async fn library_groups(
                         }
                     }
                 }
-                crate::library::exact(db, &app.lib_index().await?, &blocks, mass).await
+                crate::library::exact(&app.db, &app.lib_index().await?, &blocks, mass).await
             }
             .await,
-            (Some(db), "class_label") => async { crate::library::class(db, &app.lib_index().await?, &q).await }.await,
+            "class_label" => async { crate::library::class(&app.db, &app.lib_index().await?, &q).await }.await,
             _ => {
                 app.worker
                     .call_as(
@@ -838,23 +838,8 @@ pub fn result_action(
 // Raw data search ("Search Raw Data")
 // ---------------------------------------------------------------------------
 
-/// What the FASST worker ops return: matches with ReDU metadata, and the
-/// spectra FASST could not search (whose matches are therefore missing).
-#[derive(Deserialize)]
-struct FasstOut {
-    table: Table,
-    #[serde(default)]
-    failed: Vec<FasstFailure>,
-}
-
-#[derive(Deserialize)]
-struct FasstFailure {
-    spectrum: String,
-    #[serde(default)]
-    error: String,
-}
-
-fn fasst_failure_note(name: &str, failed: &[FasstFailure], total: usize) -> String {
+/// The note on spectra FASST could not search (whose matches are therefore missing).
+fn fasst_failure_note(name: &str, failed: &[fasst::Failure], total: usize) -> String {
     let ids: Vec<&str> = failed.iter().take(3).map(|f| f.spectrum.as_str()).collect();
     let more = if failed.len() > 3 { ", …" } else { "" };
     let why: String = failed.first().map(|f| f.error.chars().take(200).collect()).unwrap_or_default();
@@ -865,8 +850,57 @@ fn fasst_failure_note(name: &str, failed: &[FasstFailure], total: usize) -> Stri
     )
 }
 
-/// Keep one spectrum per falcon cluster (the one closest to the representative).
-/// Rows without library integer ids (USI / MGF queries) are kept as they are.
+/// The note on library spectra FASSTrecords has not searched (`LibIndex::searched`):
+/// they show no matches because the release has no search of them, not because
+/// nothing matched. Counts the spectra the library search found, each through its
+/// representative, whose search stands for its cluster.
+fn not_searched_note(name: &str, group: &Group, ix: &crate::library::LibIndex) -> Option<String> {
+    let (mut total, mut missing) = (0usize, 0usize);
+    let mut molecules: Vec<String> = Vec::new(); // none of their spectra searched
+    for (ik, t) in &group.spectra {
+        let Some(c) = t.col("representative_spectrum_int") else { continue };
+        let ids: Vec<i64> = t.rows.iter().filter_map(|r| value_as_i64(&r[c])).collect();
+        let not = ids.iter().filter(|&&id| ix.searched(id) == Some(false)).count();
+        total += ids.len();
+        missing += not;
+        if not > 0 && not == ids.len() {
+            let ov = &group.overview;
+            let label = (0..ov.len())
+                .find(|&r| ov.cell(r, "inchikey_first_block").map(value_to_string).as_deref() == Some(ik.as_str()))
+                .and_then(|r| ov.cell(r, "Compound_Name").filter(|v| !v.is_null()).map(value_to_string))
+                .unwrap_or_else(|| ik.clone());
+            molecules.push(label);
+        }
+    }
+    if missing == 0 {
+        return None;
+    }
+    let why = "this release has no FASST search of them";
+    Some(if missing == total {
+        let (what, it) = if total == 1 { ("the spectrum".to_string(), "it") } else { (format!("any of the {total} spectra"), "them") };
+        format!(
+            "FASSTrecords has not searched {what} of **{name}**: this release has no FASST search of {it}, so no matches here means not searched, not absent. FASST mode searches {it}."
+        )
+    } else {
+        let mut mols = String::new();
+        if !molecules.is_empty() {
+            let shown: Vec<&str> = molecules.iter().take(3).map(String::as_str).collect();
+            let more = if molecules.len() > 3 { format!(" and {} more", molecules.len() - 3) } else { String::new() };
+            mols = format!(" None of the spectra of {}{more} were searched.", shown.join(", "));
+        }
+        format!(
+            "FASSTrecords has not searched {missing} of the {total} spectra of **{name}** ({why}): no matches for those means not searched, not absent.{mols} FASST mode searches them."
+        )
+    })
+}
+
+/// Keep one spectrum per falcon cluster: the representative (the searched
+/// spectrum, whose matches the cluster's rows stand for) when it is among the
+/// rows, else the member with the closest id. Its row supplies what the results
+/// show next to the matches (accession, library, adduct, mirror plot); the
+/// representative is not always the lowest id of its cluster (release 1.1 picks
+/// the cluster's medoid). Rows without library integer ids (USI / MGF queries)
+/// are kept as they are.
 pub fn dereplicate(t: &Table) -> Table {
     if !t.has("spectrum_id_int") || !t.has("representative_spectrum_int") {
         let mut t = t.clone();
@@ -896,7 +930,11 @@ pub fn dereplicate(t: &Table) -> Table {
     let rep_c = t.col("representative_spectrum_int").unwrap();
     let diff_c = t.col("spectrum_difference").unwrap();
     let mut order: Vec<usize> = (0..t.len()).filter(|&i| rep[i].is_some()).collect();
-    order.sort_by_key(|&i| (value_as_i64(&t.rows[i][rep_c]), value_as_i64(&t.rows[i][diff_c]).unwrap_or(i64::MAX)));
+    // the representative first (difference 0), then by distance, the lower id first
+    order.sort_by_key(|&i| {
+        let diff = value_as_i64(&t.rows[i][diff_c]);
+        (value_as_i64(&t.rows[i][rep_c]), diff.map_or(u64::MAX, i64::unsigned_abs), diff.unwrap_or(i64::MAX))
+    });
     let mut grouped: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
     for i in order {
         let key = rep[i].unwrap();
@@ -1334,34 +1372,20 @@ pub async fn raw_results_for(
     let mut new_results: IndexMap<String, Table> = IndexMap::new();
     match p.mode.as_str() {
         "FASSTrecords" => {
-            // with the database on this machine the search runs here (src/records.rs);
-            // without it the Python worker asks the remote FASSTrecords API
-            let local = match &app.db {
-                Some(db) => {
-                    ctx.progress("Loading the ReDU metadata…");
-                    Some((db.clone(), app.redu().await?))
-                }
-                None => None,
-            };
+            ctx.progress("Loading the ReDU metadata…");
+            let redu_table = app.redu().await?;
+            let library = app.lib_index().await?;
             let thresholds = records::Thresholds { min_cosine: p.min_cosine, min_peaks: p.min_peaks, min_rank: p.min_rank };
             for (i, (name, group)) in groups.iter().enumerate() {
                 let Some(df_for_name) = frames_for_query(group) else {
                     ctx.warn(format!("No entries left for **{name}**, skipping."));
                     continue;
                 };
+                if let Some(note) = not_searched_note(name, group, &library) {
+                    ctx.warn(note);
+                }
                 ctx.progress(format!("Searching raw data for {name} ({}/{})…", i + 1, groups.len()));
-                let redu: Table = match &local {
-                    Some((db, redu)) => records::search(db, redu, &df_for_name, thresholds).await?,
-                    None => {
-                        app.worker
-                            .call_as(
-                                "masst_and_redu",
-                                json!({"table": df_for_name, "cosine_threshold": p.min_cosine, "matching_peaks": p.min_peaks,
-                                       "min_annotation_rank": p.min_rank, "chunk_size": 200}),
-                            )
-                            .await?
-                    }
-                };
+                let redu: Table = records::search(&app.db, &redu_table, &df_for_name, thresholds).await?;
                 if !redu.has("Cosine") || !redu.has("Matching Peaks") {
                     new_results.insert(name.clone(), Table::default());
                     continue;
@@ -1382,23 +1406,13 @@ pub async fn raw_results_for(
                 bail!("Tolerances must be between 0 and 10 Da.");
             }
 
-            // with the database on this machine FASST is searched from here
-            // (src/fasst.rs) with the shared ReDU table; without it the Python worker does it
-            let local = match &app.db {
-                Some(_) => {
-                    ctx.progress("Loading the ReDU metadata…");
-                    Some(app.redu().await?)
-                }
-                None => None,
-            };
+            // FASST is searched from here (src/fasst.rs), with the shared ReDU table
+            ctx.progress("Loading the ReDU metadata…");
+            let redu_table = app.redu().await?;
             ctx.progress("Checking the FASST API…");
             let mut fasst_works = false;
             for attempt in 1..=3 {
-                let ok = match &local {
-                    Some(_) => app.fasst.healthy().await,
-                    None => app.worker.call("fasst_health", json!({})).await.ok().and_then(|v| value_as_f64(&v)).map(|n| n > 5.0).unwrap_or(false),
-                };
-                if ok {
+                if app.fasst.healthy().await {
                     fasst_works = true;
                     break;
                 }
@@ -1443,17 +1457,6 @@ pub async fn raw_results_for(
                 reverse: p.reverse().to_string(),
                 output_folder: Some(output_folder.to_path_buf()),
             };
-            let common = json!({
-                "database": "metabolomicspanrepo_index",
-                "precursor_mz_tol": prec_tol, "fragment_mz_tol": frag_tol,
-                "min_cos": p.min_cosine, "matching_peaks": p.min_peaks,
-                "analog": p.modification_search, "modimass": modimass,
-                "score": p.score(), "reverse": p.reverse(),
-                "elimination": p.modification_search && p.elimination,
-                "addition": p.modification_search && p.addition,
-                "modification_condition": condition,
-                "output_folder": output_folder,
-            });
 
             for (i, (name, group)) in groups.iter().enumerate() {
                 let Some(df_for_name) = frames_for_query(group) else {
@@ -1463,35 +1466,17 @@ pub async fn raw_results_for(
                 ctx.progress(format!("Searching raw data with FASST for {name} ({}/{})… this can take several minutes", i + 1, groups.len()));
                 let ids: Vec<String> = df_for_name.column_values("query_spectrum_id").iter().map(value_to_string).collect();
                 let is_mgf = ids.iter().any(|s| mgf.contains_key(s));
-                let mut args = common.clone();
-                let out: FasstOut = match &local {
-                    Some(redu) => {
-                        let (table, failed) = if is_mgf {
-                            let spectra: Vec<(String, Value, Value)> =
-                                ids.iter().filter_map(|s| mgf.get(s).map(|m| (s.clone(), m.precursor_mz.clone(), m.peaks.clone()))).collect();
-                            app.fasst.peak_matches(redu, &spectra, &fasst_params).await?
-                        } else {
-                            app.fasst.library_matches(redu, &df_for_name, &fasst_params).await?
-                        };
-                        FasstOut { table, failed: failed.into_iter().map(|f| FasstFailure { spectrum: f.spectrum, error: f.error }).collect() }
-                    }
-                    None if is_mgf => {
-                        let spectra: Vec<Value> = ids
-                            .iter()
-                            .filter_map(|s| mgf.get(s).map(|m| json!({"spectrum_id": s, "precursor_mz": m.precursor_mz, "peaks": m.peaks})))
-                            .collect();
-                        args["spectra"] = json!(spectra);
-                        app.worker.call_as("raw_data_matches_from_peaks", args).await?
-                    }
-                    None => {
-                        args["table"] = json!(df_for_name);
-                        app.worker.call_as("raw_data_matches", args).await?
-                    }
+                let (table, failed) = if is_mgf {
+                    let spectra: Vec<(String, Value, Value)> =
+                        ids.iter().filter_map(|s| mgf.get(s).map(|m| (s.clone(), m.precursor_mz.clone(), m.peaks.clone()))).collect();
+                    app.fasst.peak_matches(&redu_table, &spectra, &fasst_params).await?
+                } else {
+                    app.fasst.library_matches(&redu_table, &df_for_name, &fasst_params).await?
                 };
-                if !out.failed.is_empty() {
-                    ctx.warn(fasst_failure_note(name, &out.failed, ids.len()));
+                if !failed.is_empty() {
+                    ctx.warn(fasst_failure_note(name, &failed, ids.len()));
                 }
-                let mut redu = out.table;
+                let mut redu = table;
                 if !redu.is_empty() {
                     if !redu.has("lib_usi") {
                         let lib_usi = redu.column_values("query_spectrum_id").iter().map(|v| json!(links::library_usi(&value_to_string(v)))).collect();
@@ -2319,7 +2304,7 @@ mod tests {
         let m = read_matches(&dir.join(GEO_MATCHES)).unwrap();
         let (table, _) = concat_results(&m.results);
         let db = PathBuf::from(std::env::var("GEO_DB").unwrap());
-        let conn = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let conn = crate::db::open_connection(&db, None).unwrap();
         let redu = crate::redu::load(&conn, &db, &PathBuf::from(std::env::var("GEO_CACHE").unwrap())).unwrap();
         let hit_files: HashSet<String> = table.column_values("mri").iter().filter(|v| !v.is_null()).map(value_to_string).collect();
         let background = redu.background_table(&hit_files);
@@ -2353,6 +2338,27 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
         assert_eq!(d.cell(0, "x"), Some(&json!("b")));
         assert_eq!(d.cell(0, "similar_library_spectra"), Some(&json!(2)));
         assert_eq!(d.cell(0, "spectrum_id_int"), Some(&json!(10)));
+    }
+
+    #[test]
+    fn dereplicate_keeps_the_representative_also_when_members_have_lower_ids() {
+        // release 1.1: the representative is the cluster's medoid, not its lowest id
+        let tab = t(
+            &["spectrum_id_int", "representative_spectrum_int", "query_spectrum_id"],
+            vec![
+                vec![json!(3), json!(10), json!("low")],
+                vec![json!(10), json!(10), json!("rep")],
+                vec![json!(12), json!(10), json!("high")],
+                vec![json!(18), json!(20), json!("below")],
+                vec![json!(23), json!(20), json!("above")],
+                vec![json!(29), json!(30), json!("one-below")],
+                vec![json!(31), json!(30), json!("one-above")],
+            ],
+        );
+        let d = dereplicate(&tab);
+        assert_eq!(d.column_values("query_spectrum_id"), vec![json!("rep"), json!("below"), json!("one-below")]);
+        assert_eq!(d.column_values("spectrum_id_int"), vec![json!(10), json!(20), json!(30)]);
+        assert_eq!(d.cell(0, "similar_library_spectra"), Some(&json!(3)));
     }
 
     #[test]
@@ -2600,6 +2606,31 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
     }
 
     #[test]
+    fn spectra_fasstrecords_has_not_searched_are_named() {
+        use crate::library::LibIndex;
+        // (spectrum, representative) rows, as text like the library search's tables
+        let spectra = |rows: &[(i64, i64)]| {
+            t(&["spectrum_id_int", "representative_spectrum_int"], rows.iter().map(|(s, r)| vec![json!(s.to_string()), json!(r.to_string())]).collect())
+        };
+        let group = |iks: &[(&str, &[(i64, i64)])]| Group {
+            overview: t(&["inchikey_first_block", "Compound_Name"], iks.iter().map(|(ik, _)| vec![json!(ik), json!(format!("mol {ik}"))]).collect()),
+            spectra: iks.iter().map(|(ik, rows)| (ik.to_string(), spectra(rows))).collect(),
+        };
+        // A: two spectra of cluster 1 (searched); B: one of cluster 5; C: two members
+        // of cluster 7, whose representative the library search did not keep
+        let g = group(&[("A", &[(1, 1), (2, 1)]), ("B", &[(5, 5)]), ("C", &[(6, 7), (8, 7)])]);
+        let ix = LibIndex::with_not_searched(Some(vec![5, 7, 9]));
+        let note = not_searched_note("g", &g, &ix).unwrap();
+        assert!(note.starts_with("FASSTrecords has not searched 3 of the 5 spectra of **g**"), "{note}");
+        assert!(note.contains("None of the spectra of mol B, mol C were searched."), "{note}");
+        let only_b = group(&[("B", &[(5, 5)])]);
+        let note = not_searched_note("b", &only_b, &ix).unwrap();
+        assert!(note.starts_with("FASSTrecords has not searched the spectrum of **b**: this release has no FASST search of it,"), "{note}");
+        assert_eq!(not_searched_note("a", &group(&[("A", &[(1, 1), (2, 1)])]), &ix), None, "searched");
+        assert_eq!(not_searched_note("g", &g, &LibIndex::with_not_searched(None)), None, "the release does not say");
+    }
+
+    #[test]
     fn remove_molecules_without_raw_data_matches() {
         // a: matched; b: no matches; c: three molecules of which only X matched
         let mut d = session_with(
@@ -2619,17 +2650,13 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
 
     #[test]
     fn fasst_failures_become_a_warning() {
-        let out: FasstOut = serde_json::from_value(json!({
-            "table": {"columns": ["USI"], "rows": [["mzspec:MSV1:a.mzML:scan:1"]]},
-            "failed": [{"spectrum": "MSBNK-AAFC-AC000726", "error": "resolving USI: 404 Not Found"}],
-        }))
-        .unwrap();
-        assert_eq!(out.table.len(), 1);
-        let note = fasst_failure_note("Input_query", &out.failed, 13);
+        let failed = [fasst::Failure {
+            spectrum: "MSBNK-AAFC-AC000726".into(),
+            error: "resolving USI: 404 Not Found".into(),
+        }];
+        let note = fasst_failure_note("Input_query", &failed, 13);
         assert!(note.starts_with("FASST could not search 1 of the 13 spectra of **Input_query** (MSBNK-AAFC-AC000726)"), "{note}");
         assert!(note.ends_with("FASST said: resolving USI: 404 Not Found"), "{note}");
-        let none: FasstOut = serde_json::from_value(json!({"table": {"columns": [], "rows": []}})).unwrap();
-        assert!(none.failed.is_empty());
     }
 
     #[test]

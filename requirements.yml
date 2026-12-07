@@ -39,5 +39,8 @@ dependencies:
 
   - pip
   - pip:
+      # the FASSTrecords database, read with the DuckDB version that wrote it
+      # (conda-forge's 1.4 line ends at 1.4.4)
+      - duckdb==1.4.5
       - formula_validation
       - git+https://github.com/Wang-Bioinformatics-Lab/GNPSDataPackage.git

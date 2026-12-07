@@ -99,14 +99,15 @@ def _prepare_lifemasst(log: Log, force: bool = False) -> dict:
     cmd = [sys.executable, "-u", str(prepare)] + (["--force"] if force else [])
 
     env = os.environ.copy()
-    # get_data.py reads ReDU straight out of the sqlite. Pass on whatever the app
-    # resolved, so a local checkout does not go looking for the in-container path.
-    if "PATH_TO_SQLITE" not in env:
+    # get_data.py reads ReDU straight out of the FASSTrecords database. Pass on
+    # whatever the app resolved, so a local checkout does not go looking for the
+    # in-container path.
+    if "FASSTRECORDS_DB" not in env:
         if str(PROJECT_ROOT) not in sys.path:
             sys.path.insert(0, str(PROJECT_ROOT))
         try:
-            from config import PATH_TO_SQLITE
-            env["PATH_TO_SQLITE"] = str(PATH_TO_SQLITE)
+            from config import FASSTRECORDS_DB
+            env["FASSTRECORDS_DB"] = str(FASSTRECORDS_DB)
         except Exception:
             pass
 

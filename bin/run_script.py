@@ -267,7 +267,10 @@ def _dereplicate_by_falcon_cluster(df: pd.DataFrame) -> pd.DataFrame:
            .astype("int64")
     )
     out["spectrum_difference"] = out["spectrum_id_int"] - out["representative_spectrum_int"]
-    out = out.sort_values(by=["representative_spectrum_int", "spectrum_difference"])
+    # the representative first, else the closest id (release 1.1's representative,
+    # the cluster's medoid, is not always its lowest id)
+    out["_distance"] = out["spectrum_difference"].abs()
+    out = out.sort_values(by=["representative_spectrum_int", "_distance", "spectrum_difference"]).drop(columns="_distance")
     out = out.groupby("representative_spectrum_int", as_index=False).first()
 
     out["spectrum_id_int"] = out["representative_spectrum_int"]

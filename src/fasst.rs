@@ -120,7 +120,7 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<f64> {
 }
 
 /// RFC 7231 date ("Sun, 06 Nov 1994 08:49:37 GMT").
-fn httpdate_parse(s: &str) -> Option<std::time::SystemTime> {
+pub fn httpdate_parse(s: &str) -> Option<std::time::SystemTime> {
     let parts: Vec<&str> = s.split_whitespace().collect();
     if parts.len() != 6 {
         return None;
@@ -1379,15 +1379,16 @@ mod tests {
     fn converted_copies_find_their_redu_file() {
         assert_eq!(file_key("mzspec:MSV1:ccms_peak/Pos/A1.mzML").map(|k| (k.path, k.name)), Some(("pos/a1".into(), "a1".into())));
         assert_eq!(file_key("mzspec:MSV1:updates/2020-01-01/peak/pos/A1.mzXML").map(|k| k.path), Some("pos/a1".into()));
-        let c = rusqlite::Connection::open_in_memory().unwrap();
-        c.execute_batch(
-            "CREATE TABLE redu_table (USI TEXT, mri_id_int INTEGER, SampleType TEXT);
-             INSERT INTO redu_table VALUES ('mzspec:MSV1:peak/pos/A1.mzXML', 1, 'x'), ('mzspec:MSV1:peak/pos/B.mzXML', NULL, 'y'),
-               ('mzspec:MSV1:peak/neg/B.mzXML', NULL, 'z'), ('mzspec:MSV2:x.mzML', NULL, 'w');",
-        )
-        .unwrap();
-        let cols = vec!["USI".to_string(), "mri_id_int".to_string(), "SampleType".to_string()];
-        let redu = Redu::from_sqlite(&c, &cols).unwrap();
+        // A1 is indexed (and linked); the other files are ReDU rows of files the release has not indexed
+        let redu = crate::redu::tests::redu_from(
+            "CREATE TABLE mri_table (mri VARCHAR, mri_id_int BIGINT);
+             INSERT INTO mri_table VALUES ('mzspec:MSV1:peak/pos/A1.mzXML', 1);
+             CREATE TABLE redu_table (USI VARCHAR, mri_id_int BIGINT, SampleType VARCHAR, redu_link VARCHAR);
+             INSERT INTO redu_table VALUES ('mzspec:MSV1:peak/pos/A1.mzXML', 1, 'x', 'exact');
+             CREATE TABLE redu_unlinked (USI VARCHAR, SampleType VARCHAR, unlinked_reason VARCHAR);
+             INSERT INTO redu_unlinked VALUES ('mzspec:MSV1:peak/pos/B.mzXML', 'y', 'file_not_indexed'),
+               ('mzspec:MSV1:peak/neg/B.mzXML', 'z', 'file_not_indexed'), ('mzspec:MSV2:x.mzML', 'w', 'dataset_not_indexed');",
+        );
         let files: Vec<String> = ["mzspec:MSV1:ccms_peak/pos/A1.mzML", "mzspec:MSV1:ccms_peak/pos/B.mzML", "mzspec:MSV1:ccms_peak/B.mzML", "mzspec:MSV2:x.mzML"]
             .iter()
             .map(|s| s.to_string())

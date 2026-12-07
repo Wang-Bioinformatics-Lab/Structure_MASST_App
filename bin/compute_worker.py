@@ -9,9 +9,9 @@ process once and talks to it over stdin/stdout using JSON lines:
               {"id": 1, "ok": false, "error": "..."}
 
 The operations live in bin/compute_ops.py and run in process pools. Worker
-processes are forked from a single-threaded forkserver that has preloaded the
-ReDU table (bin/compute_preload.py), so they share it copy-on-write, and forking
-never happens from this multi-threaded process. If a worker process dies
+processes are forked from a single-threaded forkserver that has imported RDKit
+and pandas (bin/compute_preload.py), so they share them copy-on-write, and
+forking never happens from this multi-threaded process. If a worker process dies
 (e.g. killed for memory), its request fails with an error and the pool is
 rebuilt, instead of hanging.
 

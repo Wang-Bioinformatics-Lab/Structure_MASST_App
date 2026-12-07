@@ -566,20 +566,6 @@ impl Sampling {
     }
 }
 
-/// ReDU's files per taxon at a level from LifeMASST's table of ReDU's organisms
-/// (redu_organisms.tsv, made at setup): when the database is not on this server.
-pub fn files_per_taxon(redu_organisms: &Frame, level: &str) -> HashMap<String, i64> {
-    let mut out: HashMap<String, i64> = HashMap::new();
-    let (Some(c), Some(n)) = (redu_organisms.col(level), redu_organisms.col("file_count")) else { return out };
-    for r in &redu_organisms.rows {
-        let files = r[n].num().filter(|v| v.is_finite()).unwrap_or(0.0) as i64;
-        for taxon in taxa_of(&r[c].py_str()) {
-            *out.entry(taxon.to_string()).or_default() += files;
-        }
-    }
-    out
-}
-
 /// The day the local Wikidata copy was fetched (2026-12-02), from its info.json.
 pub fn wikidata_date(data_dir: &Path) -> Option<String> {
     let info: Value = serde_json::from_str(&std::fs::read_to_string(data_dir.join("wikidata").join("info.json")).ok()?).ok()?;
@@ -758,18 +744,6 @@ mod tests {
         let m = &s.matched["caffeine"];
         assert_eq!((m["Bacillaceae"], m["Hypocreaceae"], m["Streptomycetaceae"]), (2, 1, 1));
         assert_eq!((s.files["Bacillaceae"], s.files["Hypocreaceae"], s.files["Streptomycetaceae"]), (10, 3, 1));
-    }
-
-    #[test]
-    fn files_per_taxon_from_the_table_of_redus_organisms() {
-        let mut f = Frame::new(vec!["NCBIFamily".into(), "file_count".into()]);
-        f.rows = vec![
-            vec![Cell::Str("Bacillaceae".into()), Cell::Int(4)],
-            vec![Cell::Str("Hypocreaceae||Bacillaceae".into()), Cell::Int(2)],
-            vec![Cell::Str("missing value".into()), Cell::Int(50)],
-        ];
-        let c = files_per_taxon(&f, "NCBIFamily");
-        assert_eq!((c["Bacillaceae"], c["Hypocreaceae"], c.len()), (6, 2, 2));
     }
 
     #[test]

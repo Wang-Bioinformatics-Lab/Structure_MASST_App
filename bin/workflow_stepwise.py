@@ -12,12 +12,11 @@ import pandas as pd
 from rdkit import Chem
 from rdkit.Chem import inchi
 from io import StringIO
-import sqlite3
 from urllib.parse import quote_plus
 import sys
 import time
 import numpy as np
-from bin.shared_data import decategorize, get_redu_table_cached
+from bin.shared_data import REDU_EXCLUDED, decategorize, get_redu_table_cached
 
 HERE = os.path.dirname(__file__)  
 PKG_PATH = os.path.abspath(os.path.join(HERE, '..', 'external', 'GNPSDataPackage'))
@@ -211,15 +210,8 @@ def retrieve_raw_data_matches(
     redu_columns = fetch("SELECT name FROM pragma_table_info('redu_table')")
     redu_columns_list = redu_columns["name"].tolist()
 
-    # # exclude unwanted columns
-    columns_to_exclude = [
-        "filename","TermsofPosition","ComorbidityListDOIDIndex",
-        "ENVOBroadScale","ENVOLocalScale","ENVOMediumScale","qiita_sample_name","UniqueSubjectID",
-        "UBERONOntologyIndex","DOIDOntologyIndex","ENVOEnvironmentBiomeIndex",
-        "ENVOEnvironmentMaterialIndex","ENVOLocalScaleIndex","ENVOBroadScaleIndex",
-        "ENVOMediumScaleIndex","classification","MS2spectra_count"
-    ]
-    redu_columns_list = [c for c in redu_columns_list if c not in columns_to_exclude]
+    # the columns the result tables leave out (as the server's)
+    redu_columns_list = [c for c in redu_columns_list if c not in REDU_EXCLUDED]
 
     redu_df = get_redu_table_cached(fetch, redu_columns_list, sqlite_path)
    
@@ -597,14 +589,8 @@ def retrieve_raw_data_matches_from_peaks(
 
     redu_columns = fetch("SELECT name FROM pragma_table_info('redu_table')")
     redu_columns_list = redu_columns["name"].tolist()
-    columns_to_exclude = [
-        "filename", "TermsofPosition", "ComorbidityListDOIDIndex",
-        "ENVOBroadScale", "ENVOLocalScale", "ENVOMediumScale", "qiita_sample_name", "UniqueSubjectID",
-        "UBERONOntologyIndex", "DOIDOntologyIndex", "ENVOEnvironmentBiomeIndex",
-        "ENVOEnvironmentMaterialIndex", "ENVOLocalScaleIndex", "ENVOBroadScaleIndex",
-        "ENVOMediumScaleIndex", "classification", "MS2spectra_count",
-    ]
-    redu_columns_list = [c for c in redu_columns_list if c not in columns_to_exclude]
+    # the columns the result tables leave out (as the server's)
+    redu_columns_list = [c for c in redu_columns_list if c not in REDU_EXCLUDED]
     redu_df = get_redu_table_cached(fetch, redu_columns_list, sqlite_path)
 
     queries = [(s["spectrum_id"], {"spectrum": {"precursor_mz": s["precursor_mz"], "peaks": s["peaks"]}})

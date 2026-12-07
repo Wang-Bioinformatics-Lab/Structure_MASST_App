@@ -7,9 +7,7 @@ from bin.run_fasst import query_fasst_usi
 # from make_linkouts import create_gnps_link
 from collections import defaultdict
 import os
-import requests
-from io import StringIO
-import sqlite3
+import duckdb
 import re
 from typing import Iterable, Optional, Tuple
 from rdkit import Chem, DataStructs
@@ -21,7 +19,7 @@ import json
 import urllib.parse
 from pathlib import Path
 from bin.linkouts import build_dashboard_eic_url, build_spectraresolver_link, library_usi
-from bin.shared_data import decategorize, get_redu_table_cached
+from bin.shared_data import REDU_EXCLUDED
 
 
 import numpy as np
@@ -90,104 +88,74 @@ def _decode_datasette_blob_cell(v):
             return None
     return None  
 
-# --- public helpers (updated) ---------------------------------------
-def _fetch_csv(sql: str, api_endpoint: str, timeout: int,
-               blob_cols: Optional[Iterable[str]] = ("fp_pattern","fp_morgan",),
-               normalize_types: bool = True) -> pd.DataFrame:
-    """
-    Fetch via HTTP.
-    - If SQL mentions any blob column, use Datasette JSON (_shape=array) and base64-decode blobs to bytes.
-    - Otherwise, use CSV exactly as before.
-    Keeps previous behavior: strings everywhere except for blob_cols, which are bytes.
-    """
-    want_json = _sql_mentions_any(sql, blob_cols)
-
-    if want_json:
-        # JSON path (safe blob handling)
-        print(f"[API ] Querying (JSON) with remote SQL: {sql}")
-        resp = requests.get(
-            f"{api_endpoint}.json",
-            params={"sql": sql, "_shape": "array"},
-            headers={"Accept": "application/json"},
-            timeout=timeout,
-        )
-        resp.raise_for_status()
-        rows = resp.json() 
-        df = pd.DataFrame(rows)
-        print(f"[API ] returned {len(df)} rows (json)")
-
-        # Decode only the blob columns we actually received
-        if blob_cols:
-            for c in blob_cols:
-                if c in df.columns:
-                    df[c] = df[c].map(_decode_datasette_blob_cell)
-
-        # Keep prior typing behavior for non-blob columns
-        if blob_cols:
-            df = _coerce_types_except_blobs(df, tuple(blob_cols), normalize_types=normalize_types)
-        else:
-            # no blobs; optional normalization across the board
-            if normalize_types:
-                df = df.convert_dtypes()
-
-        return df
-
-    # CSV path 
-    print(f"[API ] Querying (CSV) with SQL: {sql}")
-    resp = requests.get(f"{api_endpoint}.csv", params={"sql": sql, "_stream": "on"}, timeout=timeout)
-    resp.raise_for_status()
-    df = pd.read_csv(StringIO(resp.text), dtype=str)
-    print(f"[API ] returned {len(df)} rows (csv)")
-
-    # Try to coerce types but preserve blobs
-    if blob_cols:
-        df = _coerce_types_except_blobs(df, tuple(blob_cols), normalize_types=normalize_types)
-    return df
+# The FASSTrecords database (release 1.1 or later) is a DuckDB file, opened
+# read-only. One connection per process and file: opening it reads the tables'
+# metadata (a second or more on a cold disk), so it is kept. Worker processes are
+# forked; a connection is never shared with a child (keyed by process id).
+_DUCKDB_CONNECTIONS: dict = {}
 
 
-def _sqlite_ro_connect(sqlite_path: str, immutable: bool = True) -> sqlite3.Connection:
-    # Build a proper file: URI for SQLite
-    p = Path(sqlite_path).resolve()
-    qs = "mode=ro"
-    if immutable:
-        qs += "&immutable=1"     # treat file as read-only, can speed things up if DB won’t change
-    uri = f"file:{urllib.parse.quote(str(p))}?{qs}"
-    return sqlite3.connect(uri, uri=True, check_same_thread=False)
+def _duckdb_ro_connect(db_path: str) -> duckdb.DuckDBPyConnection:
+    key = (str(Path(db_path).resolve()), os.getpid())
+    con = _DUCKDB_CONNECTIONS.get(key)
+    if con is None:
+        con = duckdb.connect(key[0], read_only=True, config={
+            "threads": int(os.environ.get("DB_WORKER_THREADS", "2")),
+            "memory_limit": os.environ.get("DB_WORKER_MEMORY_LIMIT", "1GB"),
+            "autoinstall_known_extensions": False,
+            "autoload_known_extensions": False,
+        })
+        _DUCKDB_CONNECTIONS[key] = con
+    return con
 
-def _fetch_sqlite(sql: str, sqlite_path: str,
-                  blob_cols: Optional[Iterable[str]] = ("fp_pattern","fp_morgan",),
+
+def close_connections():
+    """Close this process's database connections (before the file is replaced)."""
+    for con in _DUCKDB_CONNECTIONS.values():
+        try:
+            con.close()
+        except Exception:
+            pass
+    _DUCKDB_CONNECTIONS.clear()
+
+
+def _fetch_duckdb(sql: str, db_path: str,
+                  blob_cols: Optional[Iterable[str]] = ("fp_pattern", "fp_morgan",),
                   normalize_types: bool = True) -> pd.DataFrame:
     """
-    Read-only SQLite fetch. BLOBs stay as bytes, other cols coerced as before.
+    Read-only fetch. BLOBs stay as bytes, other cols coerced as before.
     """
     import time as _time
     t0 = _time.time()
     print(f"[SQL ] Querying (RO): {sql[:120]}")
-    with _sqlite_ro_connect(sqlite_path) as conn:
-        # Enforce query-only mode at the connection level
-        conn.execute("PRAGMA query_only=ON;")
-        # Keep blobs as bytes while preventing TEXT→str coercion
-        conn.text_factory = bytes
-        df = pd.read_sql_query(sql, conn)
+    con = _duckdb_ro_connect(db_path).cursor()
+    try:
+        df = con.execute(sql).df()
+    finally:
+        con.close()
     print(f"[SQL ] returned {len(df)} rows in {_time.time()-t0:.3f}s")
 
     if blob_cols:
+        for c in blob_cols:
+            if c in df.columns:
+                df[c] = df[c].map(lambda v: bytes(v) if isinstance(v, (bytearray, memoryview)) else v)
         df = _coerce_types_except_blobs(df, tuple(blob_cols), normalize_types=normalize_types)
     return df
 
 
-def _get_fetcher(sqlite_path: str, api_endpoint: str, timeout: int,
+def _get_fetcher(db_path: str, api_endpoint: str | None = None, timeout: int | None = None,
                  blob_cols: Optional[Iterable[str]] = ("fp_pattern", "fp_morgan", ),
                  normalize_types: bool = True):
     """
-    Returns a single-arg callable(sql) that fetches a DataFrame.
-    Uses SQLite if sqlite_path exists, otherwise HTTP API.
+    Returns a single-arg callable(sql) that fetches a DataFrame from the local
+    FASSTrecords database (config.FASSTRECORDS_DB). There is no remote fallback
+    (api_endpoint and timeout are ignored): the app runs on its local database.
     """
-    use_sqlite = bool(sqlite_path and os.path.isfile(sqlite_path))
-    if use_sqlite:
-        return lambda sql: _fetch_sqlite(sql, sqlite_path, blob_cols=blob_cols, normalize_types=normalize_types)
-    else:
-        return lambda sql: _fetch_csv(sql, api_endpoint, timeout, blob_cols=blob_cols, normalize_types=normalize_types)
+    if not (db_path and os.path.isfile(db_path)):
+        raise FileNotFoundError(
+            f"no FASSTrecords database at {db_path!r}: set FASSTRECORDS_DB to the release "
+            "(masst_records.duckdb), or put it in database/ of the checkout")
+    return lambda sql: _fetch_duckdb(sql, db_path, blob_cols=blob_cols, normalize_types=normalize_types)
 
 
 def _batched_fetch(template_sql: str,
@@ -382,7 +350,8 @@ def get_library_table(
             "SELECT " + ", ".join(library_column_list) + " FROM library_table "
             f"WHERE InChIKey_smiles_firstBlock = '{prefix}' "
             f"AND ABS(ExactMass - {precursor_mz}) <= {mass_tolerance} "
-            "AND ppmBetweenExpAndThMass <= 20 "
+            # release 1.1 keeps the sign of the error: 20 ppm either way
+            "AND ABS(ppmBetweenExpAndThMass) <= 20 "
             "AND (lower(msMassAnalyzer) NOT IN ('quadrupole', 'ion trap', 'qqq') OR msMassAnalyzer IS NULL)"
         )
         library_df = fetch(lib_sql)
@@ -409,19 +378,19 @@ def get_library_table(
 
         if searchtype == "tanimoto":
             fp_blob_cols = ["fp_morgan"]
-            fp_predicate = "AND l.fp_morgan IS NOT NULL AND length(l.fp_morgan) > 0"
+            fp_predicate = "AND l.fp_morgan IS NOT NULL AND octet_length(l.fp_morgan) > 0"
             fp_select = "l.fp_morgan, l.fp_morgan_popcnt, hex(l.fp_morgan) AS fp_morgan_hex"
         else:
             fp_blob_cols = ["fp_pattern"]
-            fp_predicate = "AND l.fp_pattern IS NOT NULL AND length(l.fp_pattern) > 0"
+            fp_predicate = "AND l.fp_pattern IS NOT NULL AND octet_length(l.fp_pattern) > 0"
             fp_select = "l.fp_pattern, hex(l.fp_pattern) AS fp_pattern_hex"
 
         rep_sql = f"""
             WITH reps AS (
                 SELECT MIN(l.spectrum_id_int) AS rep_id
                 FROM library_table AS l
-                WHERE l.ppmBetweenExpAndThMass <= 20
-                AND (l.lower(msMassAnalyzer) NOT IN ('quadrupole', 'ion trap', 'qqq') OR l.msMassAnalyzer IS NULL)
+                WHERE ABS(l.ppmBetweenExpAndThMass) <= 20
+                AND (lower(l.msMassAnalyzer) NOT IN ('quadrupole', 'ion trap', 'qqq') OR l.msMassAnalyzer IS NULL)
                 AND (
                     l.GNPS_library_membership NOT LIKE 'MULTIPLEX-SYNTHESIS-LIBRARY-%'
                     AND l.InChIKey_smiles_firstBlock IS NOT NULL
@@ -489,7 +458,7 @@ def get_library_table(
         SELECT spectrum_id_int
         FROM library_table
         WHERE InChIKey_smiles_firstBlock IN ({ids})
-        AND ppmBetweenExpAndThMass <= 20
+        AND ABS(ppmBetweenExpAndThMass) <= 20
         AND (lower(msMassAnalyzer) NOT IN ('quadrupole', 'ion trap', 'qqq') OR msMassAnalyzer IS NULL)
         AND Smiles IS NOT NULL
         AND GNPS_library_membership NOT LIKE 'MULTIPLEX-SYNTHESIS-LIBRARY-%'
@@ -623,6 +592,34 @@ def get_library_table(
 
 # ——— Part 2: MASST + ReDU lookup ———
 
+def representatives_not_searched(con, representatives) -> list[int]:
+    """
+    The representatives FASSTrecords has not searched, of those given (as the
+    server decides it, src/library.rs): a spectrum has matches only through its
+    representative, so these show none because they were not searched, not
+    because nothing matched. From library_table.representative_searched when the
+    release has it, else from the search log (a finished search is a
+    fasst_search_log row without retrieve_error); [] when the release says neither.
+    """
+    ids = sorted({int(x) for x in representatives})
+    if not ids:
+        return []
+    cols = {c for (c,) in con.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'library_table'").fetchall()}
+    log = {c for (c,) in con.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'fasst_search_log'").fetchall()}
+    if "representative_searched" in cols:
+        sql = ("SELECT DISTINCT representative_spectrum_int FROM library_table WHERE representative_searched IS NOT TRUE "
+               "AND representative_spectrum_int IN (SELECT unnest(?::BIGINT[])) ORDER BY 1")
+    elif "retrieve_error" in log:
+        sql = ("SELECT x FROM (SELECT DISTINCT unnest(?::BIGINT[]) AS x) WHERE x NOT IN "
+               "(SELECT spectrum_id_int FROM fasst_search_log WHERE retrieve_error IS NULL AND spectrum_id_int IS NOT NULL) "
+               "ORDER BY 1")
+    else:
+        return []
+    return [int(r[0]) for r in con.execute(sql, [ids]).fetchall()]
+
+
 def get_masst_and_redu_tables(
     library_df: pd.DataFrame,
     cosine_threshold: float = 0.7,
@@ -641,30 +638,12 @@ def get_masst_and_redu_tables(
         print("[PART 2] empty library_df → nothing to fetch")
         return pd.DataFrame(), pd.DataFrame()
 
-    fetch = _get_fetcher(sqlite_path, api_endpoint, timeout)
-
-    # — Masst table —
-    sids = library_df['spectrum_id_int'].dropna().unique().tolist()
-    print(f"[STEP 2] masst_table for {len(sids)} spectrum_id_ints")
+    # — the matches (hits_by_spectrum keeps the cosine in whole percents, which
+    #   loses nothing: FASST reports two decimals) —
+    sids = sorted({int(x) for x in pd.to_numeric(library_df['spectrum_id_int'], errors="coerce").dropna()})
+    print(f"[STEP 2] matches of {len(sids)} spectrum_id_ints")
     if not sids:
         return pd.DataFrame(), pd.DataFrame()
-    
-    # This query returns a per-MRI summary of the strongest MASST match.
-    # Steps:
-    #   1. "filtered": select all MASST hits whose spectrum_id_int is in {ids},
-    #      keeping only those with cosine ≥ cosine_threshold and matching_peaks ≥ matching_peaks.
-    #   2. "ranked": within each mri_id_int, rank the filtered hits by cosine (highest first)
-    #      and assign a row number (rn).
-    #   3. "uniq_counts": for each mri_id_int, count how many distinct spectrum_id_int
-    #      values contributed to that MRI (unique_spectra_in_mri).
-    #   4. Final SELECT: keep only the top-ranked hit per mri_id_int (rn = 1)
-    #      and join in the unique_spectra_in_mri counts.
-    #
-    # Resulting table:
-    #   → One row per mri_id_int (the best-cosine match for that dataset),
-    #     including all MASST fields for that representative hit plus
-    #     a column 'unique_spectra_in_mri' giving how many distinct spectra
-    #     from the query molecule matched that MRI.
 
     if min_annotation_rank == 0:
         annotation_rank_condition = ""
@@ -672,138 +651,93 @@ def get_masst_and_redu_tables(
         annotation_rank_condition = " AND annotation_rank = 1"
     else:
         # smaller or equal to min_annotation_rank
-        annotation_rank_condition = f" AND annotation_rank <= {min_annotation_rank}"
+        annotation_rank_condition = f" AND annotation_rank <= {int(min_annotation_rank)}"
+    # a cosine of at least t is a whole percent of at least ceil(100 t)
+    min_pct = max(0, math.ceil(float(cosine_threshold) * 100 - 1e-6))
 
-    masst_sql_tmpl = (
-        "WITH filtered AS ("
-        "  SELECT * "
-        "  FROM masst_table "
-        "  WHERE spectrum_id_int IN ({ids}) "
-        f"    AND cosine >= {cosine_threshold} "
-        f"    AND matching_peaks >= {matching_peaks}"
-        f"     {annotation_rank_condition}"
-        "), ranked AS ("
-        "  SELECT f.*, "
-        "         ROW_NUMBER() OVER (PARTITION BY mri_id_int ORDER BY cosine DESC) AS rn "
-        "  FROM filtered f"
-        "), uniq_counts AS ("
-        "  SELECT mri_id_int, "
-        "         COUNT(DISTINCT spectrum_id_int) AS unique_spectra_in_mri "
-        "  FROM filtered "
-        "  GROUP BY mri_id_int"
-        ") "
-        "SELECT r.*, u.unique_spectra_in_mri "
-        "FROM ranked r "
-        "JOIN uniq_counts u USING (mri_id_int) "
-        "WHERE r.rn = 1"
-    )
+    _get_fetcher(sqlite_path)   # there is a database (else a clear error)
+    con = _duckdb_ro_connect(sqlite_path).cursor()
+    try:
+        # a spectrum's matches are its representative's (the same id once dereplicated)
+        rep_col = "representative_spectrum_int" if "representative_spectrum_int" in library_df.columns else "spectrum_id_int"
+        reps = {int(x) for x in pd.to_numeric(library_df[rep_col], errors="coerce").dropna()}
+        not_searched = representatives_not_searched(con, reps)
+        if not_searched:
+            shown = ", ".join(map(str, not_searched[:10])) + (", ..." if len(not_searched) > 10 else "")
+            print(f"[STEP 2] WARNING: FASSTrecords has not searched {len(not_searched)} of the {len(reps)} representative "
+                  f"spectra (this release has no FASST search of them; representative_spectrum_int {shown}): no matches "
+                  "for those means not searched, not absent. FASST mode searches them.")
+        parts = []
+        step = max(1, int(chunk_size))
+        for i in range(0, len(sids), step):
+            chunk = sids[i:i + step]
+            # the table is ordered by spectrum: the range lets DuckDB skip the rest of it
+            parts.append(con.execute(
+                "SELECT cosine_pct, matching_peaks, spectrum_id_int, mri_id_int, scan_id "
+                "FROM hits_by_spectrum "
+                f"WHERE spectrum_id_int BETWEEN {chunk[0]} AND {chunk[-1]} "
+                f"AND spectrum_id_int IN ({', '.join(map(str, chunk))}) "
+                f"AND cosine_pct >= {min_pct} AND matching_peaks >= {int(matching_peaks)}"
+                f"{annotation_rank_condition}").df())
+        hits = pd.concat(parts, ignore_index=True)
+        print(f"[STEP 2] {len(hits):,} matches")
+        if hits.empty:
+            print("[STEP 2] no masst hits → exiting part 2")
+            return pd.DataFrame(), pd.DataFrame()
 
-    masst_df = _batched_fetch(
-        masst_sql_tmpl,
-        sids,
-        fetch,
-        chunk_size=chunk_size,
-        paginate=True,        # <-- enable pagination mode
-        page_size=500000,      # <-- set to your Datasette cap
-        max_pages=None        # <-- or set an upper bound if desired
-)
-    if masst_df.empty:
-        print("[STEP 2] no masst hits → exiting part 2")
+        # — the ReDU row of each matched file, and the path FASST indexed it under —
+        redu_columns_list = [c for (c,) in con.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'redu_table' "
+            "ORDER BY ordinal_position").fetchall() if c not in REDU_EXCLUDED]
+        con.register("matched_files", pd.DataFrame({"mri_id_int": hits["mri_id_int"].unique()}))
+        redu_df = con.execute(
+            "SELECT " + ", ".join(f'r."{c}"' for c in redu_columns_list) + ", m.mri AS _indexed_file "
+            "FROM redu_table r JOIN matched_files w ON w.mri_id_int = r.mri_id_int "
+            "JOIN mri_table m ON m.mri_id_int = r.mri_id_int").df()
+        con.unregister("matched_files")
+    finally:
+        con.close()
+    print(f"[STEP 4] ReDU rows of {len(redu_df):,} of {hits['mri_id_int'].nunique():,} matched files")
+
+    # — one row per ReDU sample —
+    # Copies of one acquisition that FASSTrecords indexed under other paths (an
+    # mzML and an mzXML of the same raw file) are files of their own with ReDU's
+    # row each, under ReDU's USI. Per sample: its best match (higher cosine, more
+    # peaks, then the lower spectrum, scan and file id), and how many library
+    # spectra matched any of its files. Files without ReDU metadata drop out.
+    hits["sample"] = hits["mri_id_int"].map(redu_df.set_index("mri_id_int")["USI"])
+    hits = hits.dropna(subset=["sample"])
+    if hits.empty:
+        print("[STEP 4] no matched file has ReDU metadata")
         return pd.DataFrame(), pd.DataFrame()
+    unique = hits.groupby("sample")["spectrum_id_int"].nunique()
+    best = (hits.sort_values(["cosine_pct", "matching_peaks", "spectrum_id_int", "scan_id", "mri_id_int"],
+                             ascending=[False, False, True, True, True])
+                .drop_duplicates("sample"))
+    best["unique_spectra_in_mri"] = best["sample"].map(unique).astype("int64")
+    best["cosine"] = (best["cosine_pct"] / 100.0).astype(str)
+    best["matching_peaks"] = best["matching_peaks"].astype(str)
 
-    #adjust datatypes
-    masst_df['unique_spectra_in_mri'] = masst_df['unique_spectra_in_mri'].astype('int64')
+    # — the library spectrum of each match (its first library row) —
+    spec_map = library_df[['spectrum_id_int', 'query_spectrum_id', 'Adduct', 'Compound_Name', 'Precursor_MZ', 'inchikey_first_block', 'similar_library_spectra']].copy()
+    spec_map['spectrum_id_int'] = pd.to_numeric(spec_map['spectrum_id_int'], errors="coerce").astype('Int64')
+    spec_map = spec_map.drop_duplicates(subset='spectrum_id_int')
+    best['spectrum_id_int'] = best['spectrum_id_int'].astype('Int64')
+    best = best.merge(spec_map, on='spectrum_id_int', how='left')
 
-    # — add spectrum_id strings —
-    print(f"[STEP 3b] merging spectrum_id for {len(sids)} spectrum_id_ints")
-    spec_map = library_df[['spectrum_id_int', 'query_spectrum_id', 'Adduct', 'Compound_Name', 'Precursor_MZ', 'inchikey_first_block', 'similar_library_spectra']].drop_duplicates()
-    # make sure we match on same datatype
-    spec_map['spectrum_id_int'] = spec_map['spectrum_id_int'].astype('Int64')
-    masst_df['spectrum_id_int'] = masst_df['spectrum_id_int'].astype('Int64')
-
-    masst_df = masst_df.merge(spec_map, on='spectrum_id_int', how='left')
-
-    mids = masst_df['mri_id_int'].dropna().unique().tolist()
-
-    # — ReDU table —
-    if not mids:
-        print("[STEP 4] no mri_ids → skipping redu")
-        return masst_df, pd.DataFrame()
-
-    print(f"[STEP 4] redu_table for {len(mids)} mri_id_ints")
-
-    fetch = _get_fetcher(sqlite_path, api_endpoint, timeout)
-    sql = "SELECT name FROM pragma_table_info('redu_table')"
-    redu_columns = fetch(sql)
-
-    redu_columns_list = redu_columns['name'].tolist()
-    columns_to_exclude = ['filename', 'TermsofPosition', 'ComorbidityListDOIDIndex', 'ENVOBroadScale', 'ENVOLocalScale', 'ENVOMediumScale', 'qiita_sample_name',
-                          'UniqueSubjectID', 'UBERONOntologyIndex', 'DOIDOntologyIndex', 'ENVOEnvironmentBiomeIndex', 'ENVOEnvironmentMaterialIndex', 'ENVOLocalScaleIndex', 'ENVOBroadScaleIndex',
-                          'ENVOMediumScaleIndex', 'classification', 'MS2spectra_count', 'InternalStandardsUsed', 'HumanPopulationDensity']
-    redu_columns_list = [col for col in redu_columns_list if col not in columns_to_exclude]
-
-    MAX_IDS_FOR_IN = 5000
-
-    if len(mids) <= MAX_IDS_FOR_IN:
-        redu_sql_tmpl = f"SELECT {', '.join(redu_columns_list)} FROM redu_table WHERE mri_id_int IN ({{ids}})"
-        redu_df = _batched_fetch(
-            redu_sql_tmpl,
-            mids,
-            fetch,
-            chunk_size=500,   # adjust as needed
-            paginate=True,
-            page_size=500000,
-            max_pages=None
-        )
-    else:
-        # print(f"[STEP 4] >{MAX_IDS_FOR_IN} mri_id_ints → full-table scan with pagination")
-        # redu_sql_all = f"SELECT {', '.join(redu_columns_list)} FROM redu_table"
-        # redu_df = _batched_fetch(
-        #     redu_sql_all,
-        #     None,             # table-mode: ignore IDs
-        #     fetch,
-        #     chunk_size=0,     # ignored in table-mode
-        #     paginate=True,
-        #     page_size=50000,
-        #     max_pages=None
-        # )
-        # # Filter locally (ensure type alignment)
-        # mids_str = list(map(str, mids))
-        # redu_df = redu_df[redu_df['mri_id_int'].isin(mids_str)]
-        print(f"[STEP 4] >{MAX_IDS_FOR_IN} mri_id_ints → using shared ReDU table cache")
-        redu_df_full = get_redu_table_cached(fetch, redu_columns_list, sqlite_path)
-        # Compare numerically on both sides: the cached ReDU frame types mri_id_int as int, float or
-        # object depending on the fetcher and on whether the table carries rows without an id (ReDU
-        # entries for files that FASSTrecords has not indexed), and a str/int mismatch silently
-        # yields an empty frame rather than an error.
-        mids_num = pd.to_numeric(pd.Series(list(mids)), errors="coerce").dropna().astype("int64")
-        ids = redu_df_full['mri_id_int']
-        if isinstance(ids.dtype, pd.CategoricalDtype):   # the cached table keeps it as categories
-            ids = ids.astype(object)
-        redu_ids = pd.to_numeric(ids, errors="coerce")
-        redu_df = decategorize(redu_df_full[redu_ids.isin(mids_num)])
-        # and keep the key numeric, so the merge onto the masst results below matches on type
-        redu_df['mri_id_int'] = pd.to_numeric(redu_df['mri_id_int'], errors="coerce").astype('Int64')
-
-    #Relocated from structureMASST.py to here
-
-
-    # subset results for sample matches table to best match by sample
-    df_masst_sorted = masst_df.sort_values(by=["cosine", "matching_peaks"], ascending=[False, False])
-    df_masst_unique = df_masst_sorted.drop_duplicates(subset="mri_id_int", keep="first")
+    # ReDU's values as text, a missing value as "None" (as the tables always showed them)
+    indexed_file = redu_df.set_index("mri_id_int")["_indexed_file"]
+    ids = redu_df["mri_id_int"].astype("Int64")
+    redu_df = _coerce_types_except_blobs(redu_df.drop(columns=["_indexed_file"]))
+    redu_df["mri_id_int"] = ids
+    best["mri_id_int"] = best["mri_id_int"].astype("Int64")
 
     if 'mri_id_int' in redu_df.columns:
-        redu_df = redu_df.copy()
-        redu_df['mri_id_int'] = pd.to_numeric(redu_df['mri_id_int'], errors="coerce").astype('Int64')
-        df_masst_unique = df_masst_unique.copy()
-        df_masst_unique['mri_id_int'] = pd.to_numeric(df_masst_unique['mri_id_int'],
-                                                      errors="coerce").astype('Int64')
-        # add query spectrum ID and scan ID to redu_df //could potentially move this into get_masst_and_redu_tables
         redu_df = redu_df.merge(
-            df_masst_unique[["mri_id_int", "scan_id", "query_spectrum_id", 'matching_peaks', 'cosine', 'Adduct', 'Precursor_MZ', 'inchikey_first_block', 'similar_library_spectra', 'unique_spectra_in_mri']],
+            best[["mri_id_int", "scan_id", "query_spectrum_id", 'matching_peaks', 'cosine', 'Adduct', 'Precursor_MZ', 'inchikey_first_block', 'similar_library_spectra', 'unique_spectra_in_mri']],
             on="mri_id_int",
-            how="left"
-            )
+            how="inner"
+            ).sort_values("mri_id_int", ignore_index=True)
 
         redu_df['similar_library_spectra'] = redu_df['similar_library_spectra'] + redu_df['unique_spectra_in_mri'] - 2
         # make integer
@@ -825,9 +759,10 @@ def get_masst_and_redu_tables(
 
         # make library usis for the links
         redu_df["lib_usi"] = redu_df["query_spectrum_id"].apply(library_usi)                    
-        # in every row add USI + :scan: + scan_id (as str)
+        # the scan, in the file FASST indexed: a copy can sit under another path
+        # than the one ReDU lists (mri)
         redu_df["scan_id"] = pd.to_numeric(redu_df["scan_id"], errors="raise").astype(int)
-        redu_df["USI"] = redu_df["mri"] + ":scan:" + redu_df["scan_id"].astype(str)
+        redu_df["USI"] = redu_df["mri_id_int"].map(indexed_file) + ":scan:" + redu_df["scan_id"].astype(str)
         redu_df["best_spectral_match"] = redu_df.apply(
             lambda row: build_spectraresolver_link(row["USI"], row["lib_usi"]),
             axis=1

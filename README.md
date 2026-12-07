@@ -8,7 +8,7 @@ The web app is a Rust server (`src/`, axum) that serves the browser UI
 | step | where |
 |---|---|
 | library search, exact structure and class (an index of the library table) | `src/library.rs` |
-| FASSTrecords search | `src/records.rs` (database through read-only pooled connections, `src/db.rs`) |
+| FASSTrecords search | `src/records.rs` (the release, a DuckDB file, through read-only pooled connections, `src/db.rs`) |
 | FASST search | `src/fasst.rs` |
 | ReDU annotation of the matches | `src/redu.rs` |
 | GeoMASST map | `src/geomasst/` (GeoMASST's own template and layers, `external/GeoMASST/geomasst/assets/`) |
@@ -36,11 +36,15 @@ container of the Celery era are no longer needed.
 Data everyone's searches use is held once, by the server, and shared by every
 search of every user:
 
-- the ReDU table (1.4 million rows): about 220 MB, kept compact (each column a
-  dictionary of its values and a one- or two-byte code per row);
-- an index of the library table by InChIKey block and ClassyFire class (about
-  60 MB): an exact or class search reads only its own rows instead of the whole
-  1.5-million-row table (0.2 s instead of several seconds). It also counts the
+- ReDU's metadata (1.46 million rows: `redu_table`, a row per file FASSTrecords
+  indexed, and `redu_unlinked`, the files it has not, which FASST mode needs),
+  kept compact (each column a dictionary of its values and a one- or two-byte
+  code per row). Copies of one acquisition that FASSTrecords indexed under other
+  paths (an mzML and an mzXML of the same raw file) have a row each under ReDU's
+  USI; they are one sample, which the results show once, with its best match;
+- an index of the library table by InChIKey block and ClassyFire class: an exact
+  or class search reads only its own rows instead of the whole
+  2.7-million-row table. It also counts the
   molecules a search for each class finds (at any of the four levels, with the
   spectra the search keeps), which the class list shows in grey and is sorted by;
 - LifeMASST's reference tables and local Wikidata copy, GeoMASST's template and
@@ -80,20 +84,22 @@ Environment: `PORT` (5000), `STRUCTUREMASST_PYTHON` (the conda env's python),
 `SESSION_DIR`, `WORKER_PROCESSES` (4), `SMARTS_API_KEY` (or `keys.env`),
 `MAX_BATCH_QUERIES` (100) and `MAX_BATCH_MB` (10) - the most molecules or
 spectra, and MB, a batch file (CSV or MGF) may have - `STRUCTUREMASST_CACHE_DIR`
-(`cache/`), `DB_CONNECTIONS` (8, database queries at once), `FASST_API_SERVER_URL`
+(`cache/`), `DB_CONNECTIONS` (8, database queries at once), `DB_THREADS` (the
+cores, at most 8: threads of one database query), `DB_MEMORY_LIMIT` (4GB, DuckDB's
+memory in the server; beyond it a query spills to `cache/duckdb_tmp`),
+`FASST_API_SERVER_URL`
 (`https://fasst2.gnps2.org`), `FASST_COMPAT_IN_FLIGHT` (100, FASST searches in
 flight at once for the whole server), `SESSION_IDLE_MINUTES` (20),
 `WORLDCOVER_CACHE_MB` (2048, GeoMASST's 10 m land cover images on disk),
 `WIKIDATA_REFRESH_DAYS` (30, see below; 0 keeps the copy as it is),
 `LIFEMASST_PLANT_MAPS` (off; 1 makes LifeMASST's maps of plant distributions
-again), plus `PATH_TO_SQLITE` and `LIFEMASST_SCRATCH` below.
+again), plus `FASSTRECORDS_DB` and `LIFEMASST_SCRATCH` below.
 
 The server keeps copies of the compact ReDU table and of the library index in
-`STRUCTUREMASST_CACHE_DIR` (about 12 and 15 MB): the first start after the
-database file changes reads the database (10 to 20 seconds), every later start
-reads the copies in about a second.
-Without the database on the machine, the Python worker asks the remote
-FASSTrecords API instead (slow; `PRELOAD_REDU=1` loads its ReDU table up front).
+`STRUCTUREMASST_CACHE_DIR`: the first start after the database file changes
+reads the database, every later start reads the copies in about a second. The
+app does not run without the database: the server refuses to start, saying where
+it looked.
 
 Development: `make ketcher` (download the structure editor), `make test`,
 `make run-local` (with `StructureMASST_env` active). After `requirements.yml`
@@ -130,9 +136,8 @@ The tree viewer has, under "Filter rows":
   sampled". Hovering an organism gives its ReDU files and, per molecule, "matched
   in 3 of 120 ReDU files of this species" (of this family on the Open Tree of
   Life tree, whose tips are matched by family). Both numbers come from ReDU's own
-  lineage columns - the files per taxon from the shared ReDU table (or, without
-  the database, LifeMASST's table of ReDU's organisms), the matched files from the
-  matches - so a file of several organisms counts for each on both sides and the
+  lineage columns - the files per taxon from the shared ReDU table, the matched
+  files from the matches - so a file of several organisms counts for each on both sides and the
   second never exceeds the first. (`masstCounts_*` and `file_count` of the merged
   table are not used for this: the first counts matched spectra, the second leaves
   out files of several organisms.) The command line's pages leave this out.
@@ -205,7 +210,7 @@ Two environment variables matter for a local (non-docker) checkout:
 
 | variable | what for |
 |---|---|
-| `PATH_TO_SQLITE` | where `masst_records.sqlite` is, when not in `database/` of the checkout (the folder docker mounts at `/app/database`). Without a database there the app asks the remote masst-records API for everything, which is much slower; the server's log says so at start. |
+| `FASSTRECORDS_DB` | where the FASSTrecords release (`masst_records.duckdb`) is, when not in `database/` of the checkout (the folder docker mounts at `/app/database`). The server, the Python worker and LifeMASST's setup all read it from there. |
 | `LIFEMASST_SCRATCH` | somewhere off the repo volume for bulky intermediates (the WCVP tables are ~500 MB of CSV, read once) |
 
 `external/LifeMASST/data/README.md` documents exactly what ships in git versus
@@ -219,19 +224,37 @@ be deleted.
 
 ### A new FASSTrecords database
 
-The database is built outside this repository; the app reads it as it is. When
-`masst_records.sqlite` is replaced (e.g. by one built from the GNPS2 library,
-`https://library.gnps2.org/api/exports/merged/All_GNPS/spectra`), the server's
-copies of the ReDU table and of the library index are rebuilt at its next start
-(they are named after the database file's size and modification time) and the old
-ones removed; nothing else needs to be done, as long as the tables keep these
-columns:
+The database is built outside this repository (masst_records_make_database);
+the app reads a release (1.1 or later) as it is, opened read-only with the
+DuckDB version that wrote it (1.4.5: the `duckdb` crate in `Cargo.toml`, the
+`duckdb` package in `requirements.yml`). Its `version_table` names the release
+and its date, which the search form shows (`/api/records`).
+
+To install a release, put it at `database/masst_records.duckdb` (or point
+`FASSTRECORDS_DB` at it) by moving a complete copy into place, and restart the
+server. A release is patched in place for point versions; do that to a copy, not
+to the file the server has open (DuckDB lets a file be written only while no
+one reads it). At the next start the server's copies of the ReDU table and of the
+library index are rebuilt (they are named after the database file's size and
+modification time) and the old ones removed. Nothing else needs to be done, as
+long as the tables keep these columns:
 
 | table | columns the app reads |
 |---|---|
-| `library_table` | `spectrum_id`, `spectrum_id_int`, `representative_spectrum_int` (one spectrum per cluster is searched), `InChIKey_smiles_firstBlock` (exact search), `classyfire_superclass/_class/_subclass/_direct_parent` (class search and list), `Smiles`, `Compound_Name`, `Adduct`, `Precursor_MZ`, `ExactMass`, `ppmBetweenExpAndThMass`, `msMassAnalyzer`, `Ion_Mode`, `collision_energy`, `GNPS_library_membership`; `fp_pattern`, `fp_morgan`, `fp_morgan_popcnt` (RDKit fingerprints, substructure and similarity search) |
-| `masst_table` | `spectrum_id_int`, `mri_id_int`, `scan_id`, `cosine`, `matching_peaks`, `annotation_rank` |
-| `redu_table` | as `bin/update_redu_table.py` writes it (`USI`, `mri_id_int`, the ReDU columns) |
+| `library_table` | `spectrum_id`, `spectrum_id_int`, `representative_spectrum_int` (one spectrum per cluster is searched), `InChIKey_smiles_firstBlock` (exact search), `classyfire_superclass/_class/_subclass/_direct_parent` (class search and list), `Smiles`, `Compound_Name`, `Adduct`, `Precursor_MZ`, `ExactMass`, `ppmBetweenExpAndThMass` (signed: 20 ppm either way is kept), `msMassAnalyzer`, `Ion_Mode`, `collision_energy`, `GNPS_library_membership`; `fp_pattern`, `fp_morgan`, `fp_morgan_popcnt` (RDKit fingerprints, substructure and similarity search); `representative_searched` where the release has it (whether FASSTrecords searched the cluster's representative). Its other columns are shown as they are, except `cluster_medoid` (the build's). |
+| `hits_by_spectrum` | `spectrum_id_int`, `mri_id_int`, `scan_id`, `cosine_pct` (the cosine in whole percents), `matching_peaks`, `annotation_rank`; ordered by spectrum |
+| `mri_table` | `mri_id_int`, `mri` (the path FASST indexed a file under: the scan links point there) |
+| `redu_table` | `USI`, `mri_id_int`, the ReDU columns: a row per indexed file (copies of one acquisition share ReDU's `USI`) |
+| `redu_unlinked` | `USI`, the ReDU columns: ReDU's files FASSTrecords has not indexed |
+| `fasst_search_log` | `spectrum_id_int`, `retrieve_error`: the representatives FASSTrecords searched (a row without `retrieve_error`), for releases without `representative_searched` |
+| `version_table` | `type`, `value`: `version`, `date`, `redu_last_modified` |
+
+A library spectrum has FASSTrecords matches only through its cluster's
+representative, and not every representative has been searched (release 1.1
+postponed the MassQL-derived spectra: 631,428 representatives). A FASSTrecords
+search names the spectra of each query whose representative was not searched, so
+that no matches for them reads as not searched rather than absent; FASST mode
+searches them.
 
 Values in either library's spelling are understood: spectrum ids `CCMSLIB...` and
 the GNPS2 library's `GNPS2LIB...` (both linked and searched in FASST as GNPS
@@ -242,29 +265,12 @@ case.
 
 ### Updating ReDU in the FASSTrecords database
 
-`bin/update_redu_table.py` replaces `redu_table` in the FASSTrecords database
-(`masst_records.sqlite`) with a fresh ReDU dump and links each ReDU row to the
-file FASSTrecords indexed: by exact path, and for converted copies
-(`ccms_peak/`, `gnps2_converted/`) of files ReDU lists under their original path
-(`peak/`, `raw/`, `updates/`) with the same rule FASST mode uses. It is a manual
-tool; neither the app nor its workflows run it.
-
-```bash
-curl -L -o redu_dump.tsv https://redu.gnps2.org/dump      # ~1.7 GB
-python bin/update_redu_table.py --dump redu_dump.tsv --keep-unmatched --drop-empty --dry-run
-python bin/update_redu_table.py --dump redu_dump.tsv --keep-unmatched --drop-empty
-```
-
-- The database path comes from `config.py` (`PATH_TO_SQLITE`, which the
-  environment variable of that name overrides), or `--db`.
-- `--keep-unmatched` keeps the ReDU rows of files FASSTrecords has not indexed
-  (FASST mode needs them); `--dry-run` reports what would change and writes nothing.
-- The previous table stays as `redu_table_bak_<date>`; renaming it back to
-  `redu_table` undoes the update.
-- With docker-compose the database is mounted read-only into the containers: run
-  the script on the host against `database/masst_records.sqlite`, then restart the
-  containers (the server preloads the ReDU table, and datasette opens the file as
-  immutable).
+ReDU's metadata is part of the release: the build links each ReDU row to the file
+FASSTrecords indexed (by exact path, and for converted copies of one acquisition
+under other paths), and keeps the rows it cannot link in `redu_unlinked` with the
+reason. To bring a finished release up to date with ReDU, its
+`refresh_release_redu.py` relinks a fresh ReDU dump and records a new point
+version; then install the release as above. The app does not change ReDU itself.
 
 ### Links: session and search settings in the address
 
@@ -408,9 +414,9 @@ the screen's size) - the view, colours and filters as they are, each map's title
 the legend and the credits; land cover at 10 m is left out - or their sites as a
 table (CSV: coordinates, material, matched files, files at the site, detection
 rate, molecules, dates, depths, datasets, whether in view, links). The credits
-give the date of the ReDU metadata: the day `bin/update_redu_table.py` last
-replaced the database's ReDU table (it stamps the table's index with it), else the
-database file's date.
+give the date of the ReDU metadata: the day of the ReDU dump the release was
+linked with (`version_table`'s `redu_last_modified`), else the database file's
+date.
 
 The GeoMASST page shows the session's last map again when it is opened, and asks
 only for what it shows (`/api/geomasst/status`: the session's result names, the

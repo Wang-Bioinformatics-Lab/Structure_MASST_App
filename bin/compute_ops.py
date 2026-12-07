@@ -38,11 +38,6 @@ def _load_config():
 CONFIG = _load_config()
 
 
-def _fetcher():
-    from bin.run_masstRecords_queries import _get_fetcher
-    return _get_fetcher(CONFIG.PATH_TO_SQLITE, CONFIG.MASSTRECORDS_ENDPOINT, CONFIG.MASSTRECORDS_TIMEOUT)
-
-
 # ---------------------------------------------------------------------------
 # Table helpers: tables travel as {"columns": [...], "rows": [[...], ...]}
 # ---------------------------------------------------------------------------
@@ -186,13 +181,9 @@ def op_prep_status(args):
 # Searches
 # ---------------------------------------------------------------------------
 
-def op_molecule_classes(args):
-    from bin.shared_data import get_molecule_classes_cached
-    df = get_molecule_classes_cached(_fetcher())
-    return df["class_label"].astype(str).tolist() if df is not None else []
-
-
 def op_library_table(args):
+    """Library spectra of a substructure or similarity search (RDKit). Exact and
+    class searches run in the server (src/library.rs)."""
     from bin.run_masstRecords_queries import get_library_table
     df = get_library_table(
         smiles=args["smiles"],
@@ -200,67 +191,9 @@ def op_library_table(args):
         tanimoto_threshold=args.get("tanimoto_threshold"),
         allowed_formula=args.get("allowed_formula"),
         allowed_elements=args.get("allowed_elements"),
-        sqlite_path=CONFIG.PATH_TO_SQLITE,
-        api_endpoint=CONFIG.MASSTRECORDS_ENDPOINT,
-        timeout=CONFIG.MASSTRECORDS_TIMEOUT,
+        sqlite_path=CONFIG.FASSTRECORDS_DB,
     )
     return _df_to_table(df)
-
-
-def op_masst_and_redu(args):
-    from bin.run_masstRecords_queries import get_masst_and_redu_tables
-    _, redu_df = get_masst_and_redu_tables(
-        _table_to_df(args["table"]),
-        cosine_threshold=float(args["cosine_threshold"]),
-        matching_peaks=int(args["matching_peaks"]),
-        min_annotation_rank=int(args.get("min_annotation_rank", 0)),
-        sqlite_path=CONFIG.PATH_TO_SQLITE,
-        api_endpoint=CONFIG.MASSTRECORDS_ENDPOINT,
-        timeout=CONFIG.MASSTRECORDS_TIMEOUT,
-        chunk_size=int(args.get("chunk_size", 200)),
-    )
-    return _df_to_table(redu_df)
-
-
-def op_fasst_health(args):
-    from bin.api_health import test_fasst_api_search_nonblocking
-    return test_fasst_api_search_nonblocking()
-
-
-def _fasst_kwargs(args):
-    return dict(
-        database=args.get("database", "metabolomicspanrepo_index"),
-        precursor_mz_tol=float(args["precursor_mz_tol"]),
-        fragment_mz_tol=float(args["fragment_mz_tol"]),
-        min_cos=float(args["min_cos"]),
-        matching_peaks=int(args["matching_peaks"]),
-        analog=bool(args["analog"]),
-        modimass=args.get("modimass"),
-        elimination=bool(args.get("elimination", False)),
-        addition=bool(args.get("addition", False)),
-        modification_condition=args.get("modification_condition"),
-        sqlite_path=CONFIG.PATH_TO_SQLITE,
-        api_endpoint=CONFIG.MASSTRECORDS_ENDPOINT,
-        timeout=CONFIG.MASSTRECORDS_TIMEOUT,
-        output_folder=args.get("output_folder"),
-        score=args.get("score") or "cosine",
-        reverse=args.get("reverse") or "index",
-    )
-
-
-def op_raw_data_matches(args):
-    """FASST matches with ReDU metadata, plus the spectra FASST could not search."""
-    from bin.workflow_stepwise import retrieve_raw_data_matches
-    failed = []
-    _, redu_df = retrieve_raw_data_matches(_table_to_df(args["table"]), failures=failed, **_fasst_kwargs(args))
-    return {"table": _df_to_table(redu_df), "failed": failed}
-
-
-def op_raw_data_matches_from_peaks(args):
-    from bin.workflow_stepwise import retrieve_raw_data_matches_from_peaks
-    failed = []
-    _, redu_df = retrieve_raw_data_matches_from_peaks(args["spectra"], failures=failed, **_fasst_kwargs(args))
-    return {"table": _df_to_table(redu_df), "failed": failed}
 
 
 # ---------------------------------------------------------------------------
@@ -288,14 +221,6 @@ def op_dedup_molecules(args):
     df = pd.read_csv(args["in_path"], sep="\t")
     df.drop_duplicates(subset=["name"]).to_csv(args["out_path"], sep="\t", index=False)
     return args["out_path"]
-
-
-def op_geomasst_background(args):
-    """GeoMASST's background layer when the server has no database: ReDU's
-    environmental samples with coordinates and a material, from the API. The
-    server asks once and keeps it (AppState::geo_background in src/main.rs)."""
-    from bin.plotting import load_environmental_context
-    return _df_to_table(load_environmental_context(None))
 
 
 def op_mol_pngs(args):
@@ -406,15 +331,9 @@ LIGHT_OPS = {
     "pattern_fp": op_pattern_fp,
 }
 HEAVY_OPS = {
-    "molecule_classes": op_molecule_classes,
     "library_table": op_library_table,
-    "masst_and_redu": op_masst_and_redu,
-    "fasst_health": op_fasst_health,
-    "raw_data_matches": op_raw_data_matches,
-    "raw_data_matches_from_peaks": op_raw_data_matches_from_peaks,
     "lifemasst_setup": op_lifemasst_setup,
     "dedup_molecules": op_dedup_molecules,
-    "geomasst_background": op_geomasst_background,
     "substructure_hits": op_substructure_hits,
     "mol_pngs": op_mol_pngs,
 }
@@ -433,32 +352,3 @@ def run_op(op, args):
     finally:
         import gc
         gc.collect()
-
-
-# ---------------------------------------------------------------------------
-# Preload (run once in the forkserver, see bin/compute_preload.py)
-# ---------------------------------------------------------------------------
-
-def preload_redu_table():
-    """Same preload (and column list) as the Celery worker_init in tasks.py."""
-    from bin.shared_data import get_redu_table_cached
-
-    fetch = _fetcher()
-    redu_columns_list = fetch("SELECT name FROM pragma_table_info('redu_table')")["name"].tolist()
-    columns_to_exclude = [
-        "filename", "TermsofPosition", "ComorbidityListDOIDIndex",
-        "ENVOBroadScale", "ENVOLocalScale", "ENVOMediumScale", "qiita_sample_name",
-        "UniqueSubjectID", "UBERONOntologyIndex", "DOIDOntologyIndex", "ENVOEnvironmentBiomeIndex",
-        "ENVOEnvironmentMaterialIndex", "ENVOLocalScaleIndex", "ENVOBroadScaleIndex",
-        "ENVOMediumScaleIndex", "classification", "MS2spectra_count",
-        "InternalStandardsUsed", "HumanPopulationDensity",
-    ]
-    redu_columns_list = [c for c in redu_columns_list if c not in columns_to_exclude]
-    print("[INIT] Preloading ReDU table...")
-    get_redu_table_cached(fetch, redu_columns_list, CONFIG.PATH_TO_SQLITE)
-    print("[INIT] Preload complete.")
-
-
-def preload_molecule_classes():
-    from bin.shared_data import get_molecule_classes_cached
-    get_molecule_classes_cached(_fetcher())
