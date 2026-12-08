@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use crate::external;
+use crate::paging;
 use crate::plots;
 use crate::session::SessionRef;
 use crate::table::Table;
@@ -96,6 +97,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/results/remove-unmatched", post(remove_unmatched))
         .route("/api/results/values", get(result_values))
         .route("/api/results/sankey", post(result_sankey))
+        .route("/api/table/rows", post(table_rows))
+        .route("/api/table/csv", post(table_csv))
         .route("/api/domainmasst", post(domainmasst))
         .route("/api/domainmasst/files", get(domainmasst_files))
         .route("/api/prep/{tool}", get(prep_status).post(prep_run))
@@ -136,6 +139,9 @@ async fn new_session(State(app): State<Arc<AppState>>, body: axum::body::Bytes) 
     Ok(Json(json!({"sid": app.sessions.create()?, "resumed": false})))
 }
 
+/// The session for the page. A table of more than TABLE_INLINE_ROWS rows comes
+/// without its rows, which the page asks /api/table/rows for (src/paging.rs),
+/// and a molecule's library spectra only for the InChIKeys the page shows.
 async fn state(Sess(sid, s): Sess) -> ApiResult<Json<Value>> {
     let s = s.lock().await;
     let groups: Vec<Value> = s
@@ -147,13 +153,18 @@ async fn state(Sess(sid, s): Sess) -> ApiResult<Json<Value>> {
             json!({
                 "name": name,
                 "overview": g.overview,
-                "spectra": g.spectra.iter().map(|(ik, t)| json!({"ik": ik, "table": t})).collect::<Vec<_>>(),
+                "spectra": g.spectra.iter().take(paging::IK_TABS)
+                    .map(|(ik, t)| json!({"ik": ik, "table": paging::state_table(t, paging::TableRef::spectra(name, ik))}))
+                    .collect::<Vec<_>>(),
+                "ik_total": g.spectra.len(),
                 "total_spectra": all.len(),
                 "sankey": if all.is_empty() { None } else { plots::library_sankey(&all) },
             })
         })
         .collect();
-    let raw = s.data.raw_results.as_ref().map(|r| r.iter().map(|(name, t)| json!({"name": name, "table": t})).collect::<Vec<_>>());
+    let raw = s.data.raw_results.as_ref().map(|r| {
+        r.iter().map(|(name, t)| json!({"name": name, "table": paging::state_table(t, paging::TableRef::raw(name))})).collect::<Vec<_>>()
+    });
     Ok(Json(json!({
         "sid": sid,
         "query_table": s.data.query_table,
@@ -413,6 +424,30 @@ async fn result_sankey(Sess(_, s): Sess, Json(req): Json<SankeyReq>) -> ApiResul
     Ok(Json(plots::raw_data_sankey(t, &req.cols)))
 }
 
+/// One page of a table /api/state sent without its rows, sorted and filtered.
+async fn table_rows(Sess(_, s): Sess, Json(req): Json<paging::PageReq>) -> ApiResult<Json<Value>> {
+    let s = s.lock().await;
+    let t = req.at.find(&s.data).ok_or_else(|| ApiError::bad("This table is no longer in the session."))?;
+    Ok(Json(paging::page(t, &req)?))
+}
+
+#[derive(Deserialize)]
+struct CsvReq {
+    #[serde(flatten)]
+    at: paging::TableRef,
+    /// what the file is called (made safe and at most 200 characters long)
+    file_name: String,
+}
+
+/// A table /api/state sent without its rows, as a CSV file in the session
+/// folder: the page downloads it from /api/files/ like the session's other files.
+async fn table_csv(Sess(_, s): Sess, Json(req): Json<CsvReq>) -> ApiResult<Json<Value>> {
+    let s = s.lock().await;
+    let t = req.at.find(&s.data).ok_or_else(|| ApiError::bad("This table is no longer in the session."))?;
+    let file = tokio::task::block_in_place(|| paging::write_csv(t, &s.dir, &req.file_name))?;
+    Ok(Json(json!({"file": file})))
+}
+
 // ---------------------------------------------------------------------------
 // Downstream tools
 // ---------------------------------------------------------------------------
@@ -600,6 +635,21 @@ async fn session_file(Sess(_, s): Sess, AxPath(path): AxPath<String>) -> Respons
         return StatusCode::NOT_FOUND.into_response();
     }
     let full = dir.join(rel);
+    if full.extension().is_some_and(|e| e == "csv") {
+        // a table written for download (src/paging.rs) can be hundreds of MB: it
+        // is sent as it is read, not read into memory first
+        use tower::ServiceExt;
+        let resp = match tower_http::services::ServeFile::new(&full).oneshot(axum::http::Request::new(Body::empty())).await {
+            Ok(r) => r,
+            Err(e) => match e {},
+        };
+        let mut resp = resp.map(Body::new);
+        let fname = full.file_name().and_then(|n| n.to_str()).unwrap_or("table.csv");
+        if let (true, Ok(v)) = (resp.status().is_success(), HeaderValue::from_str(&format!("attachment; filename=\"{fname}\""))) {
+            resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+        }
+        return resp;
+    }
     let Ok(bytes) = tokio::fs::read(&full).await else { return StatusCode::NOT_FOUND.into_response() };
     let ctype = match full.extension().and_then(|e| e.to_str()).unwrap_or("") {
         "html" => "text/html; charset=utf-8",

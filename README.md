@@ -91,7 +91,8 @@ memory in the server; beyond it a query spills to `cache/duckdb_tmp`),
 (`https://fasst2.gnps2.org`), `FASST_COMPAT_IN_FLIGHT` (100, FASST searches in
 flight at once for the whole server), `FASST_MASSQL_MAX_MATCHES` (100000, the
 most matching scans FASST2 returns for one MassQL query; it allows no more),
-`SESSION_IDLE_MINUTES` (20),
+`SESSION_IDLE_MINUTES` (20), `TABLE_INLINE_ROWS` (10000, the most rows of a table
+the page gets whole; see "Big tables" below),
 `WORLDCOVER_CACHE_MB` (2048, GeoMASST's 10 m land cover images on disk),
 `WIKIDATA_REFRESH_DAYS` (30, see below; 0 keeps the copy as it is),
 `LIFEMASST_PLANT_MAPS` (off; 1 makes LifeMASST's maps of plant distributions
@@ -358,6 +359,22 @@ and a count ("3 of 17") shows where you are. Nothing is hidden, and the order
 follows the table's sorting. Columns of links or structure images have no field
 (`tableFind` in `static/common.js`).
 
+### Big tables
+
+A table of more than `TABLE_INLINE_ROWS` (10,000) rows, such as the raw data
+matches of a broad molecule class (Benzenoids: 275,689 rows, 830 MB as JSON),
+comes to the page a page at a time (100 rows; 50 to 1,000 with the selector under
+the table), which the server sorts and filters (`src/paging.rs`, `POST
+/api/table/rows`). Smaller tables come whole, as the rest of the session does. In
+a big table the find fields show only the rows that contain their text, with how
+many of all rows do, instead of jumping between them. Rows chosen stay chosen from
+page to page, and the row actions apply to all of them (the box in the header
+chooses the rows of the page shown). "Download CSV" has the server write the whole
+table into the session folder's `tables/` (`POST /api/table/csv`) and downloads it
+from there; those files go after 10 minutes once another is written, when the
+session leaves the memory, and when the server starts. A molecule's library
+spectra come for the first 100 InChIKeys, the ones the page shows.
+
 The raw data results hide the columns in which no row has a value, where every
 row says "missing value" (how ReDU marks metadata that was not given): usually
 15 to 23 of their 79 columns. Next to the row count it says how many are hidden,
@@ -389,8 +406,8 @@ server's address is registered with the FASST operators as a collaborator.
 
 ### MassQL queries
 
-The search input also takes a MassQL query: typed into the MassQL field, picked
-from the MassQL Compendium in the list above it, or as a batch CSV row whose
+The search input also takes a MassQL query: typed into the MassQL box, picked
+from the MassQL Compendium in the list under it, or as a batch CSV row whose
 query starts with `QUERY` (or whose `type` is `massql`). FASST2 runs it as
 written over all the public raw data it indexes (`/api/v2/massql`,
 `src/fasst.rs`): the query's own conditions decide what matches, so it has no
@@ -420,18 +437,23 @@ says so when it refuses a query. A query sees the peaks FASST2 keeps of each
 spectrum, the 6 largest per 50 Da with none within 17 Da of the precursor.
 FASST2 returns at most 100,000 matching scans (`FASST_MASSQL_MAX_MATCHES`) and
 stops a query after 15 minutes; the results are then the samples of the scans
-found until then, and the page says so, as it shows FASST2's own warnings.
+found until then, and the page says so. It also shows FASST2's own warnings,
+except its note that queries see the stored peaks, which the MassQL box's help
+gives.
 Clients that are not FASST collaborators may run one MassQL query at a time
 (`GET /api/v2/limits`); StructureMASST queues its users' queries to stay within
 that.
 
-The list above the MassQL field offers the queries of the [MassQL
+The MassQL box is one line high, as the other boxes of the search input; clicked,
+it opens over their row as a larger editor, with a list under it that offers the
+queries of the [MassQL
 Compendium](https://github.com/Wang-Bioinformatics-Lab/MassQL_Dashboard)
 (`assets/compendium.xlsx`, the queries GNPS2's MassQL dashboard collects) that
 use MS2 scans only, with MS2PROD, MS2NL and MS2PREC conditions (the precursor
 m/z the one MS1 value), and that FASST2 runs. Picking one puts it into the
-field, named after its description (a ChemEcho query after its class and
-ionization mode), and the page names its authors and its example analysis. The
+box, named after its description (a ChemEcho query after its class and
+ionization mode), and the page names its authors and its example analysis; the
+box, closed, shows that first line. The
 list is `static/massql_compendium.json`, which `bin/update_massql_compendium.py`
 writes (`make massql-compendium`): it reads the workbook at its latest commit,
 leaves out the queries with MS1 data or conditions or ion mobility, and asks

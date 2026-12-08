@@ -197,23 +197,30 @@ const SearchUI = (() => {
       const smilesInput = h("input", { type: "text", id: id("smiles"), placeholder: "Enter SMILES or SMARTS", autocomplete: "off", spellcheck: "false" });
       const classSel = h("select", { id: id("class") }, h("option", { value: "" }, ""));
       const usiInput = h("input", { type: "text", id: id("usi"), placeholder: "mzspec:...", autocomplete: "off", spellcheck: "false" });
-      const massqlInput = h("textarea", { id: id("massql"), class: "code", rows: 2, autocomplete: "off", spellcheck: "false",
-        placeholder: "QUERY scaninfo(MS2DATA) WHERE MS2PREC=195.0877:TOLERANCEMZ=0.01 AND MS2PROD=138.0662:TOLERANCEMZ=0.01" });
+      // MassQL: a box like the others, one line high; clicked, it opens over the
+      // row of boxes, as wide as the row, with the compendium's queries to pick from
+      const massqlHint = { closed: "Write a query…",
+        open: "QUERY scaninfo(MS2DATA) WHERE MS2PREC=195.0877:TOLERANCEMZ=0.01 AND MS2PROD=138.0662:TOLERANCEMZ=0.01" };
+      const massqlInput = h("textarea", { id: id("massql"), class: "code", rows: 1, autocomplete: "off", spellcheck: "false",
+        placeholder: massqlHint.closed });
       const compSel = h("select", { id: id("compendium"), "aria-label": "MassQL Compendium query" }, h("option", { value: "" }, ""));
       const compHelp = h("span", { class: "help", title: "The GNPS2 MassQL Compendium's queries of MS2 scans." }, " ⓘ");
       const compPick = h("div", { class: "massql-pick hidden" }, compSel, compHelp);
       const compAbout = h("div", { class: "small muted massql-about" });
+      const massqlPop = h("div", { class: "massql-pop" }, massqlInput, h("div", { class: "massql-more" }, compPick, compAbout));
+      const massqlBox = h("div", { class: "massql-box" }, massqlPop);
       const fileInput = h("input", { type: "file", accept: this.opts.mgf ? ".csv,.mgf,text/csv" : ".csv,text/csv" });
       const fileName = h("div", { class: "small muted", style: "margin-top:0.4rem" });
-      const limitText = h("span");
+      // an example of each kind of batch file the page takes; the limits on hover
+      const example = (ext) => h("a", { href: `/static/examples/structuremasst_batch_example.${ext}`,
+        download: `structuremasst_batch_example.${ext}` }, ext.toUpperCase());
+      const limitHelp = h("span", { class: "help" }, " ⓘ");
       limits().then((l) => {
-        limitText.textContent = ` Up to ${l.batch_queries} ${this.opts.mgf ? "molecules or spectra" : "molecules"} and ${l.batch_mb} MB per file; for more, reach out to us to run it locally.`;
+        limitHelp.title = `Up to ${l.batch_queries} ${this.opts.mgf ? "molecules or spectra" : "molecules"} and ${l.batch_mb} MB per file; for more, reach out to us to run it locally.`;
       });
       const pop = h("div", { class: this.opts.batchBelowName ? "popover-body left hidden" : "popover-body hidden" },
-        h("p", { class: "small", style: "margin-top:0" }, this.opts.mgf
-          ? "Drop a CSV (name + query/smiles columns) or MGF file for batch search."
-          : "Drop CSV file for batch search (query/name or smiles/name).",
-          " The query column can also hold MassQL queries (QUERY …).", limitText),
+        h("p", { class: "small", style: "margin-top:0" }, "Download an example: ", example("csv"),
+          this.opts.mgf ? [" · ", example("mgf")] : null, limitHelp),
         fileInput,
         h("div", { class: "btn-row" }, h("button", { type: "button", onclick: () => { this.file = null; fileInput.value = ""; fileName.textContent = ""; } }, "Remove file")));
       const batch = h("div", { style: this.opts.batchBelowName ? "margin-top:0.8rem" : "" },
@@ -238,8 +245,8 @@ const SearchUI = (() => {
       const col = (...c) => h("div", {}, ...c);
       const or = () => h("div", { class: "or" }, "or");
       const help = (t) => h("span", { class: "help", title: t }, " ⓘ");
-      container.append(h("div", { class: "input-row input-row-4" },
-        col(h("label", { class: "field", for: id("name") }, "Type a chemical name to search PubChem"), nameInput, nameSuggest, nameStatus,
+      const row = h("div", { class: "input-row input-row-5" },
+        col(h("label", { class: "field", for: id("name") }, "Chemical name", help("Type a chemical name to search PubChem for its structure.")), nameInput, nameSuggest, nameStatus,
             this.opts.batchBelowName ? batch : ""),
         or(),
         col(h("label", { class: "field", for: id("smiles") }, "SMILES/SMARTS",
@@ -250,21 +257,53 @@ const SearchUI = (() => {
               help("Select a (Classyfire) molecule class to find spectra for all molecules in this class. The grey number is how many molecules with spectra the library has in the class. This is under development and not comprehensive yet.")),
             classSel),
         or(),
-        col(h("label", { class: "field", for: id("usi") }, "USI", help("Provide a USI to directly search this spectrum. No structure is required.")), usiInput)));
-      container.append(h("div", { class: "input-below" }, h("div", { class: "or" }, "or"),
-        h("label", { class: "field", for: id("massql") }, "MassQL query",
+        col(h("label", { class: "field", for: id("usi") }, "USI", help("Provide a USI to directly search this spectrum. No structure is required.")), usiInput),
+        or(),
+        col(h("label", { class: "field", for: id("massql") }, "MassQL query",
           help("Search all public raw data with a MassQL query, run by FASST2 as written. No structure is required. " +
             "FASST2 runs MS2PROD and MS2PREC conditions with their qualifiers (neutral losses, MS2NL, not yet) and needs a narrow one: " +
             "MS2PROD windows of at most 10 Da in all, or MS2PREC windows of at most 2 Da. It sees the peaks it indexes " +
             "(the 6 most intense per 50 Da, none within 17 Da of the precursor) and returns at most 100,000 matching scans. " +
             "A first line '# name' names the query. Queries joined with ||| run one after the other; " +
             "the scans any of them matches are the results.")),
-        compPick, massqlInput, compAbout));
+          massqlBox));
+      container.append(row);
       if (!this.opts.batchBelowName) container.append(batch);
       this.preview = h("div");
       container.append(this.preview);
 
-      this.el = { nameInput, nameSuggest, nameStatus, smilesInput, classSel, usiInput, massqlInput, compSel, compPick, compAbout };
+      this.el = { nameInput, nameSuggest, nameStatus, smilesInput, classSel, usiInput, massqlInput, massqlPop, compSel, compPick, compAbout };
+      const isOpen = () => massqlPop.classList.contains("open");
+      // as wide as the row, the box's padding over its edges (style.css)
+      const fit = () => { massqlPop.style.width = `${row.getBoundingClientRect().width + 18}px`; };
+      const openMassql = () => {
+        if (isOpen()) return;
+        massqlBox.style.height = `${massqlBox.getBoundingClientRect().height}px`; // the row keeps its height
+        fit();
+        massqlPop.classList.add("open");
+        massqlInput.placeholder = massqlHint.open;
+        this.sizeMassql();
+      };
+      const closeMassql = () => {
+        if (!isOpen()) return;
+        massqlPop.classList.remove("open");
+        massqlPop.style.width = "";
+        massqlBox.style.height = "";
+        massqlInput.placeholder = massqlHint.closed;
+        this.sizeMassql();
+        massqlInput.scrollTop = 0; // its first line: a compendium query's name
+        massqlInput.scrollLeft = 0;
+      };
+      massqlInput.addEventListener("focus", openMassql);
+      massqlInput.addEventListener("input", () => this.sizeMassql());
+      massqlInput.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") { e.preventDefault(); massqlInput.blur(); closeMassql(); }
+      });
+      // it closes when the page is clicked elsewhere or the keyboard moves on; it
+      // covers what is under it, so closing it moves nothing on the page
+      document.addEventListener("pointerdown", (e) => { if (isOpen() && !e.composedPath().includes(massqlBox)) closeMassql(); });
+      massqlBox.addEventListener("focusout", (e) => { if (e.relatedTarget && !massqlBox.contains(e.relatedTarget)) closeMassql(); });
+      window.addEventListener("resize", () => { if (isOpen()) fit(); });
       nameInput.addEventListener("change", () => this.onName());
       nameSuggest.querySelector("select").addEventListener("change", (e) => this.onChoice(e.target.value));
       smilesInput.addEventListener("change", () => this.onSmiles());
@@ -280,6 +319,8 @@ const SearchUI = (() => {
         compSel.append(...c.offered.map((q) => h("option", { value: q.name, "data-note": q.by || null, "data-about": q.description }, q.name)));
         compHelp.title = compendiumHelp(c);
         compPick.classList.remove("hidden");
+        massqlHint.closed = "Write a query or pick one…";
+        if (!isOpen()) massqlInput.placeholder = massqlHint.closed;
         this.syncCompendium(); // only these: the other boxes may be being typed in
         released().then(() => this.syncAbout());
       });
@@ -322,10 +363,18 @@ const SearchUI = (() => {
 
     // who wrote the query, and the box's height for it
     syncAbout() {
-      const { massqlInput, compAbout } = this.el;
       const q = this.compendiumQuery();
-      compAbout.replaceChildren(...(q ? compendiumAbout(q, this.comp) : []));
-      massqlInput.rows = Math.min(10, Math.max(2, this.st.massql.split("\n").length));
+      this.el.compAbout.replaceChildren(...(q ? compendiumAbout(q, this.comp) : []));
+      this.sizeMassql();
+    }
+
+    // one line high, as the other boxes; opened, as high as the query with its
+    // wrapped lines (4 to 12 lines)
+    sizeMassql() {
+      const { massqlInput: ta, massqlPop } = this.el;
+      if (!massqlPop.classList.contains("open")) { ta.rows = 1; return; }
+      ta.rows = 4;
+      while (ta.rows < 12 && ta.scrollHeight > ta.clientHeight) ta.rows += 1;
     }
 
     // the suggestions and the name's warning, which change the page's height

@@ -343,7 +343,7 @@ fn modified(p: &Path) -> SystemTime {
 
 /// Tables as one CSV table: every column any of them has, in order of
 /// appearance, empty where a table lacks it.
-fn write_tables(w: &mut dyn Write, tables: &[&Table]) -> io::Result<()> {
+pub(crate) fn write_tables(w: &mut dyn Write, tables: &[&Table]) -> io::Result<()> {
     let mut columns: Vec<&str> = Vec::new();
     for t in tables {
         for c in &t.columns {

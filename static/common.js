@@ -270,6 +270,12 @@ const SMA = (() => {
         title: "Every result of this session (tables, trees, maps) in one compressed ZIP file." }, "⬇ Download results"),
       h("div", { class: "download-note small muted", id: "download-note" }),
       h("div", { class: "contributors", html: "<strong>Contributors</strong><br>Yasin El Abiead (BOKU University)<br>Wilhan Nunes (UCSD)<br>Mingxun Wang (UCR)<br>" }),
+      h("div", { class: "cite" },
+        h("strong", {}, "Cite:"), h("br"),
+        "If you use StructureMASST in your research and want its development to continue, please cite:", h("br"),
+        h("a", { href: "https://www.nature.com/articles/s41587-026-03082-8", target: "_blank", rel: "noopener" },
+          "Structure-centric searching enables global mapping of the public metabolome"),
+        ". Nature Biotechnology (2026)."),
     );
     const toggle = h("button", { class: "sidebar-toggle", onclick: () => sidebar.classList.toggle("open") }, "☰ Menu");
     const wrapper = h("div", { class: "shell" }, sidebar, h("div", { class: "main-col", style: "flex:1;min-width:0" }, toggle, main));
@@ -535,6 +541,7 @@ const SMA = (() => {
   //   hideEmpty: [texts] hides the columns in which every row is empty or one of these texts
   //   (e.g. ReDU's "missing value"); they stay in the CSV download
   function makeTable(container, table, opts = {}) {
+    if (table.paged) return makePagedTable(container, table, opts);
     const wrap = h("div", { class: "table-wrap" });
     const tools = h("div", { class: "table-tools" });
     const target = h("div");
@@ -628,6 +635,195 @@ const SMA = (() => {
       tabulator: tab,
       hidden: hiddenNames,
       selected: () => tab.getSelectedData().map((d) => d.__i).sort((a, b) => a - b),
+    };
+  }
+
+  // A table too big for /api/state to send whole: it gave the table's columns,
+  // `total`, `empty_columns` and `paged` (which table it is). Tabulator shows one
+  // page at a time, which the server sorts and filters (POST /api/table/rows); the
+  // find fields show only the rows containing their text. Rows chosen stay chosen
+  // from page to page, by their place in the table (what row actions name).
+  function makePagedTable(container, table, opts = {}) {
+    const wrap = h("div", { class: "table-wrap" });
+    const tools = h("div", { class: "table-tools" });
+    const target = h("div");
+    const problem = h("div");
+    wrap.append(tools, target, problem);
+    container.append(wrap);
+
+    const cols = table.columns || [];
+    const links = opts.links || {};
+    const images = opts.images || {};
+    const hidden = new Set(opts.hideEmpty ? table.empty_columns || [] : []); // column names
+    const textCols = cols.filter((c) => !links[c] && !images[c] && !hidden.has(c));
+    const str = (v) => (v === null || v === undefined ? null : String(v));
+
+    const terms = {}; // "*" or a column name -> the text typed for it
+    let marks = {};   // column name -> what its cells mark
+    const compile = () => {
+      marks = {};
+      for (const c of textCols) {
+        const ts = [terms["*"], terms[c]].filter(Boolean);
+        if (ts.length) marks[c] = new RegExp(`(${ts.map(reEscape).join("|")})`, "gi");
+      }
+    };
+    let tab = null;
+    const findTip = (where) => `Shows only the rows whose ${where} contains this text (case ignored). Esc: clear.`;
+    function bind(input, key) {
+      let timer = 0;
+      const apply = () => {
+        const v = input.value.trim();
+        if ((terms[key] || "") === v) return;
+        if (v) terms[key] = v;
+        else delete terms[key];
+        compile();
+        if (tab) tab.setPage(1);
+      };
+      input.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(apply, 300); });
+      input.addEventListener("keydown", (e) => {
+        e.stopPropagation(); // keys typed here are not the table's
+        if (e.key === "Enter") { e.preventDefault(); clearTimeout(timer); apply(); }
+        else if (e.key === "Escape" && input.value) { e.preventDefault(); clearTimeout(timer); input.value = ""; apply(); }
+      });
+      for (const ev of ["keyup", "mousedown", "click"]) input.addEventListener(ev, (e) => e.stopPropagation());
+      return input;
+    }
+
+    const columns = cols.map((c, j) => {
+      const title = (opts.titles || {})[c] || c;
+      const def = { title: escapeHtml(title), field: "c" + j, headerTooltip: true, maxWidth: 420 };
+      if (hidden.has(c)) {
+        def.visible = false;
+      } else if (links[c]) {
+        def.formatter = (cell) => {
+          const v = cell.getValue();
+          if (typeof v !== "string" || !/^https?:\/\//i.test(v)) return "";
+          const a = document.createElement("a");
+          a.href = v; a.target = "_blank"; a.rel = "noopener noreferrer"; a.textContent = links[c];
+          return a;
+        };
+        def.headerSort = false;
+      } else if (images[c]) {
+        def.formatter = (cell) => {
+          const v = cell.getValue();
+          if (!v) return "";
+          const img = document.createElement("img");
+          img.src = v; img.loading = "lazy";
+          img.width = images[c].width; img.height = images[c].height;
+          return img;
+        };
+        def.headerSort = false;
+        def.width = images[c].width + 16;
+        def.maxWidth = undefined;
+      } else {
+        def.formatter = (cell) => {
+          const s = str(cell.getValue());
+          return s === null ? NONE : markHtml(s, marks[c] || null);
+        };
+        // a field under the header: Tabulator places it; the server filters (no success() call)
+        def.headerFilter = () => bind(h("input", { type: "search", size: 1, class: "find-col", "aria-label": `Find in ${title}`,
+          title: findTip(title) }), c);
+        Object.assign(def, { headerFilterLiveFilter: false, headerFilterPlaceholder: "find…" });
+      }
+      return def;
+    });
+    if (opts.selectable) {
+      columns.unshift({
+        formatter: "rowSelection", titleFormatter: "rowSelection", hozAlign: "center",
+        headerSort: false, width: 40, frozen: true, cellClick: (e, cell) => cell.getRow().toggleSelect(),
+      });
+    }
+
+    const total = table.total || 0;
+    const countText = h("span", {}, `${total.toLocaleString("en-US")} rows`);
+    const count = h("span", { class: "muted", style: "margin-right:auto" }, countText);
+    const chosen = new Set(); // places in the table of the rows chosen, on any page
+    let loading = false;      // while a page replaces the last, its rows' selection events are not the user's
+    tab = new Tabulator(target, {
+      columns,
+      layout: "fitData",
+      height: opts.height || 440,
+      pagination: true,
+      paginationMode: "remote",
+      paginationSize: 100,
+      paginationSizeSelector: [50, 100, 500, 1000],
+      paginationCounter: "rows",
+      sortMode: "remote",
+      filterMode: "remote",
+      ajaxURL: "/api/table/rows",
+      ajaxRequestFunc: async (url, config, params) => {
+        loading = true;
+        problem.replaceChildren();
+        try {
+          const r = await api("/api/table/rows", { body: Object.assign({}, table.paged, {
+            page: params.page, size: params.size,
+            sort: (params.sort || []).map((s) => ({ col: cols[Number(s.field.slice(1))], desc: s.dir === "desc" })),
+            find: terms, fields: textCols,
+          }) });
+          countText.textContent = Object.keys(terms).length
+            ? `${r.matched.toLocaleString("en-US")} of ${r.total.toLocaleString("en-US")} rows contain the text`
+            : `${r.total.toLocaleString("en-US")} rows`;
+          const data = r.rows.map((row, k) => {
+            const o = { __i: r.index[k] };
+            row.forEach((v, j) => { o["c" + j] = v; });
+            return o;
+          });
+          return { last_page: r.last_page, last_row: r.matched, data };
+        } catch (e) {
+          loading = false;
+          problem.replaceChildren(msg("error", e.message));
+          return { last_page: 1, last_row: 0, data: [] };
+        }
+      },
+      selectableRows: opts.selectable ? true : false,
+      rowHeight: opts.rowHeight,
+      placeholder: "No rows",
+      columnDefaults: { resizable: true },
+    });
+    tab.on("rowSelected", (row) => { if (!loading) chosen.add(row.getData().__i); });
+    tab.on("rowDeselected", (row) => { if (!loading) chosen.delete(row.getData().__i); });
+    tab.on("dataProcessed", () => {
+      const again = tab.getRows().filter((row) => chosen.has(row.getData().__i));
+      if (again.length) tab.selectRow(again);
+      loading = false;
+    });
+
+    // the whole table as a CSV file, written by the server (a page has only its rows)
+    const csvBtn = h("button", {
+      onclick: async () => {
+        const label = csvBtn.textContent;
+        csvBtn.disabled = true;
+        csvBtn.textContent = "Preparing…";
+        problem.replaceChildren();
+        try {
+          const r = await api("/api/table/csv", { body: Object.assign({}, table.paged, { file_name: opts.name || "table" }) });
+          const a = h("a", { href: fileUrl(r.file), download: r.file.split("/").pop() });
+          document.body.append(a);
+          a.click();
+          a.remove();
+        } catch (e) {
+          problem.replaceChildren(msg("error", e.message));
+        } finally {
+          csvBtn.disabled = false;
+          csvBtn.textContent = label;
+        }
+      },
+    }, "Download CSV");
+    const hiddenNames = cols.filter((c) => hidden.has(c));
+    if (hiddenNames.length) {
+      const n = hiddenNames.length;
+      count.append(" · ", h("span", {
+        class: "hidden-cols",
+        title: `Not shown because no row has a value in ${n === 1 ? "it" : "them"} (the CSV download has ${n === 1 ? "it" : "them"}): ${hiddenNames.join(", ")}`,
+      }, `${n} empty column${n === 1 ? "" : "s"} hidden`));
+    }
+    const findAll = bind(h("input", { type: "search", class: "find-all", placeholder: "Find in table…", "aria-label": "Find in table",
+      title: findTip("text, in any column,") + " The fields under the column headers look in one column each." }), "*");
+    tools.append(count, findAll, csvBtn);
+    return {
+      tabulator: tab,
+      hidden: hiddenNames,
+      selected: () => [...chosen].sort((a, b) => a - b),
     };
   }
 

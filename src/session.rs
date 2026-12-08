@@ -131,7 +131,7 @@ impl SessionStore {
     }
 
     /// Drop sessions from memory that were idle for longer than `max_idle` (state
-    /// stays on disk). A session a running job still holds stays, so that the
+    /// stays on disk; tables written for download do not). A session a running job still holds stays, so that the
     /// job's results land in the same session object a later request sees.
     pub fn evict_idle(&self, max_idle: Duration) {
         let mut map = self.sessions.lock().unwrap();
@@ -140,7 +140,14 @@ impl SessionStore {
                 return true;
             }
             match s.try_lock() {
-                Ok(g) => g.last_access.elapsed() < max_idle,
+                Ok(g) => {
+                    let keep = g.last_access.elapsed() < max_idle;
+                    if !keep {
+                        // tables written for download stay only while the session is in use
+                        crate::paging::clear_downloads(&g.dir);
+                    }
+                    keep
+                }
                 Err(_) => true,
             }
         });

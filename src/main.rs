@@ -14,6 +14,7 @@ mod jobs;
 mod library;
 mod lifemasst;
 mod links;
+mod paging;
 mod plots;
 mod pyfmt;
 mod records;
@@ -369,6 +370,16 @@ async fn main() -> anyhow::Result<()> {
         cfg,
     });
     state.worker.start().await?;
+    {
+        // tables written for download before the server stopped (src/paging.rs)
+        let root = state.cfg.session_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let n = paging::clear_all_downloads(&root);
+            if n > 0 {
+                tracing::info!("Tables written for download removed from {n} session folders");
+            }
+        });
+    }
     // LifeMASST's local Wikidata copy, fetched again when it gets old
     lifemasst::keep_wikidata_current(state.clone());
     {

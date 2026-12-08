@@ -18,6 +18,7 @@ keys.env
 BATCH_INPUT_FORMAT_INSTRUCTIONS.txt
 Mambaforge-Linux-x86_64.sh
 *.mgf
+!static/examples/*.mgf
 
 # the compact ReDU table copy (bin/shared_data.py)
 cache/

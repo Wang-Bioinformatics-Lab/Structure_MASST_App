@@ -89,6 +89,9 @@ async function tableAction(path, body, statusBox) {
   }
 }
 
+// Rows of a table: a big one comes without them (its `total`; the page asks for them a page at a time).
+const nRows = (t) => (t.paged ? t.total : t.rows.length);
+
 // A MassQL query's result set holds the query (overview column "MassQL"), not spectra.
 const massqlOf = (g) => {
   const c = g.overview.columns.indexOf("MassQL");
@@ -149,11 +152,10 @@ function renderLibrary() {
 
       const ikBody = h("div", { class: "body" });
       tab.append(h("details", { class: "expander", open: true }, h("summary", {}, "Molecules by InChIKey"), ikBody));
-      let spectra = g.spectra;
-      if (spectra.length > 100) {
-        ikBody.append(msg("warning", `⚠️ Too many InChIKeys (${spectra.length}). Showing only the first 100.`));
-        spectra = spectra.slice(0, 100);
-      }
+      // the server sends the spectra of the first 100 InChIKeys (ik_total: all of them)
+      const spectra = g.spectra;
+      const nIk = g.ik_total || spectra.length;
+      if (nIk > spectra.length) ikBody.append(msg("warning", `⚠️ Too many InChIKeys (${nIk}). Showing only the first ${spectra.length}.`));
       tabs(ikBody, `ik_${g.name}`, spectra.map((sp) => ({
         key: sp.ik, label: sp.ik,
         render: (ikTab) => {
@@ -185,7 +187,7 @@ function renderRawPanel() {
   if (!state || !state.groups.length) { sec.replaceChildren(); return; }
   const molecules = state.groups.filter((g) => massqlOf(g) === null);
   const nQueries = state.groups.length - molecules.length;
-  const nSpectra = molecules.reduce((a, g) => a + g.spectra.reduce((b, s) => b + s.table.rows.length, 0), 0);
+  const nSpectra = molecules.reduce((a, g) => a + g.total_spectra, 0);
   if (!rawOpts) rawOpts = new RawOptions(rawPanel, "main", { cards: true, analogues: true });
   rawOpts.setForceFasst(!!state.direct_spectra, state.massql || null);
   const btn = h("button", { type: "button", disabled: rawRunning, onclick: () => searchRaw() }, "🔍 Search Raw Data");
@@ -257,7 +259,7 @@ function downstreamButton(label, path, body, opts = {}) {
 }
 
 function renderResultTab(tab, name, table, multi) {
-  const n = table.rows.length;
+  const n = nRows(table);
   tab.append(h("p", { html: md(`Retrieved **${n}** matching samples with ReDU metadata for **${name}**.`) }));
   if (!(table.columns.includes("mri_id_int") || table.columns.includes("mri")) || n === 0) {
     tab.append(msg("warning", "No ReDU metadata matches found."));
@@ -397,7 +399,7 @@ function renderResults() {
   sec.replaceChildren();
   if (!state || !state.raw_results || !state.groups.length) return;
   const results = state.raw_results;
-  if (!results.some((r) => r.table.rows.length > 0)) {
+  if (!results.some((r) => nRows(r.table) > 0)) {
     sec.append(msg("warning", "No raw data matches found. Please try a different query structure or adjust your search parameters."));
     return;
   }
@@ -413,9 +415,9 @@ function renderResults() {
   body.append(pruneStatus);
   tabs(body, "results", results.map((r) => ({ key: r.name, label: r.name, render: (tab) => renderResultTab(tab, r.name, r.table, results.length > 1) })));
 
-  if (results.length > 1 && results.some((r) => r.table.rows.length > 1)) {
+  if (results.length > 1 && results.some((r) => nRows(r.table) > 1)) {
     body.append(h("h5", {}, "Downstream tooling for all molecules"));
-    if (results.every((r) => r.table.rows.length > 1)) {
+    if (results.every((r) => nRows(r.table) > 1)) {
       body.append(downstreamButton("Populate DomainMASST with Molecule Co-occurrence", "/api/domainmasst", {}, {
         spin: "Running DomainMASSTs…", link: ["/domainmasst", "➡️ Click for DomainMASST Results"],
       }));

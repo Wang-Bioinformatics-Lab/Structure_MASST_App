@@ -1475,6 +1475,12 @@ fn and_list(ks: &[usize]) -> String {
     }
 }
 
+/// FASST2's warnings shown with a MassQL search's results: all but its note that
+/// queries see the peaks it stores, which the MassQL box's help gives instead.
+fn fasst2_warning_shown(w: &str) -> bool {
+    !w.trim_start().to_ascii_lowercase().starts_with("queries see the stored peaks")
+}
+
 /// What the user should know about a MassQL run: that FASST2 stopped one of its
 /// runs early, or that its scans are in files without ReDU metadata.
 fn massql_notes(name: &str, o: &fasst::MassqlOutcome) -> Vec<String> {
@@ -1652,7 +1658,7 @@ pub async fn raw_results_for(
                     for note in massql_notes(name, &out) {
                         ctx.warn(note);
                     }
-                    for w in out.warnings.iter().filter(|w| fasst2_said.insert(w.to_string())) {
+                    for w in out.warnings.iter().filter(|w| fasst2_warning_shown(w) && fasst2_said.insert(w.to_string())) {
                         ctx.warn(format!("FASST2: {w}"));
                     }
                     new_results.insert(name.clone(), massql_results(out.table, name));
@@ -2847,6 +2853,13 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
         assert_eq!(c.rows, vec![vec![json!("u2"), json!(0.9), json!(7), json!(0.002), json!(1)]]);
         let (_, with_massql) = cooccurrence_table(&IndexMap::from([("q".to_string(), massql.clone()), ("q2".to_string(), massql)])).unwrap();
         assert!(with_massql);
+    }
+
+    #[test]
+    fn fasst2s_note_on_its_stored_peaks_is_left_to_the_massql_help() {
+        assert!(!fasst2_warning_shown("queries see the stored peaks: the top 6 peaks per 50 Da window, fragments within 17 Da of \
+            the precursor removed; intensity qualifiers are relative to the raw spectrum's base peak / TIC (stored per spectrum)"));
+        assert!(fasst2_warning_shown("MS2PREC windows of more than 2 Da are slow"));
     }
 
     #[test]

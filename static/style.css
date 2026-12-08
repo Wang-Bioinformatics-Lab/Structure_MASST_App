@@ -44,6 +44,7 @@ a { color: #1c64c8; }
 .sidebar .download-results { display: block; width: 100%; margin-top: 8px; }
 .sidebar .download-note:not(:empty) { margin-top: 6px; }
 .sidebar .contributors { font-size: 0.85em; margin-top: 24px; }
+.sidebar .cite { font-size: 0.85em; margin-top: 14px; }
 .sidebar-toggle { display: none; }
 .main { flex: 1; min-width: 0; padding: 1rem 2vw 4rem; }
 
@@ -206,15 +207,32 @@ details.expander > .body { padding: 0 1rem 1rem; }
 .tabulator .tabulator-row .tabulator-cell.find-cur-cell { box-shadow: inset 0 0 0 2px #e9a23b; }
 .tabulator .tabulator-cell.find-cur-cell mark.find-mark { background: #f6b25c; }
 .tabulator { font-size: 0.85rem; border-radius: 8px; }
+/* the pages of a big table: compact, or Tabulator hides the page numbers for lack of room */
+.tabulator .tabulator-footer .tabulator-page-size { width: auto; font-size: 0.8rem; padding: 2px 6px; margin: 0 6px; }
+.tabulator .tabulator-footer .tabulator-paginator label { margin-left: 12px; }
+.tabulator .tabulator-footer button.tabulator-page { font-size: 0.8rem; padding: 2px 8px; border-radius: 6px; line-height: 1.3; }
+.tabulator .tabulator-footer button.tabulator-page.active { border-color: var(--primary); color: var(--primary); font-weight: 600; }
 .tabulator .tabulator-cell img { display: block; margin: auto; }
 .tabulator .tabulator-tableholder { background: #fff; scroll-padding-left: 48px; } /* a found cell is not hidden under the frozen selection column */
-.input-row-4 { grid-template-columns: 4fr 0.6fr 4fr 0.6fr 4fr 0.6fr 4fr; }
-/* the MassQL query, under the row of inputs */
-.input-below { margin-top: 0.5rem; }
-.input-below .or { margin: 0 0 0.25rem; text-align: left; }
-.massql-pick { display: flex; align-items: center; gap: 0.4rem; margin-bottom: 0.4rem; }
+.input-row-5 { grid-template-columns: 4fr 0.6fr 4fr 0.6fr 4fr 0.6fr 4fr 0.6fr 4fr; }
+/* the MassQL query: one line high, like the other boxes; clicked, it opens over
+   the row of boxes, as wide as the row (search.js), its text where it was */
+.massql-box { position: relative; }
+.massql-pop.open {
+  position: absolute; top: -9px; right: -9px; z-index: 40;
+  padding: 8px; background: #fff; border: 1px solid var(--border); border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.18);
+}
+/* closed: its first line alone, in a line as high as an input box (the next line starts below it) */
+.massql-pop:not(.open) textarea.code {
+  resize: none; overflow: hidden; white-space: pre; font: inherit; font-size: clamp(13px, 1.0vw, 17px);
+  padding-top: 0; padding-bottom: 0; line-height: calc(1.5em + 12px);
+}
+.massql-pop:not(.open) .massql-more { display: none; }
+.massql-more { margin-top: 0.5rem; }
+.massql-pick { display: flex; align-items: center; gap: 0.4rem; }
 .massql-pick .ts-wrapper { flex: 1; min-width: 0; }
-.massql-about:not(:empty) { margin-top: 0.3rem; }
+.massql-about:not(:empty) { margin-top: 0.4rem; }
 textarea {
   width: 100%; font: inherit; font-size: clamp(13px, 1.0vw, 17px); resize: vertical;
   padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px;
@@ -226,7 +244,7 @@ pre.massql {
   background: #f7f8fa; border: 1px solid var(--border); border-radius: 8px; padding: 0.6rem 0.8rem;
   white-space: pre-wrap; word-break: break-word; margin: 0.75rem 0;
 }
-@media (max-width: 900px) { .input-row-4 { grid-template-columns: 1fr; } }
+@media (max-width: 900px) { .input-row-5 { grid-template-columns: 1fr; } }
 pre.joblog {
   background: #0f172a; color: #e2e8f0; font-size: 0.78rem; line-height: 1.35;
   padding: 0.75rem 1rem; border-radius: 8px; max-height: 360px; overflow: auto; white-space: pre-wrap;
