@@ -31,6 +31,11 @@ build:
 test:
 	cargo test
 
+# The MassQL Compendium queries the search offers (static/massql_compendium.json):
+# read from the compendium, each asked at FASST2 whether it runs (about 15 minutes)
+massql-compendium:
+	python -I bin/update_massql_compendium.py
+
 # Run locally; needs the StructureMASST_env python (RDKit etc.)
 run-local: build
 	STRUCTUREMASST_PYTHON=$$(which python) PORT=5000 ./target/release/structure-masst

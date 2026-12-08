@@ -52,6 +52,51 @@ const SearchUI = (() => {
     return classesPromise;
   }
 
+  // The MassQL Compendium's queries of MS2 scans that FASST2 runs, by name
+  // (static/massql_compendium.json, written by bin/update_massql_compendium.py):
+  // each as the MassQL box holds it, its name in a first comment line.
+  let compendiumPromise = null;
+  function compendium() {
+    if (!compendiumPromise) {
+      compendiumPromise = fetch("/static/massql_compendium.json")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((c) => {
+          if (!c || !Array.isArray(c.queries)) return null;
+          const offered = c.queries.filter((q) => q.fasst2 !== "refused")
+            .map((q) => Object.assign({}, q, { text: `# ${q.name}\n${q.query}` }))
+            .sort((a, b) => a.name.localeCompare(b.name, "en", { sensitivity: "base" }));
+          return Object.assign({}, c, { offered });
+        })
+        .catch(() => null);
+    }
+    return compendiumPromise;
+  }
+
+  // what the compendium lists, and what it leaves out
+  function compendiumHelp(c) {
+    const refused = c.queries.filter((q) => q.fasst2 === "refused");
+    const kinds = {};
+    refused.forEach((q) => { const k = q.refused_kind || "for another reason"; kinds[k] = (kinds[k] || 0) + 1; });
+    const why = Object.entries(kinds).sort((x, y) => y[1] - x[1]).map(([k, n]) => `${n} ${k}`).join(", ");
+    const runs = c.fasst2 ? ` and that FASST2 runs (checked ${c.fasst2.checked})` : "";
+    return `MassQL queries the community collected in the GNPS2 MassQL Compendium (as of ${c.source.date}), each with its ` +
+      `authors in grey. Listed are those that use MS2 scans only (MS2PROD, MS2NL and MS2PREC conditions, the precursor m/z ` +
+      `the one MS1 value)${runs}. Of its ${c.entries} queries, ${c.left_out.length} use MS1 data or ion mobility` +
+      (refused.length ? `, and FASST2 does not run ${refused.length} more: ${why}` : "") + ". " +
+      "Picking one puts it into the box below, named after it, where it can be changed before searching. " +
+      "A query of several (joined with |||) finds what any of them finds.";
+  }
+
+  // who wrote the query in the box, and what it is for
+  function compendiumAbout(q, c) {
+    const said = /[.!?]$/.test(q.description) ? q.description : `${q.description}.`;
+    const out = [h("a", { href: c.source.url, target: "_blank", rel: "noopener" }, "MassQL Compendium"),
+      q.by ? ` query by ${q.by}: ` : " query: ", said];
+    if (q.rules > 1) out.push(` Its ${q.rules} queries, joined with |||, run one after the other, and the scans any of them matches are its results.`);
+    if (q.example && /^https?:\/\//i.test(q.example)) out.push(" ", h("a", { href: q.example, target: "_blank", rel: "noopener" }, "Example analysis"));
+    return out;
+  }
+
   // -------------------------------------------------------------------------
   // Name | SMILES/SMARTS | Class label | USI, batch file, structure preview/editor
   // -------------------------------------------------------------------------
@@ -86,10 +131,10 @@ const SearchUI = (() => {
       this.key = `sm_input_${prefix}`;
       this.st = loadState(this.key, {
         nameQuery: "", lastFetched: null, suggestions: [], nameChoice: null, nameWarning: null,
-        smiles: "", newSmiles: "", editorOpen: false, classLabel: "", usi: "",
+        smiles: "", newSmiles: "", editorOpen: false, classLabel: "", usi: "", massql: "",
       });
       this.file = null;
-      this.type = null; // smiles | smarts | Invalid | class_label | usi | null
+      this.type = null; // smiles | smarts | Invalid | class_label | usi | massql | null
       this.listeners = [];
       this.lookup = null; // the name lookup under way (track)
       const link = SMA.linkParams("input");
@@ -101,14 +146,15 @@ const SearchUI = (() => {
 
     save() { saveState(this.key, this.st); }
 
-    // A link's ?usi= / ?smiles= (with ?name= when it came from a name search) /
-    // ?class= / ?name= replaces this tab's input.
+    // A link's ?usi= / ?massql= / ?smiles= (with ?name= when it came from a name
+    // search) / ?class= / ?name= replaces this tab's input.
     fromLink(p) {
       if (!p) return;
       const v = (k) => String(p[k] || "").trim();
       Object.assign(this.st, { nameQuery: "", lastFetched: null, suggestions: [], nameChoice: null, nameWarning: null,
-        smiles: "", newSmiles: "", editorOpen: false, classLabel: "", usi: "" });
+        smiles: "", newSmiles: "", editorOpen: false, classLabel: "", usi: "", massql: "" });
       if (v("usi")) this.st.usi = v("usi");
+      else if (v("massql")) this.st.massql = v("massql");
       else if (v("smiles")) Object.assign(this.st, { smiles: v("smiles"), nameQuery: v("name") });
       else if (v("class")) this.st.classLabel = v("class");
       else if (v("name")) { this.st.nameQuery = v("name"); this.lookUpName = true; }
@@ -118,6 +164,7 @@ const SearchUI = (() => {
     urlParams() {
       const s = this.st;
       if (s.usi) return { usi: s.usi };
+      if (s.massql) return { massql: s.massql };
       if (s.classLabel) return { class: s.classLabel };
       return { name: s.nameQuery, smiles: s.smiles.trim() ? this.effective() : "" };
     }
@@ -129,6 +176,7 @@ const SearchUI = (() => {
     input() {
       return {
         usi: this.st.usi.trim(),
+        massql: this.st.massql.trim(),
         smiles: this.st.smiles.trim() ? this.effective() : "",
         class_label: this.st.classLabel,
         name_query: this.st.nameQuery,
@@ -136,7 +184,7 @@ const SearchUI = (() => {
     }
     hasInput() {
       const i = this.input();
-      return !!(i.usi || i.smiles || i.class_label || i.name_query.trim() || this.file);
+      return !!(i.usi || i.massql || i.smiles || i.class_label || i.name_query.trim() || this.file);
     }
 
     render(container) {
@@ -149,6 +197,12 @@ const SearchUI = (() => {
       const smilesInput = h("input", { type: "text", id: id("smiles"), placeholder: "Enter SMILES or SMARTS", autocomplete: "off", spellcheck: "false" });
       const classSel = h("select", { id: id("class") }, h("option", { value: "" }, ""));
       const usiInput = h("input", { type: "text", id: id("usi"), placeholder: "mzspec:...", autocomplete: "off", spellcheck: "false" });
+      const massqlInput = h("textarea", { id: id("massql"), class: "code", rows: 2, autocomplete: "off", spellcheck: "false",
+        placeholder: "QUERY scaninfo(MS2DATA) WHERE MS2PREC=195.0877:TOLERANCEMZ=0.01 AND MS2PROD=138.0662:TOLERANCEMZ=0.01" });
+      const compSel = h("select", { id: id("compendium"), "aria-label": "MassQL Compendium query" }, h("option", { value: "" }, ""));
+      const compHelp = h("span", { class: "help", title: "The GNPS2 MassQL Compendium's queries of MS2 scans." }, " ⓘ");
+      const compPick = h("div", { class: "massql-pick hidden" }, compSel, compHelp);
+      const compAbout = h("div", { class: "small muted massql-about" });
       const fileInput = h("input", { type: "file", accept: this.opts.mgf ? ".csv,.mgf,text/csv" : ".csv,text/csv" });
       const fileName = h("div", { class: "small muted", style: "margin-top:0.4rem" });
       const limitText = h("span");
@@ -158,7 +212,8 @@ const SearchUI = (() => {
       const pop = h("div", { class: this.opts.batchBelowName ? "popover-body left hidden" : "popover-body hidden" },
         h("p", { class: "small", style: "margin-top:0" }, this.opts.mgf
           ? "Drop a CSV (name + query/smiles columns) or MGF file for batch search."
-          : "Drop CSV file for batch search (query/name or smiles/name).", limitText),
+          : "Drop CSV file for batch search (query/name or smiles/name).",
+          " The query column can also hold MassQL queries (QUERY …).", limitText),
         fileInput,
         h("div", { class: "btn-row" }, h("button", { type: "button", onclick: () => { this.file = null; fileInput.value = ""; fileName.textContent = ""; } }, "Remove file")));
       const batch = h("div", { style: this.opts.batchBelowName ? "margin-top:0.8rem" : "" },
@@ -196,17 +251,38 @@ const SearchUI = (() => {
             classSel),
         or(),
         col(h("label", { class: "field", for: id("usi") }, "USI", help("Provide a USI to directly search this spectrum. No structure is required.")), usiInput)));
+      container.append(h("div", { class: "input-below" }, h("div", { class: "or" }, "or"),
+        h("label", { class: "field", for: id("massql") }, "MassQL query",
+          help("Search all public raw data with a MassQL query, run by FASST2 as written. No structure is required. " +
+            "FASST2 runs MS2PROD and MS2PREC conditions with their qualifiers (neutral losses, MS2NL, not yet) and needs a narrow one: " +
+            "MS2PROD windows of at most 10 Da in all, or MS2PREC windows of at most 2 Da. It sees the peaks it indexes " +
+            "(the 6 most intense per 50 Da, none within 17 Da of the precursor) and returns at most 100,000 matching scans. " +
+            "A first line '# name' names the query. Queries joined with ||| run one after the other; " +
+            "the scans any of them matches are the results.")),
+        compPick, massqlInput, compAbout));
       if (!this.opts.batchBelowName) container.append(batch);
       this.preview = h("div");
       container.append(this.preview);
 
-      this.el = { nameInput, nameSuggest, nameStatus, smilesInput, classSel, usiInput };
+      this.el = { nameInput, nameSuggest, nameStatus, smilesInput, classSel, usiInput, massqlInput, compSel, compPick, compAbout };
       nameInput.addEventListener("change", () => this.onName());
       nameSuggest.querySelector("select").addEventListener("change", (e) => this.onChoice(e.target.value));
       smilesInput.addEventListener("change", () => this.onSmiles());
       classSel.addEventListener("change", () => this.onClass());
       usiInput.addEventListener("change", () => this.onUsi());
+      massqlInput.addEventListener("change", () => this.onMassql());
+      compSel.addEventListener("change", () => this.onCompendium());
       SMA.searchable(classSel, "Type to search class labels…");
+      SMA.searchable(compSel, "Pick a query from the GNPS2 MassQL Compendium…", { searchField: ["text", "note", "about"] });
+      compendium().then((c) => {
+        if (!c || !c.offered.length) return; // no compendium: the box alone
+        this.comp = c;
+        compSel.append(...c.offered.map((q) => h("option", { value: q.name, "data-note": q.by || null, "data-about": q.description }, q.name)));
+        compHelp.title = compendiumHelp(c);
+        compPick.classList.remove("hidden");
+        this.syncCompendium(); // only these: the other boxes may be being typed in
+        released().then(() => this.syncAbout());
+      });
 
       classes().then(({ labels, counts }) => {
         // each with its number of molecules, shown in grey (SMA.searchable)
@@ -223,17 +299,39 @@ const SearchUI = (() => {
     // what the boxes hold: at once, as it does not move the page (later, it could
     // undo what is typed into a box meanwhile)
     syncValues() {
-      const { nameInput, smilesInput, classSel, usiInput } = this.el;
+      const { nameInput, smilesInput, classSel, usiInput, massqlInput } = this.el;
       nameInput.value = this.st.nameQuery;
       smilesInput.value = this.st.smiles;
       usiInput.value = this.st.usi;
+      massqlInput.value = this.st.massql;
       classSel.value = this.st.classLabel;
       SMA.refreshSelect(classSel);
+      this.syncCompendium();
+    }
+
+    // the compendium's query the MassQL box holds, if it holds one as picked
+    compendiumQuery() {
+      return (this.comp && this.comp.offered.find((q) => q.text === this.st.massql)) || null;
+    }
+
+    syncCompendium() {
+      const q = this.compendiumQuery();
+      this.el.compSel.value = q ? q.name : "";
+      SMA.refreshSelect(this.el.compSel);
+    }
+
+    // who wrote the query, and the box's height for it
+    syncAbout() {
+      const { massqlInput, compAbout } = this.el;
+      const q = this.compendiumQuery();
+      compAbout.replaceChildren(...(q ? compendiumAbout(q, this.comp) : []));
+      massqlInput.rows = Math.min(10, Math.max(2, this.st.massql.split("\n").length));
     }
 
     // the suggestions and the name's warning, which change the page's height
     syncLayout() {
       const { nameSuggest, nameStatus } = this.el;
+      this.syncAbout();
       const sel = nameSuggest.querySelector("select");
       if (this.st.suggestions.length) {
         nameSuggest.classList.remove("hidden");
@@ -274,7 +372,7 @@ const SearchUI = (() => {
       const q = this.el.nameInput.value;
       if (this.lookup && this.lookup.q === q) return this.lookup.done; // under way
       if (q === this.st.nameQuery && (!q || q === this.st.lastFetched)) return Promise.resolve(); // nothing new
-      Object.assign(this.st, { nameQuery: q, editorOpen: false, newSmiles: "", smiles: "", classLabel: "", usi: "" });
+      Object.assign(this.st, { nameQuery: q, editorOpen: false, newSmiles: "", smiles: "", classLabel: "", usi: "", massql: "" });
       if (!q) {
         this.lookup = null;
         Object.assign(this.st, { suggestions: [], lastFetched: null, nameWarning: null });
@@ -316,19 +414,36 @@ const SearchUI = (() => {
     onSmiles() {
       this.lookup = null;
       Object.assign(this.st, { smiles: this.el.smilesInput.value.trim(), editorOpen: false, newSmiles: "", nameQuery: "",
-        suggestions: [], lastFetched: null, nameWarning: null, classLabel: "", usi: "" });
+        suggestions: [], lastFetched: null, nameWarning: null, classLabel: "", usi: "", massql: "" });
       this.save(); this.redraw();
     }
 
     onClass() {
       this.lookup = null;
-      Object.assign(this.st, { classLabel: this.el.classSel.value, editorOpen: false, newSmiles: "", smiles: "", usi: "" });
+      Object.assign(this.st, { classLabel: this.el.classSel.value, editorOpen: false, newSmiles: "", smiles: "", usi: "", massql: "" });
       this.save(); this.redraw();
     }
 
     onUsi() {
       this.lookup = null;
-      Object.assign(this.st, { usi: this.el.usiInput.value.trim(), smiles: "", newSmiles: "", editorOpen: false, classLabel: "",
+      Object.assign(this.st, { usi: this.el.usiInput.value.trim(), massql: "", smiles: "", newSmiles: "", editorOpen: false, classLabel: "",
+        nameQuery: "", suggestions: [], lastFetched: null, nameWarning: null });
+      this.save(); this.redraw();
+    }
+
+    // a query picked from the compendium goes into the box; clearing the pick
+    // clears the box, if it still holds that query
+    onCompendium() {
+      const q = this.comp && this.comp.offered.find((e) => e.name === this.el.compSel.value);
+      if (q) this.el.massqlInput.value = q.text;
+      else if (this.compendiumQuery()) this.el.massqlInput.value = "";
+      else return;
+      this.onMassql();
+    }
+
+    onMassql() {
+      this.lookup = null;
+      Object.assign(this.st, { massql: this.el.massqlInput.value.trim(), usi: "", smiles: "", newSmiles: "", editorOpen: false, classLabel: "",
         nameQuery: "", suggestions: [], lastFetched: null, nameWarning: null });
       this.save(); this.redraw();
     }
@@ -337,6 +452,7 @@ const SearchUI = (() => {
       const area = this.preview;
       const seq = (this.seq = (this.seq || 0) + 1);
       if (this.st.usi) { this.type = "usi"; area.replaceChildren(); this.emit(); return; }
+      if (this.st.massql) { this.type = "massql"; area.replaceChildren(); this.emit(); return; }
       if (!this.st.smiles) {
         if (this.st.classLabel) {
           this.type = "class_label";
@@ -416,6 +532,7 @@ const SearchUI = (() => {
     smarts: ["substructure", "Substructure match (a SMARTS pattern is always searched as a substructure)"],
     class_label: ["exact", "Class search: all library molecules in the class (a class has no structure to compare)"],
     usi: ["exact", "None: the spectrum the USI points to is searched as it is"],
+    massql: ["exact", "None: FASST2 runs the MassQL query as written"],
   };
 
   class LibraryOptions {
@@ -564,7 +681,10 @@ const SearchUI = (() => {
       return out;
     }
 
-    setForceFasst(v) { this.opts.forceFasst = v; this.render(); SMA.syncUrl(); }
+    // FASST only, for USI, MGF and MassQL input. `massql` says whether "all" or
+    // "some" of the queries are MassQL queries, which use none of the settings
+    // below: they are left out when all are.
+    setForceFasst(v, massql = null) { this.opts.forceFasst = v; this.massql = v ? massql : null; this.render(); SMA.syncUrl(); }
     mode() { return this.opts.forceFasst ? "FASST" : this.st.mode; }
 
     render() {
@@ -583,7 +703,11 @@ const SearchUI = (() => {
       root.append(h("div", {}, h("label", { class: "field" }, "Mode"),
         h("div", { class: "radio-group" }, ["FASSTrecords", "FASST"].map((m) => h("label", {},
           h("input", { type: "radio", name: `${this.key}_mode`, value: m, checked: mode === m, disabled: this.opts.forceFasst, onchange: rerender("mode") }), m)))));
-      if (this.opts.forceFasst) root.append(h("div", { class: "small muted" }, "USI and MGF queries have no library spectrum ids, so only FASST can search them."));
+      if (this.opts.forceFasst) root.append(h("div", { class: "small muted" }, "USI, MGF and MassQL queries have no library spectrum ids, so only FASST can search them."));
+      const massqlNote = this.massql === "all"
+        ? "A MassQL query is run by FASST2 as written: its own conditions decide what matches, so it takes no score, peak, tolerance or modification settings."
+        : "MassQL queries are run by FASST2 as written: the settings below apply to the other queries.";
+      if (this.massql) root.append(h("div", { class: "small muted" }, massqlNote));
 
       if (this.opts.cards) {
         const records = h("div", { class: "col card", html: `<h4><strong>FASSTrecords</strong></h4><p>This generally takes less than 1 minute even for hundreds of spectra as it relies on precomputed annotations, and is therefore especially recommended for large numbers of spectra or molecules expected in large numbers of samples.</p>` });
@@ -597,6 +721,7 @@ const SearchUI = (() => {
           records,
           h("div", { class: "col card orange", html: `<h4><strong>FASST</strong></h4><p>Can be slow especially for molecules expected to be present in many datasets or large numbers of spectra. Searches can take several minutes and even fail depending on current traffic.<br/>Allows the discovery of unknown chemical analogues through modification search, and scoring by cosine, spectral entropy or reverse cosine.<br/>Always up to date with the latest raw data indexed at <a href="https://fasst.gnps2.org/" target="_blank" style="color:#e76f51;">fasst.gnps2.org</a>.</p>` })));
       }
+      if (this.massql === "all") { this.root.replaceChildren(root); return; }
 
       const num = (label, key, attrs) => h("div", { class: "col" }, h("label", { class: "field" }, label),
         h("input", Object.assign({ type: "number", value: this.st[key], onchange: set(key) }, attrs)));

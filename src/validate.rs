@@ -58,6 +58,52 @@ pub fn usi(s: &str) -> Result<()> {
     no_control(s, "USI")
 }
 
+/// Longest MassQL query accepted (conditions with OR lists, comments).
+pub const MAX_MASSQL_LEN: usize = 5000;
+
+/// Most queries one MassQL query joins with `|||` (each is a FASST2 run).
+pub const MAX_MASSQL_JOINED: usize = 10;
+
+/// The queries a MassQL query joins with `|||`, whose matches MassQL merges
+/// (e.g. the rules a MassQL Compendium entry classifies by), as written.
+pub fn massql_joined(s: &str) -> Vec<&str> {
+    s.split("|||").map(str::trim).filter(|r| !r.is_empty()).collect()
+}
+
+/// Is this text a MassQL query? Its first word, past blank lines and `#`
+/// comments, is QUERY (`QUERY scaninfo(MS2DATA) WHERE ...`).
+pub fn is_massql(s: &str) -> bool {
+    s.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .and_then(|l| l.split_whitespace().next())
+        .is_some_and(|w| w.eq_ignore_ascii_case("QUERY"))
+}
+
+/// A MassQL query as typed. Its syntax and conditions are FASST2's to check
+/// (its message reaches the user); here: the length, no control characters but
+/// line breaks and tabs, and that it is a query at all, as is each query it
+/// joins with `|||`.
+pub fn massql(s: &str) -> Result<()> {
+    if s.len() > MAX_MASSQL_LEN {
+        bail!("The MassQL query is too long (max {MAX_MASSQL_LEN} characters).");
+    }
+    if s.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+        bail!("The MassQL query contains control characters.");
+    }
+    if !is_massql(s) {
+        bail!("A MassQL query starts with QUERY, e.g. QUERY scaninfo(MS2DATA) WHERE MS2PROD=184.0739:TOLERANCEMZ=0.01");
+    }
+    let joined = massql_joined(s);
+    if joined.len() > MAX_MASSQL_JOINED {
+        bail!("A MassQL query can join at most {MAX_MASSQL_JOINED} queries with |||.");
+    }
+    if let Some(k) = joined.iter().position(|r| !is_massql(r)) {
+        bail!("Each query ||| joins starts with QUERY, and query {} of {} does not.", k + 1, joined.len());
+    }
+    Ok(())
+}
+
 /// Free-text names (PubChem search, batch names).
 pub fn name(s: &str) -> Result<()> {
     if s.chars().count() > MAX_NAME_LEN {
@@ -115,5 +161,32 @@ mod tests {
         assert!(name("caffeine\u{0}").is_err());
         assert!(number("0.8", "t").is_ok());
         assert!(number("NaN", "t").is_err());
+    }
+
+    #[test]
+    fn massql_queries_are_told_from_other_input() {
+        let q = "QUERY scaninfo(MS2DATA) WHERE MS2PROD=184.0739:TOLERANCEMZ=0.01";
+        assert!(is_massql(q) && massql(q).is_ok());
+        // lower case, a comment and blank lines before it, line breaks and tabs inside
+        let commented = "\n# phosphocholine\n\n  query scaninfo(MS2DATA)\n\tWHERE MS2PROD=184.0739:TOLERANCEMZ=0.01\r\n";
+        assert!(is_massql(commented) && massql(commented).is_ok());
+        for other in ["CCO", "mzspec:MSV1:a.mzML:scan:1", "# QUERY only in a comment", "", "QUERYX scaninfo(MS2DATA)", "SELECT * WHERE 1"] {
+            assert!(!is_massql(other), "{other:?}");
+            assert!(massql(other).unwrap_err().to_string().starts_with("A MassQL query starts with QUERY"), "{other:?}");
+        }
+        assert!(massql("QUERY scaninfo(MS2DATA) WHERE MS2PROD=184\u{0}").unwrap_err().to_string().contains("control characters"));
+        assert!(massql(&format!("QUERY scaninfo(MS2DATA) WHERE {}", "MS2PROD=184.07 AND ".repeat(400))).unwrap_err().to_string().contains("too long"));
+    }
+
+    #[test]
+    fn a_massql_query_can_join_queries_whose_matches_are_merged() {
+        let joined = "# glycoalkaloids\nQUERY scaninfo(MS2DATA) WHERE MS2PROD=396.32\n|||\nQUERY scaninfo(MS2DATA) WHERE MS2PROD=273.22 |||";
+        assert!(massql(joined).is_ok());
+        assert_eq!(massql_joined(joined), ["# glycoalkaloids\nQUERY scaninfo(MS2DATA) WHERE MS2PROD=396.32", "QUERY scaninfo(MS2DATA) WHERE MS2PROD=273.22"]);
+        assert_eq!(massql_joined("QUERY scaninfo(MS2DATA) WHERE MS2PROD=184.07"), ["QUERY scaninfo(MS2DATA) WHERE MS2PROD=184.07"]);
+        let half = "QUERY scaninfo(MS2DATA) WHERE MS2PROD=396.32 ||| MS2PROD=273.22";
+        assert_eq!(massql(half).unwrap_err().to_string(), "Each query ||| joins starts with QUERY, and query 2 of 2 does not.");
+        let many = ["QUERY scaninfo(MS2DATA) WHERE MS2PROD=184.07"; MAX_MASSQL_JOINED + 1].join(" ||| ");
+        assert!(massql(&many).unwrap_err().to_string().contains("at most 10 queries"));
     }
 }

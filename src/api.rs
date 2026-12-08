@@ -159,6 +159,7 @@ async fn state(Sess(sid, s): Sess) -> ApiResult<Json<Value>> {
         "query_table": s.data.query_table,
         "groups": groups,
         "direct_spectra": workflows::has_direct_spectra(&s.data.groups, &s.data.mgf_store),
+        "massql": workflows::massql_groups(&s.data.groups),
         "raw_mode": s.data.raw_mode,
         "raw_results": raw,
         "unmatched_molecules": workflows::unmatched(&s.data).molecules(&s.data),

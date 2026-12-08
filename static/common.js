@@ -108,7 +108,7 @@ const SMA = (() => {
   // a refresh keeps what is on screen. Each kind of search control reports its
   // settings (trackUrl); a link's settings are handed to it once (linkParams).
   const LINK_KEYS = {
-    input: ["name", "smiles", "class", "usi"],
+    input: ["name", "smiles", "class", "usi", "massql"],
     lib: ["searchtype", "tanimoto", "formula", "elements"],
     raw: ["mode", "score", "reverse", "cosine", "peaks", "rank", "prectol", "fragtol", "modsearch", "elimination", "addition",
           "analogues", "modformula", "modmass", "modcondition"],
@@ -281,14 +281,17 @@ const SMA = (() => {
   // Tom Select draws the control; the <select> stays the source of truth, so code
   // keeps reading .value / .selectedOptions and listening to "change". After code
   // changes a select's options, value or disabled state, call refreshSelect().
-  // An option's number (its data-count, e.g. the molecules of a class), in grey
-  // after its name; options without one look as before.
+  // An option's number (its data-count, e.g. the molecules of a class) or note
+  // (its data-note, e.g. a query's authors), in grey after its name; options
+  // without one look as before.
   const withCount = (d, esc) => {
     const n = d.count === undefined || d.count === "" ? null : Number(d.count);
-    return `<div>${esc(d.text)}${Number.isFinite(n) ? ` <span class="opt-count">${esc(n.toLocaleString("en-US"))}</span>` : ""}</div>`;
+    const grey = Number.isFinite(n) ? n.toLocaleString("en-US") : d.note || "";
+    return `<div>${esc(d.text)}${grey ? ` <span class="opt-count">${esc(grey)}</span>` : ""}</div>`;
   };
 
-  function searchable(select, placeholder) {
+  // `more`: further Tom Select settings (e.g. the option fields a search looks in)
+  function searchable(select, placeholder, more = {}) {
     if (typeof TomSelect === "undefined" || select.tomselect) return select; // without the library: a plain select
     // an empty choice ("") shows the hint instead, and × clears the box back to it
     const clearable = !select.multiple && [...select.options].some((o) => o.value === "");
@@ -298,6 +301,7 @@ const SMA = (() => {
       placeholder: placeholder || "Type to search…",
       plugins: select.multiple ? ["remove_button"] : clearable ? ["clear_button"] : [],
       render: { no_results: () => '<div class="no-results">No matches</div>', option: withCount, item: withCount },
+      ...more,
     });
     return select;
   }

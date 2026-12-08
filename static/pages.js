@@ -77,6 +77,8 @@ function searchControls(container, prefix) {
   container.append(h("details", { class: "expander" }, h("summary", {}, "Advanced search options"), advBody));
   const lib = new LibraryOptions(advBody, prefix, input, { label: "Library search type" });
   const raw = new RawOptions(advBody, prefix, {});
+  // a USI's spectrum and a MassQL query have no library spectrum ids: FASST only
+  input.onChange((t) => raw.setForceFasst(t === "usi" || t === "massql", t === "massql" ? "all" : null));
   return {
     input,
     ready: () => input.ready(),
@@ -348,7 +350,7 @@ async function geoPage(main) {
       btn.disabled = true;
       await controls.ready();
       btn.disabled = false;
-      if (!controls.hasInput()) { status.replaceChildren(msg("warning", "Enter a name, SMILES/SMARTS, class or USI to search for.")); return; }
+      if (!controls.hasInput()) { status.replaceChildren(msg("warning", "Enter a name, SMILES/SMARTS, class, USI or MassQL query to search for.")); return; }
       run({ source: "search", search: controls.search(), append: geoAppend.checked() }, controls.file(), null);
     } else {
       run({ source: "results", name: nameSel.value, append: geoAppend.checked() }, null, null);

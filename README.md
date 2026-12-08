@@ -89,7 +89,9 @@ cores, at most 8: threads of one database query), `DB_MEMORY_LIMIT` (4GB, DuckDB
 memory in the server; beyond it a query spills to `cache/duckdb_tmp`),
 `FASST_API_SERVER_URL`
 (`https://fasst2.gnps2.org`), `FASST_COMPAT_IN_FLIGHT` (100, FASST searches in
-flight at once for the whole server), `SESSION_IDLE_MINUTES` (20),
+flight at once for the whole server), `FASST_MASSQL_MAX_MATCHES` (100000, the
+most matching scans FASST2 returns for one MassQL query; it allows no more),
+`SESSION_IDLE_MINUTES` (20),
 `WORLDCOVER_CACHE_MB` (2048, GeoMASST's 10 m land cover images on disk),
 `WIKIDATA_REFRESH_DAYS` (30, see below; 0 keeps the copy as it is),
 `LIFEMASST_PLANT_MAPS` (off; 1 makes LifeMASST's maps of plant distributions
@@ -102,8 +104,10 @@ app does not run without the database: the server refuses to start, saying where
 it looked.
 
 Development: `make ketcher` (download the structure editor), `make test`,
-`make run-local` (with `StructureMASST_env` active). After `requirements.yml`
-changes, update the environment: `mamba env update -n StructureMASST_env -f requirements.yml`.
+`make run-local` (with `StructureMASST_env` active), `make massql-compendium`
+(the MassQL Compendium queries the search offers, see [MassQL
+queries](#massql-queries)). After `requirements.yml` changes, update the
+environment: `mamba env update -n StructureMASST_env -f requirements.yml`.
 
 ### PhyloPic silhouettes in LifeMASST's tree viewer
 
@@ -283,12 +287,12 @@ https://<host>/?session=<id>&smiles=CN1C%3DNC2C1C(%3DO)N(C(%3DO)N2C)C&searchtype
 - `session` reopens that session - its results and files - for as long as its
   folder in `sessionoutput/` exists. A session that is gone is ignored: a new one is
   started and the search settings from the link are filled in.
-- Search settings: `name`, `smiles`, `class`, `usi` (structure input); `searchtype`,
-  `tanimoto`, `formula`, `elements` (library search); `mode`, `score`, `reverse`,
-  `cosine` (the minimum score), `peaks`, `rank`, `prectol`, `fragtol`, `modsearch`,
-  `elimination`, `addition`, `analogues`, `modformula`, `modmass`, `modcondition`
-  (raw data search); `source=search` (GeoMASST). A link fills the form in; it never
-  starts a search by itself.
+- Search settings: `name`, `smiles`, `class`, `usi`, `massql` (what to search
+  for); `searchtype`, `tanimoto`, `formula`, `elements` (library search); `mode`,
+  `score`, `reverse`, `cosine` (the minimum score), `peaks`, `rank`, `prectol`,
+  `fragtol`, `modsearch`, `elimination`, `addition`, `analogues`, `modformula`,
+  `modmass`, `modcondition` (raw data search); `source=search` (GeoMASST). A link
+  fills the form in; it never starts a search by itself.
 - Whoever has a link with a session in it can see and change that session.
 - **↺ New session** in the menu starts an empty session (results and form); the
   previous session stays available under its address, which the new page links to.
@@ -383,6 +387,60 @@ time (8 exact, 2 modification searches; `GET /api/v2/limits`). StructureMASST st
 within that, so large entropy or reverse cosine searches take longer unless the
 server's address is registered with the FASST operators as a collaborator.
 
+### MassQL queries
+
+The search input also takes a MassQL query: typed into the MassQL field, picked
+from the MassQL Compendium in the list above it, or as a batch CSV row whose
+query starts with `QUERY` (or whose `type` is `massql`). FASST2 runs it as
+written over all the public raw data it indexes (`/api/v2/massql`,
+`src/fasst.rs`): the query's own conditions decide what matches, so it has no
+library spectra, only FASST mode searches it, and the score, peak, tolerance and
+modification settings do not apply to it. A query is named by its first comment
+line (`# caffeine`), otherwise `MassQL_Query`, and is a result set of its own: a
+name a molecule or another query already uses gets a number (`MassQL_Query_2`).
+As in MassQL, a query can join up to 10 queries with `|||` and finds what any of
+them finds: they run one after the other, each a FASST2 run, and a scan two of
+them match counts once, with what the first of them matched.
+
+Its results are a molecule's: a row per sample with ReDU metadata, for the first
+of the sample's scans FASST2 returned, with what that scan matched (`MassQL
+Match`: the observed m/z of each condition and, for a fragment, its relative
+intensity), how many `MS2PROD` conditions it met (`Matched Fragments`) and how
+many of the sample's scans matched (`Matching Scans`); for a query of several,
+`MassQL Match` starts with the one that matched (`query 2: ...`). DomainMASST
+takes `Matched Fragments` as the matching peaks of a match without a cosine, and
+keeps a query's matches whatever their number of peaks. In LifeMASST and
+GeoMASST the matches have no score, so the score and peaks sliders leave them as
+they are.
+
+FASST2 runs only selective queries of MS2 scans (it stores no MS1 scans):
+product ion windows of at most 10 Da together, or precursor windows of at most 2
+Da. It does not run neutral loss (`MS2NL`) conditions yet (December 2026), and
+says so when it refuses a query. A query sees the peaks FASST2 keeps of each
+spectrum, the 6 largest per 50 Da with none within 17 Da of the precursor.
+FASST2 returns at most 100,000 matching scans (`FASST_MASSQL_MAX_MATCHES`) and
+stops a query after 15 minutes; the results are then the samples of the scans
+found until then, and the page says so, as it shows FASST2's own warnings.
+Clients that are not FASST collaborators may run one MassQL query at a time
+(`GET /api/v2/limits`); StructureMASST queues its users' queries to stay within
+that.
+
+The list above the MassQL field offers the queries of the [MassQL
+Compendium](https://github.com/Wang-Bioinformatics-Lab/MassQL_Dashboard)
+(`assets/compendium.xlsx`, the queries GNPS2's MassQL dashboard collects) that
+use MS2 scans only, with MS2PROD, MS2NL and MS2PREC conditions (the precursor
+m/z the one MS1 value), and that FASST2 runs. Picking one puts it into the
+field, named after its description (a ChemEcho query after its class and
+ionization mode), and the page names its authors and its example analysis. The
+list is `static/massql_compendium.json`, which `bin/update_massql_compendium.py`
+writes (`make massql-compendium`): it reads the workbook at its latest commit,
+leaves out the queries with MS1 data or conditions or ion mobility, and asks
+FASST2 whether it runs each query of the rest (its stream endpoint refuses a
+query before any row, and the script closes the request as soon as FASST2
+accepts one, which stops that search). The file keeps the queries FASST2
+refuses, with its reason, and the page does not offer them; run the script again
+when the compendium changes or FASST2 runs more, such as neutral losses.
+
 ### GeoMASST's map layers
 
 A GeoMASST map page carries its matches and background sites, not its map
@@ -448,17 +506,17 @@ lakes lie under them.
 ### Searching from the LifeMASST and GeoMASST pages
 
 Neither page requires a StructureMASST run first: both offer the StructureMASST
-search controls directly — name, SMILES/SMARTS, class label or USI, a batch CSV,
-and the same advanced options — and run the same search behind them. Those
-controls live in `static/search.js` (keyed by a page prefix) and the search
-behind them in `src/workflows.rs`, so all three pages share one implementation
-instead of each growing its own subset of the options. The library search type
-is offered only where the input leaves a choice: a SMARTS pattern is always
-searched as a substructure, and a class label or a USI has no structure to
-compare (the class search takes every library molecule in the class), so for
-those the search is stated instead. The fixed formula and the allowed element
-difference show only for substructure searches, the one kind that applies them,
-and only then are they sent.
+search controls directly — name, SMILES/SMARTS, class label, USI or MassQL
+query, a batch CSV, and the same advanced options — and run the same search
+behind them. Those controls live in `static/search.js` (keyed by a page prefix)
+and the search behind them in `src/workflows.rs`, so all three pages share one
+implementation instead of each growing its own subset of the options. The
+library search type is offered only where the input leaves a choice: a SMARTS
+pattern is always searched as a substructure, and a class label, a USI or a
+MassQL query has no structure to compare (the class search takes every library
+molecule in the class), so for those the search is stated instead. The fixed
+formula and the allowed element difference show only for substructure searches,
+the one kind that applies them, and only then are they sent.
 
 The map and the tree carry sliders of their own for the minimum score (Cosine,
 Entropy or Reverse Cosine) and the minimum number of matching peaks, to see how
@@ -471,12 +529,16 @@ search's own thresholds are the lowest settings.
   `src/geomasst/mod.rs`); a marker shows when any of its matches is kept and
   counts only those (size, detection rate, date and depth span, the colours that
   follow them). Colours by dataset or sample type, the shift classes and a
-  site's list of molecules stay the site's over all its matches.
+  site's list of molecules stay the site's over all its matches. A match without
+  a score (or peaks) is kept only at the lowest setting, as on the server, unless
+  its molecule has none at all - a MassQL query's matches stay at every setting.
 - LifeMASST: each NCBI taxon keeps the (score, peaks) pairs no other of its
   matches beats on both (`masstFrontier_*` in `lifemasst_input_summary.tsv`); the
   merge collects them per tree taxon and level it is painted at
   (`tree_strictness.json`, beside `merged_metadata.tsv`, which stays as it was),
-  and the tree viewer paints the finest level left, under "Filter rows".
+  and the tree viewer paints the finest level left, under "Filter rows". A MassQL
+  query's matches have no pairs, so the tree paints them at every setting; a tree
+  of MassQL queries alone has no sliders.
 
 A search started on these pages is stored in the session and reused while its
 input and settings stay the same. A name typed and not yet looked up is looked

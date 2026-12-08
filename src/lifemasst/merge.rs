@@ -198,6 +198,12 @@ fn present(cell: &Cell) -> bool {
     cell.num().unwrap_or(0.0) > 0.0
 }
 
+/// A MASST match of a taxon: its best score, or 0 for matches without one (a
+/// MassQL query's). No value where the molecule was not found.
+fn masst_present(cell: &Cell) -> bool {
+    cell.num().is_some_and(|x| x >= 0.0)
+}
+
 /// `build_wd_fallback_table`: per tree taxon, the most specific level at which
 /// Wikidata reports the molecule there.
 fn wd_fallback(df_wd: &Frame, lineage: &Frame, tf: &Frame, key: &str, tree_key: &str) -> Result<Frame> {
@@ -261,7 +267,7 @@ fn masst_fallback(df_masst: &Frame, lineage: &Frame, tf: &Frame, key: &str, tree
         let c = masst.col(col).unwrap();
         let fc = masst.col(&format!("masstFrontier_{suffix}"));
         let mut labels = vec![Cell::Na; out.len()];
-        let obs: Vec<usize> = (0..masst.len()).filter(|&r| present(&masst.rows[r][c]) && best[r].is_some()).collect();
+        let obs: Vec<usize> = (0..masst.len()).filter(|&r| masst_present(&masst.rows[r][c]) && best[r].is_some()).collect();
         if !obs.is_empty() {
             for &level in LEVELS.iter().rev() {
                 let taxa: HashSet<String> = obs.iter().filter(|&&r| best[r] == Some(level)).filter_map(|&r| masst.get(r, level).key()).collect();
@@ -302,7 +308,7 @@ fn masst_fallback(df_masst: &Frame, lineage: &Frame, tf: &Frame, key: &str, tree
                 let suffix = col.trim_start_matches("masstCosine_");
                 let fc = masst.col(&format!("masstFrontier_{suffix}"));
                 let mut hit: HashMap<String, Vec<(f64, i64)>> = HashMap::new();
-                for r in (0..masst.len()).filter(|&r| present(&masst.rows[r][c])) {
+                for r in (0..masst.len()).filter(|&r| masst_present(&masst.rows[r][c])) {
                     let Some(id) = masst.get(r, "NCBI_ID").key().filter(|id| subsp.contains(id)) else { continue };
                     let pairs = fc.map(|fc| parse_frontier(&masst.rows[r][fc].py_str())).unwrap_or_default();
                     hit.entry(id).or_default().extend(pairs);
@@ -329,7 +335,7 @@ fn masst_fallback(df_masst: &Frame, lineage: &Frame, tf: &Frame, key: &str, tree
         let mut top = vec![Cell::Na; out.len()];
         let c = masst.col(col).unwrap();
         let count_c = masst.col(&format!("masstCounts_{suffix}"));
-        let obs: Vec<usize> = (0..masst.len()).filter(|&r| best[r].is_some() && present(&masst.rows[r][c])).collect();
+        let obs: Vec<usize> = (0..masst.len()).filter(|&r| best[r].is_some() && masst_present(&masst.rows[r][c])).collect();
         for &level in LEVELS.iter() {
             if !out.has(level) || !masst.has(level) || obs.is_empty() {
                 continue;
@@ -446,7 +452,7 @@ pub fn merge(redu: &Frame, masst_in: &Frame, wd_in: &Frame, lineage_in: &Frame, 
     }
     for c in &cos {
         let ci = masst.col(c).unwrap();
-        let org: Vec<Cell> = masst.rows.iter().map(|r| Cell::Int(if r[ci].num().map(|x| x > 0.0).unwrap_or(false) { 1 } else { 0 })).collect();
+        let org: Vec<Cell> = masst.rows.iter().map(|r| Cell::Int(if masst_present(&r[ci]) { 1 } else { 0 })).collect();
         masst.set(&c.replacen("masstCosine_", "masstOrganismCount_", 1), org);
     }
     let aggs: Vec<(String, Agg)> = masst
@@ -515,6 +521,44 @@ pub fn merge(redu: &Frame, masst_in: &Frame, wd_in: &Frame, lineage_in: &Frame, 
 #[cfg(test)]
 mod strictness_tests {
     use super::*;
+
+    fn frame(cols: &[&str], rows: Vec<Vec<Cell>>) -> Frame {
+        Frame { columns: cols.iter().map(|c| c.to_string()).collect(), rows }
+    }
+
+    #[test]
+    fn a_match_without_a_score_paints_its_taxon_and_no_slider_removes_it() {
+        let s = |v: &str| Cell::Str(v.into());
+        let lineage_row = |id: i64, species: &str| {
+            let mut r = vec![Cell::Int(id), s(species), s("G"), s("F"), s("O"), s("C"), s("P"), s("K")];
+            r.truncate(1 + LEVELS.len());
+            r
+        };
+        let mut cols = vec!["NCBI_ID"];
+        cols.extend(LEVELS);
+        let lineage = frame(&cols, vec![lineage_row(1, "A a"), lineage_row(2, "B b"), lineage_row(3, "C c")]);
+        let tree = frame(&["NCBI_ID"], vec![vec![Cell::Int(1)], vec![Cell::Int(2)], vec![Cell::Int(3)]]);
+        // q: a MassQL query (no score: 0) found in taxon 1; m: a molecule's spectra, 0.9 in taxon 2
+        let masst = frame(
+            &["NCBI_ID", "masstCosine_q", "masstCounts_q", "masstCosine_m", "masstCounts_m", "masstFrontier_q", "masstFrontier_m"],
+            vec![
+                vec![Cell::Int(1), Cell::Float(0.0), Cell::Int(5), Cell::Na, Cell::Na, Cell::Na, Cell::Na],
+                vec![Cell::Int(2), Cell::Na, Cell::Na, Cell::Float(0.9), Cell::Int(3), Cell::Na, s("0.9:6")],
+            ],
+        );
+        let wd = frame(&["NCBI_ID", "wd_q", "wd_m"], vec![]);
+        let redu = frame(&["NCBI_ID", "file_count"], vec![vec![Cell::Int(1), Cell::Int(10)], vec![Cell::Int(2), Cell::Int(4)], vec![Cell::Int(3), Cell::Int(1)]]);
+        let (merged, _, frontiers) = merge(&redu, &masst, &wd, &lineage, &tree, "NCBI_ID", "", "NCBI_ID").unwrap();
+        let row = |id: &str| (0..merged.len()).find(|&r| merged.get(r, "NCBI_ID").py_str() == id).unwrap();
+        let (one, two, three) = (row("1"), row("2"), row("3"));
+        assert_eq!(merged.get(one, "masstFlexibleMatch_q").py_str(), "species");
+        assert_eq!(merged.get(one, "masstOrganismCount_q").num(), Some(1.0));
+        assert_eq!(merged.get(two, "masstFlexibleMatch_m").py_str(), "species");
+        assert!(merged.get(three, "masstFlexibleMatch_q").is_na() && merged.get(two, "masstFlexibleMatch_q").is_na());
+        // the sliders' frontiers: the molecule's match only
+        assert!(frontiers.values().all(|m| !m.contains_key("q")), "{frontiers:?}");
+        assert_eq!(frontiers.get("2").and_then(|m| m.get("m")).and_then(|l| l.get("species")), Some(&vec![(0.9, 6)]));
+    }
 
     #[test]
     fn a_frontier_keeps_the_matches_no_other_beats_on_both() {

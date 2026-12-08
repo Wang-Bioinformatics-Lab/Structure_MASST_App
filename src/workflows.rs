@@ -30,6 +30,10 @@ use crate::AppState;
 pub struct SearchInput {
     #[serde(default)]
     pub usi: String,
+    /// a MassQL query, searched by FASST2 as written (left out of the stored
+    /// form when empty, so searches stored before it keep their keys)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub massql: String,
     /// effective SMILES/SMARTS (structure editor result if applied)
     #[serde(default)]
     pub smiles: String,
@@ -193,8 +197,41 @@ pub fn parse_mgf(bytes: &[u8]) -> Vec<MgfEntry> {
     out
 }
 
-/// Turn the controls into the canonical query table (priority: USI > SMILES/SMARTS >
-/// batch file > class label > name). Returns the table and any MGF spectra.
+/// The name of a typed MassQL query: the text of a first `# comment` line, as a
+/// batch name is cleaned, else "MassQL_Query".
+pub fn massql_name(query: &str) -> String {
+    let first = query.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let named = first.strip_prefix('#').map(|c| sanitize_batch_name(c.trim(), Flavor::Shortcut)).unwrap_or_default();
+    if named.is_empty() { "MassQL_Query".into() } else { named.chars().take(80).collect() }
+}
+
+/// The MassQL query a result set stands for, if it is one.
+fn massql_of(g: &Group) -> Option<String> {
+    g.spectra.values().flat_map(|t| t.column_values("query_spectrum_id")).map(|v| value_to_string(&v)).find(|q| validate::is_massql(q))
+}
+
+/// Each MassQL query is a result set of its own. A MassQL query named like an
+/// earlier query of another kind or another MassQL query (in this table, or in
+/// the `existing` result sets the table is added to) is numbered
+/// ("MassQL_Query_2"), as is a query of another kind named like a MassQL query.
+/// The same MassQL query under the same name stays one result set.
+fn separate_massql_names(t: &mut Table, existing: &IndexMap<String, Group>) {
+    let (Some(qc), Some(nc), Some(tc)) = (t.col("query"), t.col("name"), t.col("type")) else { return };
+    // name -> the MassQL query it stands for (None: queries of other kinds)
+    let mut taken: HashMap<String, Option<String>> = existing.iter().map(|(n, g)| (n.clone(), massql_of(g))).collect();
+    for r in t.rows.iter_mut() {
+        let mine = (value_to_string(&r[tc]) == "massql").then(|| value_to_string(&r[qc]));
+        let name = value_to_string(&r[nc]);
+        let fits = |n: &String| taken.get(n).is_none_or(|other| *other == mine);
+        let name = if fits(&name) { name } else { (2..).map(|k| format!("{name}_{k}")).find(fits).unwrap_or_default() };
+        taken.insert(name.clone(), mine);
+        r[nc] = json!(name);
+    }
+}
+
+/// Turn the controls into the canonical query table (priority: USI > MassQL >
+/// SMILES/SMARTS > batch file > class label > name). Returns the table and any
+/// MGF spectra.
 pub async fn build_query_table(
     app: &AppState,
     input: &SearchInput,
@@ -211,9 +248,12 @@ pub async fn build_query_table(
     let elements = |selected: &str| if selected == "substructure" { input.allowed_elements.clone() } else { "any".into() };
 
     let smiles = input.smiles.trim();
+    let massql = input.massql.trim();
     // check what was typed before it reaches RDKit or the database
     if !input.usi.trim().is_empty() {
         validate::usi(input.usi.trim())?;
+    } else if !massql.is_empty() {
+        validate::massql(massql)?;
     } else if !smiles.is_empty() {
         validate::structure(smiles)?;
     }
@@ -223,6 +263,8 @@ pub async fn build_query_table(
     }
     if !input.usi.trim().is_empty() {
         table.rows.push(qrow(input.usi.trim(), "USI_Query", "usi", "usi", "any", "any", ""));
+    } else if !massql.is_empty() {
+        table.rows.push(qrow(massql, &massql_name(massql), "massql", "massql", "any", "any", ""));
     } else if !smiles.is_empty() {
         let p = prepare_queries(app, json!([{"query": smiles}])).await?;
         let p = p.into_iter().next().ok_or_else(|| anyhow!("could not read the structure"))?;
@@ -257,7 +299,7 @@ pub async fn build_query_table(
     } else if !input.name_query.trim().is_empty() {
         bail!("Name search did not resolve to a usable single-component SMILES.");
     } else {
-        bail!("Please enter a USI, SMILES/SMARTS, upload a CSV, or select a class label.");
+        bail!("Please enter a USI, a MassQL query, SMILES/SMARTS, upload a CSV, or select a class label.");
     }
 
     // empty names become "Input_query"
@@ -270,6 +312,7 @@ pub async fn build_query_table(
     if table.is_empty() {
         bail!("No valid search input could be prepared.");
     }
+    separate_massql_names(&mut table, &IndexMap::new());
     validate_query_table(app, &table).await?;
     Ok((table, mgf))
 }
@@ -285,9 +328,10 @@ async fn validate_query_table(app: &AppState, t: &Table) -> Result<()> {
         let (q, name, typ, st) = (get("query"), get("name"), get("type"), get("searchtype"));
         let row = |e: anyhow::Error| anyhow!("{}: {e}", if t.len() > 1 { format!("Row {} ({name})", r + 1) } else { "Input".to_string() });
         validate::name(&name).map_err(row)?;
-        validate::one_of(&st, &["exact", "substructure", "tanimoto", "usi", "class_label", "mgf_spectrum"], "search type").map_err(row)?;
+        validate::one_of(&st, &["exact", "substructure", "tanimoto", "usi", "class_label", "mgf_spectrum", "massql"], "search type").map_err(row)?;
         match typ.as_str() {
             "usi" => validate::usi(&q).map_err(row)?,
+            "massql" => validate::massql(&q).map_err(row)?,
             "smiles" | "smarts" => validate::structure(&q).map_err(row)?,
             "mgf_spectrum" => validate::name(&q).map_err(row)?,
             "class_label" => {
@@ -299,7 +343,7 @@ async fn validate_query_table(app: &AppState, t: &Table) -> Result<()> {
                     bail!("{}", row(anyhow!("unknown class label '{}'", q.chars().take(80).collect::<String>())));
                 }
             }
-            _ => bail!("{}", row(anyhow!("not a valid SMILES/SMARTS, USI or class label"))),
+            _ => bail!("{}", row(anyhow!("not a valid SMILES/SMARTS, USI, MassQL query or class label"))),
         }
         for (c, what) in [("formula", "Fixed molecular formula"), ("allowed_elements", "Allowed element difference")] {
             let v = get(c);
@@ -342,23 +386,44 @@ async fn csv_query_table(app: &AppState, bytes: &[u8], selected: &str, flavor: F
     if t.len() > validate::max_batch() {
         bail!("The CSV has {} queries; the limit is {}.", t.len(), validate::max_batch());
     }
-    for r in t.rows.iter() {
+    let given_types: Option<Vec<Value>> = t.col("type").map(|c| t.rows.iter().map(|r| r[c].clone()).collect());
+    // MassQL queries (by their text, or a type column saying so) are no structures:
+    // they skip RDKit and are checked as queries
+    let massql_rows: Vec<bool> = t
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let said = given_types.as_ref().and_then(|g| g[i].as_str()).is_some_and(|s| s.trim().eq_ignore_ascii_case("massql"));
+            said || validate::is_massql(&value_to_string(&r[qc]))
+        })
+        .collect();
+    for (r, &mq) in t.rows.iter().zip(&massql_rows) {
         let q = value_to_string(&r[qc]);
-        if q.len() > validate::MAX_QUERY_LEN {
-            bail!("A query in the CSV is too long (max {} characters).", validate::MAX_QUERY_LEN);
+        let limit = if mq { validate::MAX_MASSQL_LEN } else { validate::MAX_QUERY_LEN };
+        if q.len() > limit {
+            bail!("A query in the CSV is too long (max {limit} characters).");
         }
     }
-    let given_types: Option<Vec<Value>> = t.col("type").map(|c| t.rows.iter().map(|r| r[c].clone()).collect());
     let req: Vec<Value> = t
         .rows
         .iter()
         .enumerate()
+        .filter(|(i, _)| !massql_rows[*i])
         .map(|(i, r)| {
             let typ = given_types.as_ref().map(|g| g[i].clone()).filter(|v| !v.is_null());
             json!({"query": r[qc], "type": typ.map(|v| value_to_string(&v).trim().to_string())})
         })
         .collect();
-    let prepared = prepare_queries(app, json!(req)).await?;
+    let mut structures = if req.is_empty() { Vec::new() } else { prepare_queries(app, json!(req)).await? }.into_iter();
+    let mut prepared = Vec::with_capacity(t.len());
+    for (r, &mq) in t.rows.iter().zip(&massql_rows) {
+        prepared.push(if mq {
+            Prepared { query: value_to_string(&r[qc]), typ: "massql".into(), original_smiles: String::new() }
+        } else {
+            structures.next().ok_or_else(|| anyhow!("The batch file's queries could not all be read."))?
+        });
+    }
     t.set_column("query", prepared.iter().map(|p| json!(p.query)).collect());
     t.set_column("type", prepared.iter().map(|p| json!(p.typ)).collect());
     t.set_column("original_smiles", prepared.iter().map(|p| json!(p.original_smiles)).collect());
@@ -368,6 +433,7 @@ async fn csv_query_table(app: &AppState, bytes: &[u8], selected: &str, flavor: F
             .map(|p| {
                 json!(match p.typ.as_str() {
                     "usi" => "usi",
+                    "massql" => "massql",
                     "smarts" => "substructure",
                     "class_label" => "class_label",
                     _ if flavor == Flavor::Main => "exact",
@@ -442,6 +508,21 @@ pub async fn library_groups(
         let get = |c: &str| query_table.cell(r, c).map(value_to_string).unwrap_or_default();
         let (q, name, typ, searchtype) = (get("query"), get("name"), get("type"), get("searchtype"));
         ctx.progress(format!("Finding spectra for {name} ({}/{n})…", r + 1));
+
+        // a MassQL query has no spectra: FASST2 runs the query itself
+        if typ == "massql" || searchtype == "massql" {
+            let ik = sha1_12(&q);
+            let st = Table {
+                columns: ["inchikey_first_block", "Compound_Name", "Smiles", "Precursor_MZ", "query_spectrum_id"].iter().map(|s| s.to_string()).collect(),
+                rows: vec![vec![json!(ik), json!(name), json!(""), Value::Null, json!(q)]],
+            };
+            groups.entry(name.clone()).or_default().spectra.insert(ik.clone(), st);
+            overviews.entry(name.clone()).or_default().push(Table {
+                columns: ["Compound_Name", "inchikey_first_block", "Smiles", "MassQL"].iter().map(|s| s.to_string()).collect(),
+                rows: vec![vec![json!(name), json!(ik), json!(""), json!(q)]],
+            });
+            continue;
+        }
 
         if ["usi", "mgf_spectrum"].contains(&typ.as_str()) || ["usi", "mgf_spectrum"].contains(&searchtype.as_str()) {
             let ik = sha1_12(&q);
@@ -555,7 +636,10 @@ pub async fn library_search(
 ) -> Result<Value> {
     ctx.progress("Preparing structures…");
     let tanimoto = if input.searchtype == "tanimoto" { Some(parse_tanimoto(&input.tanimoto)?) } else { None };
-    let (query_table, mgf) = build_query_table(&app, &input, upload, Flavor::Main).await?;
+    let (mut query_table, mgf) = build_query_table(&app, &input, upload, Flavor::Main).await?;
+    if input.append {
+        separate_massql_names(&mut query_table, &session.lock().await.data.groups);
+    }
     let new_groups = library_groups(&app, &ctx, &query_table, tanimoto, &mgf).await?;
 
     let mut s = session.lock().await;
@@ -1345,14 +1429,97 @@ fn search_key(input: &SearchInput, raw: &RawSearchParams, upload: Option<&Upload
     h.digest().to_string()
 }
 
-/// Do the groups contain direct USI or MGF queries (which FASSTrecords cannot search)?
+/// Do the groups contain direct USI or MGF queries, or MassQL queries (which
+/// only FASST can search)?
 pub fn has_direct_spectra(groups: &IndexMap<String, Group>, mgf: &IndexMap<String, MgfSpectrum>) -> bool {
     groups.values().flat_map(|g| g.spectra.values()).any(|t| {
         t.column_values("query_spectrum_id").iter().any(|v| {
             let s = value_to_string(v);
-            !v.is_null() && (s.starts_with("mzspec:") || mgf.contains_key(&s))
+            !v.is_null() && (s.starts_with("mzspec:") || mgf.contains_key(&s) || validate::is_massql(&s))
         })
     })
+}
+
+/// Are the result sets MassQL queries: "all", "some" or none (None)? The page
+/// leaves out the settings a MassQL query does not use.
+pub fn massql_groups(groups: &IndexMap<String, Group>) -> Option<&'static str> {
+    let n = groups.values().filter(|g| massql_of(g).is_some()).count();
+    match n {
+        0 => None,
+        _ if n == groups.len() => Some("all"),
+        _ => Some("some"),
+    }
+}
+
+/// A MassQL query's matches as the results table shows them: each sample's
+/// first matching scan in the spectrum viewer, and its LC peak.
+fn massql_results(mut t: Table, name: &str) -> Table {
+    if t.is_empty() {
+        return t;
+    }
+    let usis = t.column_values("USI");
+    let mz = t.column_values("Precursor_MZ");
+    t.set_column("best_spectral_match", usis.iter().map(|u| json!(links::library_spectrum_link(&value_to_string(u)))).collect());
+    t.set_column("Check LC peak", usis.iter().zip(&mz).map(|(u, m)| json!(links::dashboard_eic_url(&value_to_string(u), m, 0.05))).collect());
+    let n = t.len();
+    t.set_column("query_name", vec![json!(name); n]);
+    arrange_results(&t)
+}
+
+/// "1", "1 and 3", "1, 2 and 3".
+fn and_list(ks: &[usize]) -> String {
+    let ks: Vec<String> = ks.iter().map(usize::to_string).collect();
+    match ks.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => ks.join(""),
+    }
+}
+
+/// What the user should know about a MassQL run: that FASST2 stopped one of its
+/// runs early, or that its scans are in files without ReDU metadata.
+fn massql_notes(name: &str, o: &fasst::MassqlOutcome) -> Vec<String> {
+    let mut notes = Vec::new();
+    let (scans, n) = (o.scans, o.joined.max(1));
+    let until_then = if n > 1 {
+        format!("the results hold the scans it found until then and those of the other queries ({scans} matching scans in all)")
+    } else {
+        format!("its results are the samples of the {scans} matching scans found until then")
+    };
+    for s in &o.stopped {
+        let which = if n > 1 { format!("query {} of {n} of the MassQL query **{name}**", s.query) } else { format!("the MassQL query **{name}**") };
+        match (s.status.as_str(), s.stop_reason.as_deref()) {
+            (_, Some("timeout")) => notes.push(format!("FASST2 stopped {which} at its time limit: {until_then}.")),
+            ("CANCELLED", _) => {
+                let mut which = which;
+                which[..1].make_ascii_uppercase();
+                notes.push(format!("{which} was cancelled at FASST2: {until_then}."))
+            }
+            (status, _) => {
+                let why = s.error.clone().unwrap_or_else(|| status.to_lowercase());
+                notes.push(format!("FASST2's run of {which} failed ({why}): {until_then}."));
+            }
+        }
+    }
+    if !o.truncated.is_empty() {
+        let max = o.max_matches.map_or(scans.to_string(), |m| m.to_string());
+        notes.push(if n > 1 {
+            let queries = if o.truncated.len() > 1 { "queries" } else { "query" };
+            format!(
+                "FASST2 returns at most {max} matching scans for a MassQL query, and {queries} {} of the {n} that **{name}** joins matched \
+                 more: the results hold the first {max} scans in the index of each. A more selective query finds every match.",
+                and_list(&o.truncated)
+            )
+        } else {
+            format!(
+                "FASST2 returns at most {max} matching scans for a MassQL query, and **{name}** matched more: its results are the samples \
+                 of the first {max} scans in the index. A more selective query finds every match."
+            )
+        });
+    }
+    if scans > 0 && o.table.is_empty() {
+        notes.push(format!("**{name}** matched {scans} scans, none of them in a file with ReDU metadata."));
+    }
+    notes
 }
 
 /// The raw data search for every query group; returns name → ReDU-annotated matches.
@@ -1366,7 +1533,7 @@ pub async fn raw_results_for(
 ) -> Result<IndexMap<String, Table>> {
     p.check()?;
     if p.mode == "FASSTrecords" && has_direct_spectra(groups, mgf) {
-        bail!("FASSTrecords cannot run for USI input (no library spectrum_id_int available). Use FASST.");
+        bail!("FASSTrecords cannot run for USI, MGF or MassQL input (no library spectrum_id_int available). Use FASST.");
     }
 
     let mut new_results: IndexMap<String, Table> = IndexMap::new();
@@ -1458,13 +1625,40 @@ pub async fn raw_results_for(
                 output_folder: Some(output_folder.to_path_buf()),
             };
 
+            // what FASST2 says about how it runs MassQL queries, once per search
+            let mut fasst2_said: HashSet<String> = HashSet::new();
             for (i, (name, group)) in groups.iter().enumerate() {
                 let Some(df_for_name) = frames_for_query(group) else {
                     ctx.warn(format!("No entries left for **{name}**, skipping."));
                     continue;
                 };
-                ctx.progress(format!("Searching raw data with FASST for {name} ({}/{})… this can take several minutes", i + 1, groups.len()));
                 let ids: Vec<String> = df_for_name.column_values("query_spectrum_id").iter().map(value_to_string).collect();
+                // a MassQL query: FASST2 runs it over the index as written (the
+                // scores, peaks and tolerances above are the query's own)
+                if let Some(query) = ids.iter().find(|s| validate::is_massql(s)) {
+                    let step = format!("Running the MassQL query {name} with FASST2 ({}/{})", i + 1, groups.len());
+                    ctx.progress(format!("{step}…"));
+                    let progress = |m: String| ctx.progress(format!("{step}: {m}…"));
+                    let out = match app.fasst.massql_matches(&redu_table, query, &fasst_params.database, fasst::massql_max_matches(), &progress).await {
+                        Ok(out) => out,
+                        // with other queries to search, one query FASST2 cannot run is a note
+                        Err(e) if groups.len() > 1 => {
+                            ctx.warn(format!("**{name}** was not searched: {e:#}"));
+                            new_results.insert(name.clone(), Table::default());
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    for note in massql_notes(name, &out) {
+                        ctx.warn(note);
+                    }
+                    for w in out.warnings.iter().filter(|w| fasst2_said.insert(w.to_string())) {
+                        ctx.warn(format!("FASST2: {w}"));
+                    }
+                    new_results.insert(name.clone(), massql_results(out.table, name));
+                    continue;
+                }
+                ctx.progress(format!("Searching raw data with FASST for {name} ({}/{})… this can take several minutes", i + 1, groups.len()));
                 let is_mgf = ids.iter().any(|s| mgf.contains_key(s));
                 let (table, failed) = if is_mgf {
                     let spectra: Vec<(String, Value, Value)> =
@@ -1614,25 +1808,47 @@ fn write_tsv(path: &Path, t: &Table) -> Result<()> {
 
 /// The DomainMASST (microbe_masst) input. It knows a match's score as Cosine,
 /// whichever score FASST used.
+/// Are some of these matches a MassQL query's?
+fn holds_massql(t: &Table) -> bool {
+    t.column_values(fasst::MASSQL_MATCH).iter().any(|v| !v.is_null())
+}
+
+/// microbe_masst's input: USI, Cosine (the search's score), Matching Peaks, Delta
+/// Mass and Status. A MassQL match has no score; its Matching Peaks are the
+/// fragments its query asked for and found, its Delta Mass is 0.
 fn topic_masst_input(t: &Table) -> Table {
     let score = score_column(t);
-    let keep: Vec<&str> = ["USI", "Cosine", "Matching Peaks", "Delta Mass"]
+    let massql: Vec<bool> = t.column_values(fasst::MASSQL_MATCH).iter().map(|v| !v.is_null()).collect();
+    let any_massql = massql.contains(&true);
+    // (microbe_masst's column, the results' column)
+    let keep: Vec<(&str, &str)> = [("USI", "USI"), ("Cosine", score.unwrap_or("Cosine")), ("Matching Peaks", "Matching Peaks"), ("Delta Mass", "Delta Mass")]
         .into_iter()
-        .map(|c| if c == "Cosine" { score.unwrap_or(c) } else { c })
-        .filter(|c| t.has(c))
+        .filter(|(to, from)| t.has(from) || (any_massql && *to != "USI"))
         .collect();
-    let mut out = Table::new(keep.iter().map(|c| if Some(*c) == score { "Cosine".to_string() } else { c.to_string() }).collect());
-    for r in 0..t.len() {
-        out.rows.push(keep.iter().map(|c| t.cell(r, c).cloned().unwrap_or(Value::Null)).collect());
+    let mut out = Table::new(keep.iter().map(|(to, _)| to.to_string()).collect());
+    for (r, &is_massql) in massql.iter().enumerate() {
+        out.rows.push(
+            keep.iter()
+                .map(|(to, from)| match t.cell(r, from).filter(|v| !v.is_null()) {
+                    Some(v) => v.clone(),
+                    None if is_massql && *to == "Matching Peaks" => t.cell(r, fasst::MATCHED_FRAGMENTS).cloned().unwrap_or(json!(0)),
+                    None if is_massql && *to == "Delta Mass" => json!(0.0),
+                    None => Value::Null,
+                })
+                .collect(),
+        );
     }
     let n = out.len();
     out.set_column("Status", vec![json!(1); n]);
     out
 }
 
-async fn run_topic_massts(app: &AppState, input_tsv: &Path, out_dir: &Path, query_indicator: &str) -> Result<()> {
-    let out = tokio::process::Command::new(&app.cfg.python)
-        .current_dir(app.cfg.root.join("external/microbe_masst/code"))
+/// microbe_masst's DomainMASST trees for a matches file. Matches of MassQL
+/// queries often share few peaks (a query may ask for a single fragment): with
+/// them, microbe_masst keeps matches whatever their peak count.
+async fn run_topic_massts(app: &AppState, input_tsv: &Path, out_dir: &Path, query_indicator: &str, massql: bool) -> Result<()> {
+    let mut cmd = tokio::process::Command::new(&app.cfg.python);
+    cmd.current_dir(app.cfg.root.join("external/microbe_masst/code"))
         .arg("masst_client.py")
         .args(["--mode", "draw"])
         .arg("--out_file")
@@ -1640,10 +1856,11 @@ async fn run_topic_massts(app: &AppState, input_tsv: &Path, out_dir: &Path, quer
         .arg("--input_usi_results_file")
         .arg(input_tsv)
         .args(["--usi_or_lib_id", " "])
-        .args(["--compound_name", query_indicator])
-        .output()
-        .await
-        .context("failed to start masst_client.py")?;
+        .args(["--compound_name", query_indicator]);
+    if massql {
+        cmd.args(["--min_matched_signals", "0"]);
+    }
+    let out = cmd.output().await.context("failed to start masst_client.py")?;
     if !out.status.success() {
         bail!(
             "DomainMASSTs failed.\n--- stdout ---\n{}\n--- stderr ---\n{}",
@@ -1671,7 +1888,7 @@ pub async fn domainmasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, n
     write_tsv(&input_path, &input)?;
     ctx.progress("Running DomainMASSTs…");
     // masst_client puts the name into output file names, so pass a file-safe one
-    run_topic_massts(&app, &input_path, &dir, &safe_name(&name)).await?;
+    run_topic_massts(&app, &input_path, &dir, &safe_name(&name), holds_massql(&table)).await?;
     let root = app.cfg.root.clone();
     tokio::task::spawn_blocking(move || add_tree_exports(&root, &dir)).await?;
     Ok(json!({"message": format!("DomainMASSTs for **{name}** completed.")}))
@@ -1711,8 +1928,9 @@ fn mri_key(t: &Table) -> Option<Vec<Option<String>>> {
     Some(t.column_values(col).iter().map(|v| if v.is_null() { None } else { Some(value_to_string(v)) }).collect())
 }
 
-/// Intersect samples (MRIs) across all molecules, keep the best-scoring row per MRI.
-pub fn cooccurrence_table(tables: &IndexMap<String, Table>) -> Result<Table> {
+/// Intersect samples (MRIs) across all molecules, keep the best-scoring row per
+/// MRI; and whether some of the rows kept are MassQL matches.
+pub fn cooccurrence_table(tables: &IndexMap<String, Table>) -> Result<(Table, bool)> {
     let mut sets: Vec<HashSet<String>> = Vec::new();
     for t in tables.values() {
         sets.push(mri_key(t).map(|k| k.into_iter().flatten().collect()).unwrap_or_default());
@@ -1766,7 +1984,7 @@ pub fn cooccurrence_table(tables: &IndexMap<String, Table>) -> Result<Table> {
     if !picked.has("USI") {
         bail!("Cannot run DomainMASSTs: required column 'USI' not found.");
     }
-    Ok(topic_masst_input(&picked))
+    Ok((topic_masst_input(&picked), holds_massql(&picked)))
 }
 
 pub async fn domainmasst_intersection(app: Arc<AppState>, session: SessionRef, ctx: JobCtx) -> Result<Value> {
@@ -1778,11 +1996,11 @@ pub async fn domainmasst_intersection(app: Arc<AppState>, session: SessionRef, c
     if tables.len() < 2 || tables.values().any(|t| t.len() <= 1) {
         bail!("Needs results for at least two molecules.");
     }
-    let input = cooccurrence_table(&tables)?;
+    let (input, massql) = cooccurrence_table(&tables)?;
     let out_tsv = dir.join(format!("domainMasst_input_{job_name}.tsv"));
     write_tsv(&out_tsv, &input)?;
     ctx.progress("Running DomainMASSTs…");
-    run_topic_massts(&app, &out_tsv, &dir, job_name).await?;
+    run_topic_massts(&app, &out_tsv, &dir, job_name, massql).await?;
     Ok(json!({"message": "DomainMASSTs for Molecule Intersection completed."}))
 }
 
@@ -2172,7 +2390,7 @@ fn structures_for_results(query_table: Option<&Table>, query_by_name: &IndexMap<
         }
     }
     for (n, s) in query_by_name {
-        if !s.is_empty() {
+        if !s.is_empty() && !validate::is_massql(s) {
             out.insert(n.clone(), s.clone());
         }
     }
@@ -2184,7 +2402,7 @@ pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: G
     let session_dir = session.lock().await.dir.clone();
     // the molecules to add: a search from this page, or this session's results
     let (query_table, results, origin) = if p.source == "search" {
-        let search = p.search.as_ref().ok_or_else(|| anyhow!("Enter a name, SMILES/SMARTS, class or USI to search for."))?;
+        let search = p.search.as_ref().ok_or_else(|| anyhow!("Enter a name, SMILES/SMARTS, class, USI or MassQL query to search for."))?;
         let store = session_dir.join(format!("geomasst_{SEARCH}"));
         let (query_table, results, key) = stored_shortcut_search(&app, &ctx, &search.input, upload, &search.raw, &session_dir, &store).await?;
         if concat_results(&results).0.is_empty() {
@@ -2384,7 +2602,8 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
         let mut m = IndexMap::new();
         m.insert("a".to_string(), a);
         m.insert("b".to_string(), b);
-        let c = cooccurrence_table(&m).unwrap();
+        let (c, massql) = cooccurrence_table(&m).unwrap();
+        assert!(!massql);
         assert_eq!(c.columns, vec!["USI", "Cosine", "Status"]);
         assert_eq!(c.rows, vec![vec![json!("u3"), json!(0.95), json!(1)]]);
     }
@@ -2397,7 +2616,7 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
         let mut m = IndexMap::new();
         m.insert("a".to_string(), a);
         m.insert("b".to_string(), b);
-        let c = cooccurrence_table(&m).unwrap();
+        let (c, _) = cooccurrence_table(&m).unwrap();
         assert_eq!(c.columns, vec!["USI", "Cosine", "Matching Peaks", "Status"]);
         assert_eq!(c.rows, vec![vec![json!("u3"), json!(0.95), json!(7), json!(1)]]);
     }
@@ -2525,6 +2744,155 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
         assert_eq!(res.keys().collect::<Vec<_>>(), ["theo_bromine"]);
         assert_eq!(qt.column_values("name"), [json!("theo_bromine")]);
         assert_eq!(res["theo_bromine"].column_values("query_name"), [json!("theo_bromine")]);
+    }
+
+    const MASSQL_Q: &str = "QUERY scaninfo(MS2DATA) WHERE MS2PROD=184.0739:TOLERANCEMZ=0.01";
+
+    /// A MassQL query's result set, as library_groups makes it.
+    fn massql_group(q: &str) -> Group {
+        let ik = sha1_12(q);
+        Group {
+            overview: t(&["Compound_Name", "inchikey_first_block", "Smiles", "MassQL"], vec![vec![json!("n"), json!(ik), json!(""), json!(q)]]),
+            spectra: IndexMap::from([(ik.clone(), t(&["inchikey_first_block", "query_spectrum_id"], vec![vec![json!(ik), json!(q)]]))]),
+        }
+    }
+
+    fn molecule_group() -> Group {
+        Group { overview: t(&["inchikey_first_block"], vec![vec![json!("ABC")]]), spectra: IndexMap::from([("ABC".to_string(), t(&["query_spectrum_id"], vec![vec![json!("CCMSLIB1")]]))]) }
+    }
+
+    #[test]
+    fn a_massql_query_is_named_by_its_first_comment() {
+        assert_eq!(massql_name(MASSQL_Q), "MassQL_Query");
+        assert_eq!(massql_name(&format!("  # Phosphocholine head group!\n{MASSQL_Q}")), "Phosphocholine_head_group");
+        assert_eq!(massql_name(&format!("#\n{MASSQL_Q}")), "MassQL_Query", "an empty comment names nothing");
+        // searches stored before MassQL keep their keys: an empty query is not written
+        let input: SearchInput = serde_json::from_value(json!({"smiles": "CCO"})).unwrap();
+        assert!(!serde_json::to_string(&input).unwrap().contains("massql"));
+        let input: SearchInput = serde_json::from_value(json!({"massql": MASSQL_Q})).unwrap();
+        assert_eq!(input.massql, MASSQL_Q);
+    }
+
+    #[test]
+    fn every_massql_query_is_a_result_set_of_its_own() {
+        let row = |q: &str, name: &str, typ: &str| qrow(q, name, typ, typ, "any", "any", "");
+        let other = "QUERY scaninfo(MS2DATA) WHERE MS2PROD=86.0964:TOLERANCEMZ=0.01";
+        let mut qt = Table { columns: QCOLS.iter().map(|s| s.to_string()).collect(), rows: vec![
+            row("CCO", "a", "smiles"), row("CCC", "a", "smiles"), // two molecules of one query stay together
+            row(MASSQL_Q, "a", "massql"),                         // a MassQL query named like them does not
+            row(other, "MassQL_Query", "massql"),
+            row(MASSQL_Q, "MassQL_Query", "massql"),              // another query under a name taken
+            row(other, "MassQL_Query", "massql"),                 // the same query twice stays one
+        ]};
+        separate_massql_names(&mut qt, &IndexMap::new());
+        assert_eq!(qt.column_values("name"), ["a", "a", "a_2", "MassQL_Query", "MassQL_Query_2", "MassQL_Query"].map(|n| json!(n)));
+
+        // added to the result sets of a session: a name they use for something else is numbered
+        let existing = IndexMap::from([("MassQL_Query".to_string(), massql_group(MASSQL_Q)), ("caffeine".to_string(), molecule_group())]);
+        let mut qt = Table { columns: QCOLS.iter().map(|s| s.to_string()).collect(), rows: vec![
+            row(other, "MassQL_Query", "massql"), row(MASSQL_Q, "MassQL_Query", "massql"), row(MASSQL_Q, "caffeine", "massql"), row("CC", "caffeine", "smiles"),
+        ]};
+        separate_massql_names(&mut qt, &existing);
+        assert_eq!(qt.column_values("name"), ["MassQL_Query_2", "MassQL_Query", "caffeine_2", "caffeine"].map(|n| json!(n)));
+    }
+
+    #[test]
+    fn massql_queries_are_searched_by_fasst_only() {
+        let mgf = IndexMap::new();
+        let molecules = IndexMap::from([("caffeine".to_string(), molecule_group())]);
+        assert!(!has_direct_spectra(&molecules, &mgf));
+        assert_eq!(massql_groups(&molecules), None);
+        let mut both = molecules.clone();
+        both.insert("MassQL_Query".into(), massql_group(MASSQL_Q));
+        assert!(has_direct_spectra(&both, &mgf));
+        assert_eq!(massql_groups(&both), Some("some"));
+        both.shift_remove("caffeine");
+        assert_eq!(massql_groups(&both), Some("all"));
+        // no structure to draw for a MassQL query
+        let s = structures_for_results(None, &IndexMap::from([("MassQL_Query".to_string(), MASSQL_Q.to_string()), ("caffeine".to_string(), "CN1C=NC2=C1C(=O)N(C(=O)N2C)C".to_string())]));
+        assert_eq!(s.keys().collect::<Vec<_>>(), ["caffeine"]);
+    }
+
+    #[test]
+    fn massql_matches_link_their_scan_and_keep_every_strictness() {
+        let usi = "mzspec:MSV1:peak/pos/A1.mzXML:scan:5";
+        let row = vec![json!(usi), json!(195.0777), json!("MS2PROD 138.0602"), json!(1), json!("mzspec:MSV1:peak/pos/A1.mzXML")];
+        let m = massql_results(t(&["USI", "Precursor_MZ", fasst::MASSQL_MATCH, fasst::MATCHED_FRAGMENTS, "mri"], vec![row]), "MassQL_Query");
+        assert_eq!(&m.columns[..3], ["best_spectral_match", "Check LC peak", "USI"].map(String::from));
+        assert_eq!(m.cell(0, "best_spectral_match"), Some(&json!(links::library_spectrum_link(usi))));
+        assert_eq!(m.cell(0, "Check LC peak"), Some(&json!(links::dashboard_eic_url(usi, &json!(195.0777), 0.05))));
+        assert_eq!(m.cell(0, "query_name"), Some(&json!("MassQL_Query")));
+        // no score: the GeoMASST and LifeMASST pages' strictness leaves them all
+        assert_eq!(filter_matches(&m, Strictness { min_score: Some(0.95), min_peaks: Some(20) }).len(), 1);
+        assert!(massql_results(Table::default(), "x").is_empty());
+    }
+
+    #[test]
+    fn domainmasst_gets_massql_matches_with_their_fragments_as_peaks() {
+        let massql = t(&["USI", fasst::MASSQL_MATCH, fasst::MATCHED_FRAGMENTS, "mri"], vec![vec![json!("u1"), json!("MS2PROD 138.06"), json!(2), json!("m1")]]);
+        assert!(holds_massql(&massql));
+        let input = topic_masst_input(&massql);
+        assert_eq!(input.columns, ["USI", "Cosine", "Matching Peaks", "Delta Mass", "Status"].map(String::from));
+        assert_eq!(input.rows, vec![vec![json!("u1"), Value::Null, json!(2), json!(0.0), json!(1)]]);
+        // with spectrum matches of another molecule: theirs stay as they are
+        let spectra = t(&["USI", "Cosine", "Matching Peaks", "Delta Mass", "mri"], vec![vec![json!("u2"), json!(0.9), json!(7), json!(0.002), json!("m1")]]);
+        assert!(!holds_massql(&spectra));
+        let both = Table::concat(&[&spectra, &massql]);
+        assert_eq!(topic_masst_input(&both).rows, vec![
+            vec![json!("u2"), json!(0.9), json!(7), json!(0.002), json!(1)],
+            vec![json!("u1"), Value::Null, json!(2), json!(0.0), json!(1)],
+        ]);
+        let (c, with_massql) = cooccurrence_table(&IndexMap::from([("a".to_string(), spectra.clone()), ("q".to_string(), massql.clone())])).unwrap();
+        assert!(!with_massql, "the spectrum match of the shared sample is kept");
+        assert_eq!(c.rows, vec![vec![json!("u2"), json!(0.9), json!(7), json!(0.002), json!(1)]]);
+        let (_, with_massql) = cooccurrence_table(&IndexMap::from([("q".to_string(), massql.clone()), ("q2".to_string(), massql)])).unwrap();
+        assert!(with_massql);
+    }
+
+    #[test]
+    fn massql_notes_say_when_fasst2_stopped_early() {
+        let o = |status: &str, stop: Option<&str>, truncated: bool, error: Option<&str>, rows: usize| fasst::MassqlOutcome {
+            table: t(&["USI"], vec![vec![json!("u")]; rows]),
+            scans: 7,
+            joined: 1,
+            truncated: if truncated { vec![1] } else { vec![] },
+            max_matches: Some(100_000),
+            stopped: if status == "COMPLETED" {
+                vec![]
+            } else {
+                vec![fasst::MassqlStop { query: 1, status: status.into(), stop_reason: stop.map(String::from), error: error.map(String::from) }]
+            },
+            warnings: vec![],
+        };
+        assert!(massql_notes("q", &o("COMPLETED", None, false, None, 2)).is_empty());
+        let n = massql_notes("q", &o("COMPLETED", Some("max_matches"), true, None, 2));
+        assert_eq!(n.len(), 1);
+        assert!(n[0].starts_with("FASST2 returns at most 100000 matching scans for a MassQL query, and **q** matched more"), "{n:?}");
+        let n = massql_notes("q", &o("FAILED", Some("timeout"), false, Some("timeout"), 2));
+        assert_eq!(n, ["FASST2 stopped the MassQL query **q** at its time limit: its results are the samples of the 7 matching scans found until then."]);
+        let n = massql_notes("q", &o("FAILED", None, false, Some("engine error"), 2));
+        assert_eq!(n, ["FASST2's run of the MassQL query **q** failed (engine error): its results are the samples of the 7 matching scans found until then."]);
+        assert!(massql_notes("q", &o("CANCELLED", Some("cancelled"), false, None, 2))[0].starts_with("The MassQL query **q** was cancelled at FASST2"));
+        assert_eq!(massql_notes("q", &o("COMPLETED", None, false, None, 0)), ["**q** matched 7 scans, none of them in a file with ReDU metadata."]);
+
+        // a query of several (joined with |||): which of them
+        let mut joined = o("CANCELLED", None, true, None, 2);
+        joined.joined = 3;
+        joined.truncated = vec![1, 3];
+        joined.stopped.push(fasst::MassqlStop { query: 3, status: "FAILED".into(), stop_reason: Some("timeout".into()), error: None });
+        joined.stopped[0].query = 2;
+        assert_eq!(
+            massql_notes("q", &joined),
+            [
+                "Query 2 of 3 of the MassQL query **q** was cancelled at FASST2: the results hold the scans it found until then and those of the other \
+                 queries (7 matching scans in all).",
+                "FASST2 stopped query 3 of 3 of the MassQL query **q** at its time limit: the results hold the scans it found until then and those of the \
+                 other queries (7 matching scans in all).",
+                "FASST2 returns at most 100000 matching scans for a MassQL query, and queries 1 and 3 of the 3 that **q** joins matched more: the results \
+                 hold the first 100000 scans in the index of each. A more selective query finds every match."
+            ]
+        );
+        assert_eq!((and_list(&[2]), and_list(&[1, 2, 3])), ("2".to_string(), "1, 2 and 3".to_string()));
     }
 
     fn raw_params(v: Value) -> RawSearchParams {

@@ -17,7 +17,7 @@
 //! A search never waits for a slot while it holds others it has not collected
 //! (it collects first), so searches cannot block each other for good.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -46,6 +46,24 @@ const V2_UNCAPPED_IN_FLIGHT: usize = 50;
 const V2_RESUBMITS: u32 = 2;
 /// Retrying one 429/503-limited submission gives up after this much waiting.
 const MAX_TOTAL_WAIT: f64 = 600.0;
+/// The column of a MassQL match that says what the scan matched, which tells
+/// MassQL rows from spectrum matches.
+pub const MASSQL_MATCH: &str = "MassQL Match";
+/// The number of MS2PROD conditions a MassQL match met.
+pub const MATCHED_FRAGMENTS: &str = "Matched Fragments";
+
+/// The most scans one MassQL query returns: FASST2's own limit, 100,000, unless
+/// FASST_MASSQL_MAX_MATCHES asks for fewer.
+pub fn massql_max_matches() -> i64 {
+    std::env::var("FASST_MASSQL_MAX_MATCHES").ok().and_then(|v| v.trim().parse().ok()).filter(|n: &i64| *n > 0).map_or(100_000, |n| n.min(100_000))
+}
+
+/// MassQL jobs at once when FASST does not say: its limit for the public.
+const MASSQL_PUBLIC_IN_FLIGHT: usize = 1;
+/// How long a MassQL job is followed (FASST2 stops a run after 900 s itself).
+const MASSQL_MAX_WAIT: Duration = Duration::from_secs(960);
+/// How long FASST2 may leave a MassQL job's status unanswered.
+const MASSQL_UNCLEAR: Duration = Duration::from_secs(120);
 const MAX_BACKOFF: f64 = 30.0;
 const MAX_INTERVAL: f64 = 5.0;
 /// Adducts the ModiFinder app (apps.gnps2.org/modifinder) computes right: it knows
@@ -248,6 +266,40 @@ pub struct Failure {
     pub error: String,
 }
 
+/// What a MassQL query found (`Fasst::massql_matches`).
+#[derive(Debug, Default)]
+pub struct MassqlOutcome {
+    /// one row per ReDU sample with a matching scan, with its ReDU metadata
+    pub table: Table,
+    /// the matching scans FASST2 returned, in files with ReDU metadata or not
+    /// (each once, however many of the joined queries matched it)
+    pub scans: usize,
+    /// how many queries the query joins with `|||` (1: it is one query)
+    pub joined: usize,
+    /// those of them (counted from 1) FASST2 stopped at `max_matches` scans
+    pub truncated: Vec<usize>,
+    /// the most scans FASST2 returns for one query
+    pub max_matches: Option<i64>,
+    /// the runs FASST2 did not complete (their scans until then are kept)
+    pub stopped: Vec<MassqlStop>,
+    /// what FASST2 says about how it ran the queries (e.g. that it sees the
+    /// stored peaks only), each once
+    pub warnings: Vec<String>,
+}
+
+/// A run of a MassQL query that FASST2 did not complete.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct MassqlStop {
+    /// which of the queries the MassQL query joins with `|||` (counted from 1)
+    pub query: usize,
+    /// how it ended: FAILED or CANCELLED
+    pub status: String,
+    /// why FASST2 stopped it early (`timeout`)
+    pub stop_reason: Option<String>,
+    /// FASST2's error, for a run that failed
+    pub error: Option<String>,
+}
+
 pub struct Fasst {
     http: reqwest::Client,
     host: String,
@@ -255,6 +307,8 @@ pub struct Fasst {
     compat_slots: Arc<Semaphore>,
     /// (exact, analog) v2 searches this server may run at once, read from FASST once
     v2_slots: OnceCell<(Arc<Semaphore>, Arc<Semaphore>)>,
+    /// MassQL jobs this server may run at once, read from FASST once
+    massql_slots: OnceCell<Arc<Semaphore>>,
     /// the last health check that passed
     healthy_at: Mutex<Option<Instant>>,
     massbank_dir: PathBuf,
@@ -263,6 +317,10 @@ pub struct Fasst {
 impl Fasst {
     pub fn new() -> Result<Self> {
         let host = std::env::var("FASST_API_SERVER_URL").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "https://fasst2.gnps2.org".into());
+        Self::with_host(&host)
+    }
+
+    pub fn with_host(host: &str) -> Result<Self> {
         let compat = std::env::var("FASST_COMPAT_IN_FLIGHT").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(100);
         let massbank_dir = std::env::var("MASSBANK_CACHE_DIR")
             .ok()
@@ -275,6 +333,7 @@ impl Fasst {
             gate: Gate::new(),
             compat_slots: Arc::new(Semaphore::new(compat)),
             v2_slots: OnceCell::new(),
+            massql_slots: OnceCell::new(),
             healthy_at: Mutex::new(None),
             massbank_dir,
         })
@@ -829,6 +888,302 @@ impl Fasst {
         t.set_column("lib_usi", lib_usi);
         Ok((t, failures))
     }
+
+    // ---- MassQL (v2) ---------------------------------------------------------
+
+    async fn massql_cap(&self) -> usize {
+        let read = async {
+            let r = self.http.get(format!("{}/api/v2/limits", self.host)).timeout(Duration::from_secs(15)).send().await?.error_for_status()?;
+            let v: Value = r.json().await?;
+            let cap = &v["you"]["features"]["massql_job"]["bulk_in_flight"];
+            anyhow::Ok(if cap.is_null() { V2_UNCAPPED_IN_FLIGHT } else { (value_as_i64(cap).unwrap_or(1).max(1)) as usize })
+        };
+        match read.await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("could not read FASST's MassQL limits ({e:#}); assuming the public one");
+                MASSQL_PUBLIC_IN_FLIGHT
+            }
+        }
+    }
+
+    /// FASST2 runs few MassQL jobs per client at once (one for the public), and
+    /// every search of this server is the same client: they take turns here.
+    async fn massql_slots(&self) -> Arc<Semaphore> {
+        self.massql_slots
+            .get_or_init(|| async {
+                let n = self.massql_cap().await;
+                tracing::info!("FASST MassQL: at most {n} queries at once for this server");
+                Arc::new(Semaphore::new(n))
+            })
+            .await
+            .clone()
+    }
+
+    async fn massql_submit(&self, body: &Value, what: &str) -> Result<Value> {
+        let r = self.http.post(format!("{}/api/v2/massql", self.host)).json(body).timeout(Duration::from_secs(60)).send().await?;
+        let status = r.status().as_u16();
+        if status == 429 || status == 503 {
+            let retry_after = retry_after(r.headers());
+            let text = error_text(r).await;
+            return Err(HttpStatus { status, retry_after, text }.into());
+        }
+        if status >= 400 {
+            // a syntax error, a condition FASST2 does not support, no selective
+            // condition, or no MassQL on this server: its own words
+            let text = error_text(r).await;
+            return Err(Rejected(format!("FASST2 cannot run {what}: {text}")).into());
+        }
+        Ok(r.json().await?)
+    }
+
+    async fn massql_cancel(&self, job: &Value) {
+        let url = format!("{}{}", self.host, job["status_url"].as_str().unwrap_or_default());
+        if let Err(e) = self.http.delete(url).timeout(Duration::from_secs(15)).send().await {
+            tracing::warn!("could not cancel FASST MassQL job {}: {e}", job["id"]);
+        }
+    }
+
+    /// A MassQL job's status: WAIT when FASST2 asks to poll more slowly, EXPIRED
+    /// for a job it no longer knows (404: evicted, or the server restarted),
+    /// UNKNOWN when it gave no answer.
+    async fn massql_status(&self, job: &Value) -> Value {
+        let url = format!("{}{}", self.host, job["status_url"].as_str().unwrap_or_default());
+        match self.http.get(url).timeout(Duration::from_secs(30)).send().await {
+            Ok(r) if r.status().as_u16() == 429 => json!({"status": "WAIT"}),
+            Ok(r) if matches!(r.status().as_u16(), 404 | 410) => json!({"status": "EXPIRED"}),
+            Ok(r) => {
+                let code = r.status().as_u16();
+                r.json::<Value>().await.unwrap_or_else(|_| json!({"status": "UNKNOWN", "error": format!("HTTP {code}")}))
+            }
+            Err(e) => json!({"status": "UNKNOWN", "error": e.to_string()}),
+        }
+    }
+
+    /// The job's status once it has ended, telling `progress` how far it is meanwhile.
+    async fn massql_wait(&self, job: &Value, progress: &(dyn Fn(String) + Send + Sync)) -> Result<Value> {
+        let start = Instant::now();
+        let mut interval = 1.0; // FASST asks for at most one status poll per second
+        let mut unclear_since: Option<Instant> = None;
+        loop {
+            let st = self.massql_status(job).await;
+            match st["status"].as_str().unwrap_or("UNKNOWN") {
+                "COMPLETED" | "FAILED" | "CANCELLED" => return Ok(st),
+                "EXPIRED" | "NOT_FOUND" => return Err(Expired.into()),
+                "PENDING" | "RUNNING" => {
+                    unclear_since = None;
+                    let p = &st["progress"];
+                    let (matches, datasets) = (value_as_i64(&p["matches"]).unwrap_or(0), value_as_i64(&p["datasets"]).unwrap_or(0));
+                    let share = match (value_as_i64(&p["shards_done"]), value_as_i64(&p["shards_total"])) {
+                        (Some(d), Some(t)) if t > 0 => format!(", {}% of the index searched", d * 100 / t),
+                        _ => String::new(),
+                    };
+                    progress(format!("{matches} matching scans in {datasets} datasets so far{share}"));
+                }
+                "WAIT" => {}
+                _ => {
+                    // no answer, or one without a status: ask again, for a while
+                    let since = *unclear_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > MASSQL_UNCLEAR {
+                        self.massql_cancel(job).await;
+                        let said = st.get("error").filter(|e| truthy(e)).map(value_to_string).unwrap_or_else(|| st.to_string());
+                        return Err(anyhow!("FASST2 gave no status for the MassQL query for {} s ({said}).", MASSQL_UNCLEAR.as_secs()));
+                    }
+                }
+            }
+            if start.elapsed() > MASSQL_MAX_WAIT {
+                self.massql_cancel(job).await;
+                return Err(anyhow!("FASST2 did not finish the MassQL query in {} minutes.", MASSQL_MAX_WAIT.as_secs() / 60));
+            }
+            tokio::time::sleep(Duration::from_secs_f64(interval)).await;
+            interval = (interval * 1.5).min(MAX_INTERVAL);
+        }
+    }
+
+    /// The matching scans of an ended job, each as a hit (`massql_hit`), and the
+    /// error line a failed or cancelled run ends with. Read as they arrive: a
+    /// query can match 100,000 scans.
+    async fn massql_rows(&self, job: &Value, query_id: &str) -> Result<(Vec<Value>, Option<String>)> {
+        let url = format!("{}{}", self.host, job["result_url"].as_str().unwrap_or_default());
+        let mut r = self.http.get(url).query(&[("format", "jsonl")]).timeout(Duration::from_secs(900)).send().await?;
+        if matches!(r.status().as_u16(), 404 | 410) {
+            return Err(Expired.into());
+        }
+        if r.status().as_u16() >= 400 {
+            return Err(anyhow!("FASST2 could not return the MassQL results: {}", error_text(r).await));
+        }
+        let (mut hits, mut error) = (Vec::new(), None);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut line = |l: &[u8]| -> Result<()> {
+            if l.iter().all(u8::is_ascii_whitespace) {
+                return Ok(());
+            }
+            let v: Value = serde_json::from_slice(l).context("FASST2 sent a MassQL result line that is not JSON")?;
+            match v.get("error") {
+                Some(e) if v.get("usi").is_none() => error = Some(value_to_string(e)),
+                _ => hits.extend(massql_hit(&v, query_id)),
+            }
+            Ok(())
+        };
+        while let Some(chunk) = r.chunk().await? {
+            buf.extend_from_slice(&chunk);
+            while let Some(i) = buf.iter().position(|&b| b == b'\n') {
+                line(&buf[..i])?;
+                buf.drain(..=i);
+            }
+        }
+        line(&buf)?;
+        if error.as_deref() == Some("EXPIRED") {
+            return Err(Expired.into());
+        }
+        Ok((hits, error))
+    }
+
+    /// One run of a MassQL query (`body`; `what` it is, for FASST2's refusal):
+    /// its final status, matching scans (as hits of `query`) and error line. A run
+    /// FASST2 drops before its rows are read is run again; a download that breaks
+    /// off is read again.
+    async fn massql_run(
+        &self,
+        body: &Value,
+        query: &str,
+        what: &str,
+        progress: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<(Value, Value, Vec<Value>, Option<String>)> {
+        let mut resubmits = 0;
+        loop {
+            progress("submitting the query to FASST2".into());
+            let job = self.submit(|| self.massql_submit(body, what)).await?;
+            let run = async {
+                let end = self.massql_wait(&job, progress).await?;
+                let mut downloads = 0;
+                loop {
+                    match self.massql_rows(&job, query).await {
+                        Err(e) if e.is::<reqwest::Error>() && downloads < 2 => downloads += 1,
+                        rows => return rows.map(|(hits, error)| (end, hits, error)),
+                    }
+                }
+            };
+            match run.await {
+                Ok((end, hits, error)) => return Ok((job, end, hits, error)),
+                Err(e) if e.is::<Expired>() && resubmits < V2_RESUBMITS => {
+                    resubmits += 1;
+                    tracing::info!("FASST MassQL job {} was dropped before it was read: running it again", job["id"]);
+                }
+                Err(e) if e.is::<Expired>() => bail!("FASST2 dropped the MassQL results before they could be read. Please search again."),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// The samples a MassQL query finds: FASST2 runs it over the index
+    /// (POST /api/v2/massql) and returns every matching scan; here they become one
+    /// row per ReDU sample (as `add_redu` makes of spectrum matches), with how many
+    /// of the sample's scans matched. Queries it joins with `|||` run one after
+    /// the other, and their scans are merged, as MassQL merges them; each row says
+    /// which of them matched its scan.
+    pub async fn massql_matches(
+        &self,
+        redu: &Redu,
+        query: &str,
+        database: &str,
+        max_matches: i64,
+        progress: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<MassqlOutcome> {
+        let _turn = self.massql_slots().await.acquire_owned().await?;
+        let joined = crate::validate::massql_joined(query);
+        let n = joined.len();
+        let mut o = MassqlOutcome { joined: n, ..Default::default() };
+        let (mut hits, mut seen): (Vec<Value>, HashSet<String>) = (Vec::new(), HashSet::new());
+        for (i, part) in joined.iter().enumerate() {
+            let k = i + 1;
+            let what = if n > 1 { format!("query {k} of {n} of this MassQL query") } else { "this MassQL query".into() };
+            let told = |m: String| progress(if n > 1 { format!("query {k} of {n}: {m}") } else { m });
+            let body = json!({"library": database, "query": part, "max_matches": max_matches});
+            let (job, end, found, error) = match self.massql_run(&body, query, &what, &told).await {
+                Ok(run) => run,
+                Err(e) if n > 1 && !e.is::<Rejected>() => return Err(e.context(format!("query {k} of {n} of the MassQL query"))),
+                Err(e) => return Err(e),
+            };
+            for mut h in found {
+                let Some(usi) = h["USI"].as_str().map(str::to_string) else { continue };
+                if !seen.insert(usi) {
+                    continue;
+                }
+                if n > 1 {
+                    h[MASSQL_MATCH] = json!(format!("query {k}: {}", h[MASSQL_MATCH].as_str().unwrap_or_default()));
+                }
+                hits.push(h);
+            }
+            let p = &end["progress"];
+            if p["truncated"].as_bool().unwrap_or(false) && p["stop_reason"].as_str() != Some("cancelled") {
+                o.truncated.push(k);
+            }
+            o.max_matches = o.max_matches.or_else(|| value_as_i64(&end["max_matches"])).or_else(|| value_as_i64(&job["max_matches"]));
+            let status = end["status"].as_str().unwrap_or_default();
+            if status != "COMPLETED" {
+                o.stopped.push(MassqlStop {
+                    query: k,
+                    status: status.to_string(),
+                    stop_reason: p["stop_reason"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+                    error: error.or_else(|| end.get("error").filter(|e| truthy(e)).map(value_to_string)),
+                });
+            }
+            for w in p["stats"]["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()) {
+                if !o.warnings.iter().any(|x| x == w) {
+                    o.warnings.push(w.to_string());
+                }
+            }
+        }
+        let scans = hits.len();
+        // how many scans of each sample matched (copies of a file count as the file)
+        let files: Vec<String> = hits.iter().filter_map(|h| h["USI"].as_str()?.split_once(":scan:").map(|(f, _)| f.to_string())).collect();
+        let to_redu = align_files_to_redu(&files, redu);
+        let sample = |h: &Value| h["USI"].as_str().and_then(|u| u.split_once(":scan:")).map(|(f, _)| to_redu.get(f).cloned().unwrap_or_else(|| f.to_string()));
+        let mut per_sample: HashMap<String, usize> = HashMap::new();
+        for h in &hits {
+            if let Some(s) = sample(h) {
+                *per_sample.entry(s).or_default() += 1;
+            }
+        }
+        for h in hits.iter_mut() {
+            let n = sample(h).and_then(|s| per_sample.get(&s).copied()).unwrap_or(1);
+            h["Matching Scans"] = json!(n);
+        }
+        o.table = if hits.is_empty() { Table::default() } else { add_redu(vec![(query.to_string(), hits)], redu, None) };
+        o.scans = scans;
+        Ok(o)
+    }
+}
+
+/// One matching scan of a MassQL query (a `MassqlRow`) as a hit row: the scan,
+/// what it matched, and the query it matched.
+fn massql_hit(row: &Value, query_id: &str) -> Option<Value> {
+    let usi = row["usi"].as_str().filter(|u| !u.is_empty())?;
+    let matched = row["matched"].as_array().cloned().unwrap_or_default();
+    let fragments = matched.iter().filter(|m| m["type"].as_str() == Some("MS2PROD")).count();
+    let text: Vec<String> = matched
+        .iter()
+        .map(|m| {
+            let what = m["type"].as_str().unwrap_or("?");
+            let at = num(m.get("observed")).or_else(|| num(m.get("mz"))).map(|v| format!(" {v:.4}")).unwrap_or_default();
+            let share = num(m.get("intensity_percent")).map(|v| format!(" ({}%)", (v * 10.0).round() / 10.0)).unwrap_or_default();
+            format!("{what}{at}{share}")
+        })
+        .collect();
+    let mut o = Map::new();
+    o.insert("USI".into(), json!(usi));
+    o.insert("Precursor_MZ".into(), row["precursor_mz"].clone());
+    o.insert("RT (min)".into(), row["rt"].clone());
+    o.insert("Charge".into(), row["charge"].clone());
+    o.insert("Polarity".into(), row["polarity"].clone());
+    if let Some(x) = row.get("x").filter(|x| !x.is_null()) {
+        o.insert("MassQL X".into(), x.clone());
+    }
+    o.insert(MASSQL_MATCH.into(), json!(text.join("; ")));
+    o.insert(MATCHED_FRAGMENTS.into(), json!(fragments));
+    o.insert("query_spectrum_id".into(), json!(query_id));
+    Some(Value::Object(o))
 }
 
 /// Python's json.dumps of a value (", " and ": " separators), for the compat API's
@@ -1414,6 +1769,188 @@ mod tests {
         assert_eq!(t.cell(0, "SampleType"), Some(&json!("x")));
         assert_eq!(t.cell(0, "mri_id_int"), Some(&json!(1)));
         assert!(!t.has("USI_y") && t.columns.iter().filter(|c| *c == "mri").count() == 1);
+    }
+
+    /// A ReDU table with one sample, MSV1's pos/A1 (also indexed as a converted copy).
+    const MASSQL_REDU: &str = "
+        CREATE TABLE mri_table (mri VARCHAR, mri_id_int BIGINT);
+        INSERT INTO mri_table VALUES ('mzspec:MSV1:peak/pos/A1.mzXML', 1);
+        CREATE TABLE redu_table (USI VARCHAR, mri_id_int BIGINT, SampleType VARCHAR, redu_link VARCHAR);
+        INSERT INTO redu_table VALUES ('mzspec:MSV1:peak/pos/A1.mzXML', 1, 'x', 'exact');
+        CREATE TABLE redu_unlinked (USI VARCHAR, SampleType VARCHAR, unlinked_reason VARCHAR);";
+
+    /// A MassqlRow as FASST2 sends it.
+    fn massql_row(usi: &str, scan: i64) -> Value {
+        json!({"spectrum_id": scan, "usi": usi, "file": usi.split_once(":scan:").unwrap().0, "dataset": "MSV1", "scan": scan,
+               "rt": 0.26393333, "precursor_mz": 195.077702360312, "charge": 0, "polarity": "positive",
+               "matched": [{"condition": 0, "type": "MS2PREC", "value": 195.0877, "observed": 195.077702360312, "mz": null, "intensity_percent": null},
+                           {"condition": 1, "type": "MS2PROD", "value": 138.0662, "observed": 138.06023, "mz": 138.06023, "intensity_percent": 94.1616, "intensity": 48.7}]})
+    }
+
+    #[test]
+    fn a_massql_row_says_what_the_scan_matched() {
+        let h = massql_hit(&massql_row("mzspec:MSV1:ccms_peak/pos/A1.mzML:scan:5", 5), "QUERY q").unwrap();
+        assert_eq!(h[MASSQL_MATCH], json!("MS2PREC 195.0777; MS2PROD 138.0602 (94.2%)"));
+        assert_eq!(h[MATCHED_FRAGMENTS], json!(1));
+        assert_eq!((h["USI"].as_str(), h["Precursor_MZ"].as_f64(), h["RT (min)"].as_f64()), (Some("mzspec:MSV1:ccms_peak/pos/A1.mzML:scan:5"), Some(195.077702360312), Some(0.26393333)));
+        assert_eq!((h["Polarity"].as_str(), h["query_spectrum_id"].as_str()), (Some("positive"), Some("QUERY q")));
+        assert!(h.get("MassQL X").is_none(), "no X in the query, no column");
+        assert!(massql_hit(&json!({"error": "timeout"}), "q").is_none(), "the line a failed run ends with is no scan");
+    }
+
+    /// FASST2's MassQL API, as far as `massql_matches` uses it. A query naming
+    /// MS1DATA is refused, one with "slow" times out (its rows stay readable), the
+    /// first job of one with "gone" is dropped before it is read, one with "second"
+    /// finds a scan the others find and a new one; others run once and stop at
+    /// max_matches.
+    #[derive(Default)]
+    struct FakeFasst2 {
+        bodies: std::sync::Mutex<Vec<Value>>,
+        polls: std::sync::Mutex<HashMap<String, usize>>,
+    }
+
+    async fn fake_fasst2() -> (Arc<FakeFasst2>, String) {
+        use axum::extract::{Path, State};
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        type S = State<Arc<FakeFasst2>>;
+        let query_of = |f: &FakeFasst2, id: &str| -> String {
+            let n: usize = id.trim_start_matches("job").parse().unwrap();
+            f.bodies.lock().unwrap()[n - 1]["query"].as_str().unwrap().to_string()
+        };
+        let submit = |State(f): S, Json(b): Json<Value>| async move {
+            let mut bodies = f.bodies.lock().unwrap();
+            bodies.push(b.clone());
+            if b["query"].as_str().unwrap().contains("MS1DATA") {
+                return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": "MS1 data and conditions are not supported"})));
+            }
+            let id = format!("job{}", bodies.len());
+            (StatusCode::ACCEPTED, Json(json!({"id": id, "kind": "massql", "status": "PENDING", "status_url": format!("/api/v2/massql/{id}"),
+                "result_url": format!("/api/v2/massql/{id}/result"), "query": b["query"], "max_matches": b["max_matches"]})))
+        };
+        let status = move |State(f): S, Path(id): Path<String>| async move {
+            let q = query_of(&f, &id);
+            let polls = { let mut p = f.polls.lock().unwrap(); let n = p.entry(id.clone()).or_default(); *n += 1; *n };
+            if q.contains("gone") && id == "job1" {
+                return (StatusCode::NOT_FOUND, Json(json!({"detail": "unknown MassQL job"})));
+            }
+            let body = |status: &str, progress: Value| Json(json!({"id": id, "kind": "massql", "status": status, "max_matches": 50, "progress": progress}));
+            if polls == 1 && !q.contains("gone") {
+                return (StatusCode::OK, body("RUNNING", json!({"matches": 2, "datasets": 1, "shards_done": 344, "shards_total": 1376, "finished": false})));
+            }
+            if q.contains("slow") {
+                return (StatusCode::OK, body("FAILED", json!({"matches": 4, "datasets": 2, "finished": true, "truncated": false, "stop_reason": "timeout"})));
+            }
+            if q.contains("second") {
+                return (StatusCode::OK, body("COMPLETED", json!({"matches": 2, "datasets": 1, "finished": true, "truncated": false,
+                    "stats": {"warnings": ["queries see the stored peaks"]}})));
+            }
+            (StatusCode::OK, body("COMPLETED", json!({"matches": 4, "datasets": 2, "finished": true, "truncated": true, "stop_reason": "max_matches",
+                "stats": {"warnings": ["queries see the stored peaks"]}})))
+        };
+        let result = move |State(f): S, Path(id): Path<String>| async move {
+            let q = query_of(&f, &id);
+            if q.contains("second") {
+                let rows = [("mzspec:MSV1:ccms_peak/pos/A1.mzML:scan:5", 5), ("mzspec:MSV1:ccms_peak/pos/A1.mzML:scan:30", 30)];
+                return rows.iter().map(|(u, s)| massql_row(u, *s).to_string() + "\n").collect::<String>();
+            }
+            let mut lines: Vec<String> = [
+                ("mzspec:MSV1:ccms_peak/pos/A1.mzML:scan:5", 5),
+                ("mzspec:MSV1:ccms_peak/pos/A1.mzML:scan:9", 9),
+                ("mzspec:MSV1:peak/pos/A1.mzXML:scan:2", 12), // the original of the copy above
+                ("mzspec:MSV9:nowhere.mzML:scan:1", 20),     // no ReDU metadata
+            ]
+            .iter()
+            .map(|(u, s)| massql_row(u, *s).to_string())
+            .collect();
+            if q.contains("slow") {
+                lines.push(json!({"error": "timeout after 900 s"}).to_string());
+            }
+            lines.join("\n") + "\n"
+        };
+        let fake = Arc::new(FakeFasst2::default());
+        let app = Router::new()
+            .route("/api/v2/limits", get(|| async { Json(json!({"you": {"features": {"massql_job": {"bulk_in_flight": 1}}}})) }))
+            .route("/api/v2/massql", post(submit))
+            .route("/api/v2/massql/{id}", get(status))
+            .route("/api/v2/massql/{id}/result", get(result))
+            .with_state(fake.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (fake, format!("http://{addr}"))
+    }
+
+    #[tokio::test]
+    async fn a_massql_query_finds_its_samples_at_fasst2() {
+        let (fake, host) = fake_fasst2().await;
+        let fasst = Fasst::with_host(&host).unwrap();
+        let redu = crate::redu::tests::redu_from(MASSQL_REDU);
+        let said = std::sync::Mutex::new(Vec::new());
+        let progress = |m: String| said.lock().unwrap().push(m);
+        let q = "QUERY scaninfo(MS2DATA) WHERE MS2PREC=195.0877:TOLERANCEMZ=0.01 AND MS2PROD=138.0662:TOLERANCEMZ=0.01";
+
+        let o = fasst.massql_matches(&redu, q, "metabolomicspanrepo_index", 50, &progress).await.unwrap();
+        assert_eq!(fake.bodies.lock().unwrap()[0], json!({"library": "metabolomicspanrepo_index", "query": q, "max_matches": 50}));
+        assert_eq!((o.scans, o.joined, o.truncated.clone(), o.max_matches), (4, 1, vec![1], Some(50)));
+        assert!(o.stopped.is_empty());
+        assert_eq!(o.warnings, vec!["queries see the stored peaks".to_string()]);
+        assert_eq!(o.table.len(), 1, "one row per ReDU sample: a copy counts as its original, a file without ReDU drops out");
+        assert_eq!(o.table.cell(0, "Matching Scans"), Some(&json!(3)));
+        assert_eq!(o.table.cell(0, "SampleType"), Some(&json!("x")));
+        assert_eq!(o.table.cell(0, "query_spectrum_id"), Some(&json!(q)));
+        assert_eq!(o.table.cell(0, MASSQL_MATCH), Some(&json!("MS2PREC 195.0777; MS2PROD 138.0602 (94.2%)")));
+        assert!(!o.table.has("Cosine") && !o.table.has("Matching Peaks"), "a MassQL match has no score");
+        assert!(said.lock().unwrap().iter().any(|m| m == "2 matching scans in 1 datasets so far, 25% of the index searched"), "{:?}", said.lock().unwrap());
+
+        // a run FASST2 stopped at its time limit keeps the scans it found
+        let o = fasst.massql_matches(&redu, &format!("{q} AND RTMIN=0 # slow"), "metabolomicspanrepo_index", 50, &progress).await.unwrap();
+        let stop = MassqlStop { query: 1, status: "FAILED".into(), stop_reason: Some("timeout".into()), error: Some("timeout after 900 s".into()) };
+        assert_eq!((o.stopped, o.scans, o.table.len(), o.truncated.len()), (vec![stop], 4, 1, 0));
+
+        // FASST2's own words when it cannot run a query
+        let e = fasst.massql_matches(&redu, "QUERY scaninfo(MS1DATA) WHERE MS1MZ=195.0877", "metabolomicspanrepo_index", 50, &progress).await.unwrap_err();
+        assert_eq!(e.to_string(), "FASST2 cannot run this MassQL query: MS1 data and conditions are not supported");
+        assert_eq!(fake.bodies.lock().unwrap().len(), 3, "a refused query is not sent again");
+    }
+
+    #[tokio::test]
+    async fn queries_joined_by_bars_run_one_by_one_and_their_scans_are_merged() {
+        let (fake, host) = fake_fasst2().await;
+        let fasst = Fasst::with_host(&host).unwrap();
+        let redu = crate::redu::tests::redu_from(MASSQL_REDU);
+        let said = std::sync::Mutex::new(Vec::new());
+        let progress = |m: String| said.lock().unwrap().push(m);
+        let q = "# two rules\nQUERY scaninfo(MS2DATA) WHERE MS2PROD=138.0662\n|||\nQUERY scaninfo(MS2DATA) WHERE MS2PROD=273.22 # second";
+        let o = fasst.massql_matches(&redu, q, "metabolomicspanrepo_index", 50, &progress).await.unwrap();
+        let sent: Vec<String> = fake.bodies.lock().unwrap().iter().map(|b| b["query"].as_str().unwrap().to_string()).collect();
+        assert_eq!(sent, ["# two rules\nQUERY scaninfo(MS2DATA) WHERE MS2PROD=138.0662", "QUERY scaninfo(MS2DATA) WHERE MS2PROD=273.22 # second"]);
+        // the first finds 4 scans, the second one of those again and a new one
+        assert_eq!((o.joined, o.scans, o.truncated.clone(), o.stopped.len()), (2, 5, vec![1], 0));
+        assert_eq!(o.table.len(), 1);
+        assert_eq!(o.table.cell(0, "Matching Scans"), Some(&json!(4)), "the sample's 3 scans and the new one");
+        assert_eq!(o.table.cell(0, "query_spectrum_id"), Some(&json!(q)));
+        assert_eq!(o.table.cell(0, MASSQL_MATCH), Some(&json!("query 1: MS2PREC 195.0777; MS2PROD 138.0602 (94.2%)")));
+        assert!(said.lock().unwrap().iter().any(|m| m.starts_with("query 2 of 2: ")), "{:?}", said.lock().unwrap());
+        assert_eq!(o.warnings, vec!["queries see the stored peaks".to_string()], "each warning once");
+
+        // which of them FASST2 refuses, in its words
+        let e = fasst
+            .massql_matches(&redu, "QUERY scaninfo(MS2DATA) WHERE MS2PROD=138.0662 ||| QUERY scaninfo(MS1DATA) WHERE MS1MZ=195.0877", "metabolomicspanrepo_index", 50, &progress)
+            .await
+            .unwrap_err();
+        assert_eq!(e.to_string(), "FASST2 cannot run query 2 of 2 of this MassQL query: MS1 data and conditions are not supported");
+    }
+
+    #[tokio::test]
+    async fn a_massql_job_fasst2_drops_is_run_again() {
+        let (fake, host) = fake_fasst2().await;
+        let fasst = Fasst::with_host(&host).unwrap();
+        let redu = crate::redu::tests::redu_from(MASSQL_REDU);
+        let o = fasst.massql_matches(&redu, "QUERY scaninfo(MS2DATA) WHERE MS2PROD=138.0662 # gone", "metabolomicspanrepo_index", 50, &|_| {}).await.unwrap();
+        assert_eq!(fake.bodies.lock().unwrap().len(), 2);
+        assert_eq!((o.stopped.len(), o.table.len()), (0, 1));
     }
 
     #[test]

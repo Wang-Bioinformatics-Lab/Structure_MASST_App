@@ -57,7 +57,7 @@ async function getSpectra() {
   await input.ready();
   $("get-spectra").disabled = false;
   if (!input.hasInput()) {
-    box.replaceChildren(msg("warning", "Please enter a USI, SMILES/SMARTS, upload a CSV, or select a class label."));
+    box.replaceChildren(msg("warning", "Please enter a USI, a MassQL query, SMILES/SMARTS, upload a CSV, or select a class label."));
     return;
   }
   const fd = new FormData();
@@ -89,6 +89,21 @@ async function tableAction(path, body, statusBox) {
   }
 }
 
+// A MassQL query's result set holds the query (overview column "MassQL"), not spectra.
+const massqlOf = (g) => {
+  const c = g.overview.columns.indexOf("MassQL");
+  return c >= 0 && g.overview.rows.length ? g.overview.rows[0][c] : null;
+};
+
+function renderMassqlQuery(tab, g) {
+  tab.append(h("h5", { html: md(`MassQL query **${g.name}**`) }));
+  tab.append(h("div", { class: "small" }, "FASST2 runs this query over all public raw data it indexes when you search raw data below. A query has no library spectra: it finds the scans that meet its conditions."));
+  tab.append(h("pre", { class: "massql" }, massqlOf(g)));
+  const status = h("div");
+  tab.append(h("div", { class: "btn-row" },
+    h("button", { onclick: () => tableAction("/api/library/molecules", { name: g.name, action: "remove", rows: [0] }, status) }, "Remove this query")), status);
+}
+
 function renderLibrary() {
   const sec = $("library-section");
   sec.replaceChildren();
@@ -99,6 +114,7 @@ function renderLibrary() {
   tabs(body, "library", state.groups.map((g) => ({
     key: g.name, label: g.name,
     render: (tab) => {
+      if (massqlOf(g) !== null) { renderMassqlQuery(tab, g); return; }
       tab.append(h("h5", { html: md(`Retrieved **${g.total_spectra}** spectra for molecule (${g.name}).`) }));
       tab.append(h("div", { class: "small" }, "Below you see the public MS/MS spectra available for your search. The higher the spectral diversity, the less blind-spots you will have in public metabolomics raw data."));
       if (g.total_spectra === 0) { tab.append(msg("info", "No spectra available for this structure.")); return; }
@@ -167,12 +183,18 @@ let rawRunning = false;
 function renderRawPanel() {
   const sec = $("raw-section");
   if (!state || !state.groups.length) { sec.replaceChildren(); return; }
-  const nSpectra = state.groups.reduce((a, g) => a + g.spectra.reduce((b, s) => b + s.table.rows.length, 0), 0);
+  const molecules = state.groups.filter((g) => massqlOf(g) === null);
+  const nQueries = state.groups.length - molecules.length;
+  const nSpectra = molecules.reduce((a, g) => a + g.spectra.reduce((b, s) => b + s.table.rows.length, 0), 0);
   if (!rawOpts) rawOpts = new RawOptions(rawPanel, "main", { cards: true, analogues: true });
-  rawOpts.setForceFasst(!!state.direct_spectra);
+  rawOpts.setForceFasst(!!state.direct_spectra, state.massql || null);
   const btn = h("button", { type: "button", disabled: rawRunning, onclick: () => searchRaw() }, "🔍 Search Raw Data");
+  const what = [
+    molecules.length ? `search all ${nSpectra} spectra of ${molecules.length} molecule(s)` : "",
+    nQueries ? `run ${nQueries === 1 ? "the MassQL query" : `the ${nQueries} MassQL queries`}` : "",
+  ].filter(Boolean).join(" and ");
   sec.replaceChildren(
-    h("h5", {}, `Next, search all ${nSpectra} spectra of ${state.groups.length} molecule(s) across public metabolomics raw data to retrieve matching samples:`),
+    h("h5", {}, `Next, ${what} across public metabolomics raw data to retrieve matching samples:`),
     rawPanel, h("div", { class: "btn-row" }, btn), rawStatus);
 }
 
@@ -267,7 +289,9 @@ function renderResultTab(tab, name, table, multi) {
       plot(plotEl, await api("/api/results/sankey", { body: { name, cols } }), `sankey_${name}_${cols.join("-")}`);
     } catch (e) { plotMsg.append(msg("error", e.message)); }
   };
-  const presets = PRESETS.filter(([vals]) => !vals.includes("Modified") || table.columns.includes("Modified"));
+  // a view only where the table has its columns (Modified: modification searches;
+  // spectra and molecule names: not for a MassQL query's scans)
+  const presets = PRESETS.filter(([vals]) => vals.every((v) => table.columns.includes(v)));
   for (const [vals, sub] of presets) {
     presetBox.append(h("div", { class: "preset-row" },
       h("div", { class: "preset-text" }, h("span", { class: "preset-title" }, vals.join(" → ")), h("span", { class: "preset-sub", html: sub })),

@@ -45,6 +45,8 @@ const BAD_IDS: [&str; 6] = ["", "missing value", "na", "nan", "null", "none"];
 /// (NCBI id, best cosine, files) of one molecule's matches (summarize_by_molecule, ncbi).
 /// Per NCBI taxon: the best score, the number of files, and the frontier of
 /// (score, matching peaks) pairs for the tree page's sliders (no peaks: -1).
+/// Matches without a score (a MassQL query's) have no frontier: no slider
+/// setting removes them.
 fn summarize(t: &Table) -> BTreeMap<String, (f64, i64, Vec<(f64, i64)>)> {
     let mut per: BTreeMap<String, (f64, HashSet<String>, Vec<(f64, i64)>)> = BTreeMap::new();
     let (Some(tax), Some(usi)) = (t.col("NCBITaxonomy"), t.col("USI")) else { return BTreeMap::new() };
@@ -57,11 +59,13 @@ fn summarize(t: &Table) -> BTreeMap<String, (f64, i64, Vec<(f64, i64)>)> {
         if BAD_IDS.contains(&id.trim().to_lowercase().as_str()) {
             continue;
         }
-        let cos = score.and_then(|c| json_cell(&r[c]).num()).unwrap_or(0.0);
+        let cos = score.and_then(|c| json_cell(&r[c]).num());
         let pk = peaks.and_then(|c| json_cell(&r[c]).num()).map(|p| p.round() as i64).unwrap_or(-1);
         let e = per.entry(id).or_insert((f64::NEG_INFINITY, HashSet::new(), Vec::new()));
-        e.0 = e.0.max(cos);
-        e.2.push((cos, pk));
+        e.0 = e.0.max(cos.unwrap_or(0.0));
+        if let Some(cos) = cos {
+            e.2.push((cos, pk));
+        }
         if !r[usi].is_null() {
             e.1.insert(json_cell(&r[usi]).py_str());
         }
@@ -717,6 +721,24 @@ mod tests {
 
     fn t(cols: &[&str], rows: Vec<Vec<Value>>) -> Table {
         Table { columns: cols.iter().map(|s| s.to_string()).collect(), rows }
+    }
+
+    #[test]
+    fn matches_without_a_score_are_kept_by_every_slider_setting() {
+        // spectrum matches: each taxon's frontier of (score, peaks)
+        let spectra = t(&["NCBITaxonomy", "USI", "Cosine", "Matching Peaks"], vec![
+            vec![json!("9606|Homo sapiens"), json!("f1:scan:1"), json!(0.9), json!(6)],
+            vec![json!("9606|Homo sapiens"), json!("f2:scan:4"), json!(0.8), json!(9)],
+        ]);
+        let s = summarize(&spectra);
+        assert_eq!(s["9606"], (0.9, 2, vec![(0.9, 6), (0.8, 9)]));
+        // a MassQL query's matches: present, with no frontier for the sliders to cut
+        let massql = t(&["NCBITaxonomy", "USI", "MassQL Match", "Matched Fragments"], vec![
+            vec![json!("10090|Mus musculus"), json!("f3:scan:2"), json!("MS2PROD 184.0733"), json!(1)],
+        ]);
+        let s = summarize(&massql);
+        assert_eq!(s["10090"], (0.0, 1, vec![]));
+        assert!(strictness_range(&IndexMap::from([("q".to_string(), massql)])).is_none(), "no score, no sliders");
     }
 
     #[test]
