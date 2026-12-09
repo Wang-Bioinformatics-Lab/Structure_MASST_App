@@ -1,4 +1,12 @@
-name,query
-Shinorine,COC1=C(NC(CO)C(=O)O)CC(O)(CO)CC1=NCC(=O)O
-Porphyra-334,COC1=C(NC(C(=O)O)C(C)O)CC(O)(CO)CC1=NCC(=O)O
-Palythine,COC1=C(N)CC(O)(CO)CC1=NCC(=O)O
+name,query,type,searchtype,formula,allowed_elements
+Carbamazepine,NC(=O)N1c2ccccc2C=Cc2ccccc21,smiles,exact,,
+Desferrioxamine B,CC(=O)N(O)CCCCCNC(=O)CCC(=O)N(O)CCCCCNC(=O)CCC(=O)N(O)CCCCCN,smiles,exact,,
+Avobenzone,COc1ccc(cc1)C(=O)CC(=O)c1ccc(cc1)C(C)(C)C,smiles,exact,,
+Aflatoxin B1,COC1=C2C3=C(C(=O)CC3)C(=O)OC2=C2C3C=COC3OC2=C1,smiles,exact,,
+PFOS,OS(=O)(=O)C(F)(F)C(F)(F)C(F)(F)C(F)(F)C(F)(F)C(F)(F)C(F)(F)C(F)(F)F,smiles,exact,,
+Ferulic acid,COC1=C(C=CC(=C1)C=CC(=O)O)O,smiles,exact,,
+Genistein and similar isoflavones,O=C1C(=COc2cc(O)cc(O)c12)c1ccc(O)cc1,smiles,tanimoto,,
+Mycosporine-like amino acids,"[#6]1(-[#8])(-[#6]-[#8])-[#6]-[#6](=[#7,#8])-[#6](-[#8]-[#6])=[#6](-[#7])-[#6]-1",smarts,substructure,,
+Acyl homoserine lactones,CCCC(=O)NC1CCOC1=O,smiles,substructure,,C
+Indole-3-propionic acid and isomers,c1ccc2[nH]ccc2c1,smiles,substructure,C11H11NO2,
+Chlorins,Chlorins,class_label,class_label,,

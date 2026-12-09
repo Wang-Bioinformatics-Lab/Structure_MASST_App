@@ -2,12 +2,12 @@
 "use strict";
 
 const { api, runJob, h, msg, md, spinner, jobProgress, jobOutcome, makeTable, tabs } = SMA;
-const { StructureInput, LibraryOptions, RawOptions } = SearchUI;
+const { StructureInput, LibraryOptions, RawOptions, SYNTHESIS_HELP } = SearchUI;
 
 // UI-only state kept per tab (Sankey choices and the like)
 const UI_KEY = "structuremasst_ui";
 const ui = Object.assign(
-  { appendMode: false, sankeyOptions: {}, sankeyCols: {}, defaultSankeyVals: null },
+  { appendMode: false, sankeyCols: {}, defaultSankeyVals: null },
   (() => { try { return JSON.parse(sessionStorage.getItem(UI_KEY) || "{}"); } catch (e) { return {}; } })(),
 );
 function saveUi() { try { sessionStorage.setItem(UI_KEY, JSON.stringify(ui)); } catch (e) { /* ignore */ } }
@@ -68,7 +68,6 @@ async function getSpectra() {
   try {
     const v = await runJob("/api/search/library", fd, jobProgress(box, "Finding spectra..."));
     jobOutcome(box, v);
-    if (v.status === "done") { ui.sankeyOptions = {}; saveUi(); }
     await loadState();
   } catch (e) {
     box.replaceChildren(msg("error", e.message));
@@ -118,9 +117,15 @@ function renderLibrary() {
     key: g.name, label: g.name,
     render: (tab) => {
       if (massqlOf(g) !== null) { renderMassqlQuery(tab, g); return; }
-      tab.append(h("h5", { html: md(`Retrieved **${g.total_spectra}** spectra for molecule (${g.name}).`) }));
+      // spectra of synthesis libraries set aside ("Exclude synthesis libraries" under each molecule's spectra)
+      const aside = g.synthesis_aside || 0;
+      const leftOut = aside ? `, leaving out ${aside} of synthesis libraries` : "";
+      tab.append(h("h5", { html: md(`Retrieved **${g.total_spectra}** spectra for molecule (${g.name})${leftOut}.`) }));
       tab.append(h("div", { class: "small" }, "Below you see the public MS/MS spectra available for your search. The higher the spectral diversity, the less blind-spots you will have in public metabolomics raw data."));
-      if (g.total_spectra === 0) { tab.append(msg("info", "No spectra available for this structure.")); return; }
+      if (g.total_spectra === 0 && !aside) { tab.append(msg("info", "No spectra available for this structure.")); return; }
+      if (g.total_spectra === 0) {
+        tab.append(msg("info", "All spectra found are in synthesis libraries. Untick \"Exclude synthesis libraries\" under a molecule's spectra to search them."));
+      }
       if (g.sankey) {
         const el = h("div", { class: "plot" });
         tab.append(el);
@@ -164,9 +169,16 @@ function renderLibrary() {
             selectable: true, links: { spectrum_link: "Open Spectrum" }, titles: { spectrum_link: "USI Viewer" }, name: `${g.name}_${sp.ik}`,
           });
           const act = (action) => tableAction("/api/library/spectra", { name: g.name, ik: sp.ik, action, rows: t.selected() }, st);
+          // where the molecule has spectra of synthesis libraries: set aside (ticked) or listed and searched
+          const syn = sp.synthesis;
+          const synthesis = syn && h("label", { class: "check synthesis", title: SYNTHESIS_HELP.spectra },
+            h("input", { type: "checkbox", checked: syn.excluded,
+              onchange: (e) => tableAction("/api/library/synthesis", { name: g.name, ik: sp.ik, exclude: e.target.checked }, st) }),
+            `Exclude synthesis libraries (${syn.spectra} ${syn.spectra === 1 ? "spectrum" : "spectra"})`);
           ikTab.append(h("div", { class: "btn-row" },
             h("button", { onclick: () => act("remove") }, "Remove selected spectra"),
-            h("button", { onclick: () => act("keep") }, "Keep only selected spectra")), st);
+            h("button", { onclick: () => act("keep") }, "Keep only selected spectra"),
+            synthesis || null), st);
         },
       })));
     },
@@ -212,7 +224,10 @@ async function searchRaw() {
   try {
     const v = await runJob("/api/search/raw", rawOpts.params(), jobProgress(rawStatus, "Searching raw data…"));
     jobOutcome(rawStatus, v);
-    if (v.status === "done") await loadState();
+    if (v.status === "done") {
+      await loadState();
+      await showRawSankey();
+    }
   } catch (e) {
     rawStatus.replaceChildren(msg("error", e.message));
   } finally {
@@ -236,6 +251,15 @@ const PRESETS = [
   // only for modification (analogue) searches: only they mark matches as Modified
   [["Delta Mass", "Modified", "UBERONBodyPartName", "DOIDCommonName"],
     "Explore if specific modifications differ by body part and disease (especially interesting for drugs)."],
+];
+
+// The results' first tab when several molecules or queries were searched: all
+// their matches together, the molecule or query first.
+const ALL_TAB = "\u0001all";
+const ALL_PRESETS = [
+  [["query_name", "UBERONBodyPartName", "NCBIDivision", "NCBITaxonomy"],
+    "Compare the molecules and queries at a glance: the body parts, divisions and organisms of the samples each of them matched."],
+  ...PRESETS,
 ];
 
 function downstreamButton(label, path, body, opts = {}) {
@@ -266,54 +290,8 @@ function renderResultTab(tab, name, table, multi) {
     return;
   }
 
-  const newCols = table.columns.filter((c) => !REMOVE_COLS.includes(c));
-  const options = [...new Set([...(ui.sankeyOptions[name] || []), ...newCols])];
-  ui.sankeyOptions[name] = options;
-  const defVal = (v) => (options.includes(v) ? v : options[0]);
   if (!ui.defaultSankeyVals) ui.defaultSankeyVals = PRESETS[0][0];
-  ui.sankeyCols[name] = (ui.sankeyCols[name] || ui.defaultSankeyVals).map(defVal);
-  saveUi();
-
-  tab.append(h("h5", {}, "Suggested views"));
-  const presetBox = h("div", { class: "presetbox" });
-  const selects = [];
-  const plotEl = h("div", { class: "plot" });
-  const plotMsg = h("div");
-  const drawSankey = async () => {
-    const cols = ui.sankeyCols[name];
-    plotMsg.replaceChildren();
-    if (new Set(cols).size !== 4) {
-      Plotly.purge(plotEl);
-      plotMsg.append(msg("warning", "Warning: Some selected columns have the same value."));
-      return;
-    }
-    try {
-      plot(plotEl, await api("/api/results/sankey", { body: { name, cols } }), `sankey_${name}_${cols.join("-")}`);
-    } catch (e) { plotMsg.append(msg("error", e.message)); }
-  };
-  // a view only where the table has its columns (Modified: modification searches;
-  // spectra and molecule names: not for a MassQL query's scans)
-  const presets = PRESETS.filter(([vals]) => vals.every((v) => table.columns.includes(v)));
-  for (const [vals, sub] of presets) {
-    presetBox.append(h("div", { class: "preset-row" },
-      h("div", { class: "preset-text" }, h("span", { class: "preset-title" }, vals.join(" → ")), h("span", { class: "preset-sub", html: sub })),
-      h("button", { type: "button", onclick: () => {
-        ui.sankeyCols[name] = vals.map(defVal); saveUi();
-        selects.forEach((s, i) => { s.value = ui.sankeyCols[name][i]; SMA.refreshSelect(s); });
-        drawSankey();
-      } }, "Apply")));
-  }
-  tab.append(presetBox);
-  const selRow = h("div", { class: "row" });
-  for (let i = 0; i < 4; i++) {
-    const s = h("select", { onchange: () => { ui.sankeyCols[name][i] = s.value; saveUi(); drawSankey(); } },
-      options.map((o) => h("option", { value: o, selected: ui.sankeyCols[name][i] === o }, o)));
-    selects.push(s);
-    selRow.append(h("div", { class: "col" }, h("label", { class: "field" }, `Column ${i + 1}`), s));
-  }
-  tab.append(selRow, plotMsg, plotEl);
-  selects.forEach((s) => SMA.searchable(s, "Type to search columns…"));
-  drawSankey();
+  sankeyViews(tab, name, { name }, table, PRESETS, ui.defaultSankeyVals);
 
   const t = makeTable(tab, table, {
     selectable: true, name: `${name}_raw_matches`,
@@ -378,6 +356,91 @@ function renderResultTab(tab, name, table, multi) {
   }));
 }
 
+// The Sankey of the results tab shown being drawn (it waits for the server).
+let resultsSankey = Promise.resolve();
+
+// After a raw data search: that Sankey once drawn, its column choices at the top
+// of the window (or what the results say instead of one).
+async function showRawSankey() {
+  await resultsSankey;
+  const sec = $("results-section");
+  const at = sec.querySelector(".sankey-cols") || sec;
+  requestAnimationFrame(() => at.scrollIntoView({ block: "start" }));
+}
+
+// A results tab's Sankey: the suggested views (`presets` whose columns it offers),
+// a choice of four columns and the plot. It offers the columns in which some row
+// has a value (where every row says "missing value" there is nothing to show).
+// `key` keeps the choice (`defaults` before there is one); `req` says whose
+// matches /api/results/sankey draws.
+function sankeyViews(tab, key, req, table, presets, defaults) {
+  const empty = new Set(SMA.emptyColumns(table));
+  const options = table.columns.filter((c) => !REMOVE_COLS.includes(c) && !empty.has(c));
+  // a choice with each column not offered replaced by the first one offered and not chosen yet
+  const fit = (vals) => {
+    const out = vals.map((v) => (options.includes(v) ? v : null));
+    out.forEach((v, i) => { if (v === null) out[i] = options.find((o) => !out.includes(o)) || options[0]; });
+    return out;
+  };
+  ui.sankeyCols[key] = fit(ui.sankeyCols[key] || defaults);
+  saveUi();
+
+  tab.append(h("h5", {}, "Suggested views"));
+  const presetBox = h("div", { class: "presetbox" });
+  const selects = [];
+  const plotEl = h("div", { class: "plot" });
+  const plotMsg = h("div");
+  const fileName = req.all ? "all" : req.name;
+  const drawSankey = async () => {
+    const cols = ui.sankeyCols[key];
+    plotMsg.replaceChildren();
+    if (new Set(cols).size !== 4) {
+      Plotly.purge(plotEl);
+      plotMsg.append(msg("warning", "Warning: Some selected columns have the same value."));
+      return;
+    }
+    try {
+      plot(plotEl, await api("/api/results/sankey", { body: Object.assign({}, req, { cols }) }), `sankey_${fileName}_${cols.join("-")}`);
+    } catch (e) { plotMsg.append(msg("error", e.message)); }
+  };
+  // a view only where its columns are offered (Modified: modification searches;
+  // spectra and molecule names: not for a MassQL query's scans)
+  for (const [vals, sub] of presets.filter(([vals]) => vals.every((v) => options.includes(v)))) {
+    presetBox.append(h("div", { class: "preset-row" },
+      h("div", { class: "preset-text" }, h("span", { class: "preset-title" }, vals.join(" → ")), h("span", { class: "preset-sub", html: sub })),
+      h("button", { type: "button", onclick: () => {
+        ui.sankeyCols[key] = fit(vals); saveUi();
+        selects.forEach((s, i) => { s.value = ui.sankeyCols[key][i]; SMA.refreshSelect(s); });
+        drawSankey();
+      } }, "Apply")));
+  }
+  tab.append(presetBox);
+  const selRow = h("div", { class: "row sankey-cols" });
+  for (let i = 0; i < 4; i++) {
+    const s = h("select", { onchange: () => { ui.sankeyCols[key][i] = s.value; saveUi(); drawSankey(); } },
+      options.map((o) => h("option", { value: o, selected: ui.sankeyCols[key][i] === o }, o)));
+    selects.push(s);
+    selRow.append(h("div", { class: "col" }, h("label", { class: "field" }, `Column ${i + 1}`), s));
+  }
+  tab.append(selRow, plotMsg, plotEl);
+  selects.forEach((s) => SMA.searchable(s, "Type to search columns…"));
+  resultsSankey = drawSankey();
+}
+
+// The first tab when several molecules or queries were searched: their matches
+// together, a row per sample and molecule or query (`query_name`).
+function renderAllTab(tab, table, k) {
+  const [what, one] = { all: ["queries", "query"], some: ["molecules and queries", "molecule or query"] }[state.massql] || ["molecules", "molecule"];
+  tab.append(h("p", { html: md(`**${nRows(table)}** matching samples with ReDU metadata of all ${k} ${what} together. ` +
+    `A sample that several of them matched has a row for each; the column query_name gives the ${one} of a row.`) }));
+  sankeyViews(tab, ALL_TAB, { all: true }, table, ALL_PRESETS, ALL_PRESETS[0][0]);
+  makeTable(tab, table, {
+    name: "all_raw_matches",
+    links: { best_spectral_match: "View MS/MS match", modification_site: "View Modification Site", "Check LC peak": "View LC peak" },
+    hideEmpty: ["missing value"],
+  });
+}
+
 // Outcome of "Remove molecules without raw data matches"; outlives re-renders.
 const pruneStatus = h("div");
 
@@ -413,7 +476,12 @@ function renderResults() {
       h("span", { class: "small muted" }, "from the library entries and from the results below")));
   }
   body.append(pruneStatus);
-  tabs(body, "results", results.map((r) => ({ key: r.name, label: r.name, render: (tab) => renderResultTab(tab, r.name, r.table, results.length > 1) })));
+  const items = results.map((r) => ({ key: r.name, label: r.name, render: (tab) => renderResultTab(tab, r.name, r.table, results.length > 1) }));
+  const withRows = results.filter((r) => nRows(r.table) > 0).length;
+  if (state.all_results && withRows > 1) {
+    items.unshift({ key: ALL_TAB, label: "Consensus", render: (tab) => renderAllTab(tab, state.all_results, withRows) });
+  }
+  tabs(body, "results", items);
 
   if (results.length > 1 && results.some((r) => nRows(r.table) > 1)) {
     body.append(h("h5", {}, "Downstream tooling for all molecules"));
@@ -431,12 +499,23 @@ function renderResults() {
 // ---------------------------------------------------------------------------
 // boot
 // ---------------------------------------------------------------------------
+// The page from the server's state. Its sections are built anew, so the page
+// keeps its height until they are (the results' Sankey waits for the server):
+// what is on screen stays there, instead of the window jumping to whatever was
+// left at its place while they were empty.
 async function loadState() {
   state = await api("/api/state");
-  renderAppendToggle();
-  renderLibrary();
-  renderRawPanel();
-  renderResults();
+  const main = $("main");
+  main.style.minHeight = `${main.offsetHeight}px`;
+  resultsSankey = Promise.resolve();
+  try {
+    renderAppendToggle();
+    renderLibrary();
+    renderRawPanel();
+    renderResults();
+  } finally {
+    resultsSankey.then(() => requestAnimationFrame(() => { main.style.minHeight = ""; }));
+  }
 }
 
 (async function init() {

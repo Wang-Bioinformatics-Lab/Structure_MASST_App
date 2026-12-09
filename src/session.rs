@@ -24,6 +24,11 @@ use crate::table::Table;
 pub struct Group {
     pub overview: Table,
     pub spectra: IndexMap<String, Table>,
+    /// Spectra of synthesis libraries set aside, per 2D InChIKey: neither shown
+    /// with `spectra` nor searched ("Exclude synthesis libraries", ticked for the
+    /// molecule; `workflows::synthesis_action`)
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub synthesis: IndexMap<String, Table>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -32,7 +37,8 @@ pub struct SessionData {
     pub query_table: Option<Table>,
     /// query name -> library entries (the former `grouped_results` + `molecule_overview`)
     pub groups: IndexMap<String, Group>,
-    /// query name -> ReDU-annotated raw data matches (the former `raw_results[name]["redu"]`)
+    /// query name -> ReDU-annotated raw data matches (the former `raw_results[name]["redu"]`);
+    /// changed through `raw_results_mut`, which keeps `all_results` in step
     pub raw_results: Option<IndexMap<String, Table>>,
     /// Mode used for the last raw data search ("FASSTrecords" | "FASST")
     pub raw_mode: Option<String>,
@@ -45,6 +51,26 @@ pub struct SessionData {
     /// "structuremasst" when LifeMASST input was set up from the results page
     #[serde(default)]
     pub lifemasst_prepared_source: Option<String>,
+    /// the raw data matches of every result set in one table, made when first
+    /// asked for (`all_results`) and not saved
+    #[serde(skip)]
+    pub(crate) all_results: std::sync::OnceLock<Table>,
+}
+
+impl SessionData {
+    /// The raw data matches of every result set in one table, for the results'
+    /// first tab when there are several: a row per sample and result set, which
+    /// `query_name` names (first). Made once, after each change of the results.
+    pub fn all_results(&self) -> Option<&Table> {
+        let r = self.raw_results.as_ref().filter(|r| r.len() > 1)?;
+        Some(self.all_results.get_or_init(|| crate::workflows::all_results(r)))
+    }
+
+    /// The raw data matches, to change (the table of all of them is made again).
+    pub fn raw_results_mut(&mut self) -> &mut Option<IndexMap<String, Table>> {
+        self.all_results = std::sync::OnceLock::new();
+        &mut self.raw_results
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

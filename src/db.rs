@@ -90,6 +90,19 @@ pub fn open_connection(path: &Path, temp: Option<&Path>) -> Result<Connection> {
     Connection::open_with_flags(path, config).with_context(|| format!("cannot open the FASSTrecords database {}", path.display()))
 }
 
+/// An in-memory database with the server's limits, for work on files the server
+/// itself wrote (the parts of FASST2's MassQL exports): unlike the release's
+/// connections it reads files. `temp` is where it may spill.
+pub fn scratch_connection(temp: &Path) -> Result<Connection> {
+    let config = Config::default()
+        .threads(threads() as i64)?
+        .max_memory(&memory_limit())?
+        .enable_autoload_extension(false)?
+        .with("autoinstall_known_extensions", "false")?
+        .with("temp_directory", temp.to_string_lossy())?;
+    Connection::open_in_memory_with_flags(config).context("cannot open a scratch database")
+}
+
 impl Db {
     /// Open the database. The app does not run without it: every search reads it.
     pub fn open(path: &Path, temp: &Path) -> Result<Arc<Db>> {

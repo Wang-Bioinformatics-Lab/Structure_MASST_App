@@ -92,6 +92,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/jobs/{id}", get(job))
         .route("/api/library/molecules", post(library_molecules))
         .route("/api/library/spectra", post(library_spectra))
+        .route("/api/library/synthesis", post(library_synthesis))
         .route("/api/search/raw", post(search_raw))
         .route("/api/results/rows", post(result_rows))
         .route("/api/results/remove-unmatched", post(remove_unmatched))
@@ -154,10 +155,16 @@ async fn state(Sess(sid, s): Sess) -> ApiResult<Json<Value>> {
                 "name": name,
                 "overview": g.overview,
                 "spectra": g.spectra.iter().take(paging::IK_TABS)
-                    .map(|(ik, t)| json!({"ik": ik, "table": paging::state_table(t, paging::TableRef::spectra(name, ik))}))
+                    .map(|(ik, t)| json!({
+                        "ik": ik,
+                        "table": paging::state_table(t, paging::TableRef::spectra(name, ik)),
+                        // "Exclude synthesis libraries" of the molecule, where it has such spectra
+                        "synthesis": workflows::synthesis_state(g, ik).map(|(excluded, n)| json!({"excluded": excluded, "spectra": n})),
+                    }))
                     .collect::<Vec<_>>(),
                 "ik_total": g.spectra.len(),
                 "total_spectra": all.len(),
+                "synthesis_aside": g.synthesis.values().map(Table::len).sum::<usize>(),
                 "sankey": if all.is_empty() { None } else { plots::library_sankey(&all) },
             })
         })
@@ -165,6 +172,8 @@ async fn state(Sess(sid, s): Sess) -> ApiResult<Json<Value>> {
     let raw = s.data.raw_results.as_ref().map(|r| {
         r.iter().map(|(name, t)| json!({"name": name, "table": paging::state_table(t, paging::TableRef::raw(name))})).collect::<Vec<_>>()
     });
+    // the results' first tab when there are several (made once: seconds for hundreds of thousands of rows)
+    let all = tokio::task::block_in_place(|| s.data.all_results().map(|t| paging::state_table(t, paging::TableRef::all())));
     Ok(Json(json!({
         "sid": sid,
         "query_table": s.data.query_table,
@@ -173,6 +182,7 @@ async fn state(Sess(sid, s): Sess) -> ApiResult<Json<Value>> {
         "massql": workflows::massql_groups(&s.data.groups),
         "raw_mode": s.data.raw_mode,
         "raw_results": raw,
+        "all_results": all,
         "unmatched_molecules": workflows::unmatched(&s.data).molecules(&s.data),
     })))
 }
@@ -363,6 +373,21 @@ async fn remove_unmatched(Sess(_, s): Sess) -> ApiResult<Json<Value>> {
     Ok(Json(json!({"removed": removed})))
 }
 
+#[derive(Deserialize)]
+struct SynthesisReq {
+    name: String,
+    ik: String,
+    exclude: bool,
+}
+
+/// "Exclude synthesis libraries" of one molecule's spectra, ticked or unticked.
+async fn library_synthesis(Sess(_, s): Sess, Json(req): Json<SynthesisReq>) -> ApiResult<Json<Value>> {
+    let mut s = s.lock().await;
+    workflows::synthesis_action(&mut s.data.groups, &req.name, &req.ik, req.exclude)?;
+    s.save()?;
+    Ok(Json(json!({"ok": true})))
+}
+
 async fn library_spectra(Sess(_, s): Sess, Json(req): Json<RowsReq>) -> ApiResult<Json<Value>> {
     let ik = req.ik.clone().ok_or_else(|| ApiError::bad("missing ik"))?;
     let mut s = s.lock().await;
@@ -390,7 +415,7 @@ async fn search_raw(State(app): State<Arc<AppState>>, Sess(sid, s): Sess, Json(p
 
 async fn result_rows(Sess(_, s): Sess, Json(req): Json<RowsReq>) -> ApiResult<Json<Value>> {
     let mut s = s.lock().await;
-    let results = s.data.raw_results.as_mut().ok_or_else(|| ApiError::bad("no results"))?;
+    let results = s.data.raw_results_mut().as_mut().ok_or_else(|| ApiError::bad("no results"))?;
     let by_value = req.column.as_deref().filter(|c| *c != "None" && !req.values.is_empty()).map(|c| (c, req.values.as_slice()));
     workflows::result_action(results, &req.name, req.action, &req.rows, by_value, req.apply_all)?;
     s.save()?;
@@ -411,7 +436,11 @@ async fn result_values(Sess(_, s): Sess, Query(q): Query<ValuesQ>) -> ApiResult<
 
 #[derive(Deserialize)]
 struct SankeyReq {
+    #[serde(default)]
     name: String,
+    /// of every result set's matches (`all_results`) instead of `name`'s
+    #[serde(default)]
+    all: bool,
     cols: Vec<String>,
 }
 
@@ -420,14 +449,19 @@ async fn result_sankey(Sess(_, s): Sess, Json(req): Json<SankeyReq>) -> ApiResul
         return Err(ApiError::bad("need four columns"));
     }
     let s = s.lock().await;
-    let t = s.data.raw_results.as_ref().and_then(|r| r.get(&req.name)).ok_or_else(|| ApiError::bad("no results"))?;
-    Ok(Json(plots::raw_data_sankey(t, &req.cols)))
+    let t = if req.all {
+        tokio::task::block_in_place(|| s.data.all_results())
+    } else {
+        s.data.raw_results.as_ref().and_then(|r| r.get(&req.name))
+    };
+    let t = t.ok_or_else(|| ApiError::bad("no results"))?;
+    Ok(Json(tokio::task::block_in_place(|| plots::raw_data_sankey(t, &req.cols))))
 }
 
 /// One page of a table /api/state sent without its rows, sorted and filtered.
 async fn table_rows(Sess(_, s): Sess, Json(req): Json<paging::PageReq>) -> ApiResult<Json<Value>> {
     let s = s.lock().await;
-    let t = req.at.find(&s.data).ok_or_else(|| ApiError::bad("This table is no longer in the session."))?;
+    let t = tokio::task::block_in_place(|| req.at.find(&s.data)).ok_or_else(|| ApiError::bad("This table is no longer in the session."))?;
     Ok(Json(paging::page(t, &req)?))
 }
 

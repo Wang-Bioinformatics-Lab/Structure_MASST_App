@@ -75,7 +75,7 @@ function searchControls(container, prefix) {
   const input = new StructureInput(container, prefix, { mgf: false });
   const advBody = h("div", { class: "body" });
   container.append(h("details", { class: "expander" }, h("summary", {}, "Advanced search options"), advBody));
-  const lib = new LibraryOptions(advBody, prefix, input, { label: "Library search type" });
+  const lib = new LibraryOptions(advBody, prefix, input, { label: "Library search type", synthesisBox: true });
   const raw = new RawOptions(advBody, prefix, {});
   // a USI's spectrum and a MassQL query have no library spectrum ids: FASST only
   input.onChange((t) => raw.setForceFasst(t === "usi" || t === "massql", t === "massql" ? "all" : null));

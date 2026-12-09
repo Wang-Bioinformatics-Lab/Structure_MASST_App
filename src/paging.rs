@@ -32,7 +32,8 @@ pub const MAX_PAGE_ROWS: usize = 1000;
 pub const IK_TABS: usize = 100;
 
 /// Where a table is in a session: a query's raw data matches (`raw`, by its
-/// result name) or the library spectra of one InChIKey of it (`spectra`).
+/// result name), those of every result set in one table (`all`), or the library
+/// spectra of one InChIKey of a query (`spectra`).
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct TableRef {
     pub kind: String,
@@ -44,6 +45,10 @@ pub struct TableRef {
 impl TableRef {
     pub fn raw(name: &str) -> Self {
         TableRef { kind: "raw".into(), name: name.into(), ik: None }
+    }
+
+    pub fn all() -> Self {
+        TableRef { kind: "all".into(), name: String::new(), ik: None }
     }
 
     pub fn spectra(name: &str, ik: &str) -> Self {
@@ -60,6 +65,7 @@ impl TableRef {
     pub fn find<'a>(&self, data: &'a SessionData) -> Option<&'a Table> {
         match self.kind.as_str() {
             "raw" => data.raw_results.as_ref()?.get(&self.name),
+            "all" => data.all_results(),
             "spectra" => data.groups.get(&self.name)?.spectra.get(self.ik.as_deref()?),
             _ => None,
         }

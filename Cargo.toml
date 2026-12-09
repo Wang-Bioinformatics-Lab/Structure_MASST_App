@@ -26,8 +26,9 @@ parquet = { version = "60", default-features = false, features = ["zstd"] }
 percent-encoding = "2"
 rand = "0.8"
 # the FASSTrecords database (DuckDB). Pinned to the DuckDB release that wrote it
-# (1.4 LTS); the crate's newer lines bundle DuckDB 1.5 and 2.0.
-duckdb = { version = "=1.4.5", features = ["bundled"] }
+# (1.4 LTS); the crate's newer lines bundle DuckDB 1.5 and 2.0. Its Parquet
+# reader combines FASST2's MassQL exports (src/fasst.rs).
+duckdb = { version = "=1.4.5", features = ["bundled", "parquet"] }
 sha1_smol = "1"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

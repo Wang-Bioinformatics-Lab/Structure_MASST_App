@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use crate::db::Db;
 use crate::links;
-use crate::redu::Redu;
+use crate::redu::{Redu, Samples};
 use crate::table::{format_float, value_as_i64, value_to_string, Table};
 
 /// Thresholds of a FASSTrecords search.
@@ -158,12 +158,12 @@ fn similar_spectra(similar: Option<i64>, unique_in_file: i64) -> Value {
 }
 
 /// FASSTrecords matches of a query's (dereplicated) library spectra with their
-/// ReDU metadata: one row per sample (raw data file with ReDU metadata), its best
-/// match. FASST indexed some acquisitions twice (e.g. `peak/x.mzML` and
-/// `raw/x.mzML`); both copies link to the sample's ReDU row, and the sample is
-/// listed once, with the best match of its copies. An empty table when nothing
-/// matched.
-pub async fn search(db: &Arc<Db>, redu: &Redu, lib: &Table, t: Thresholds) -> Result<Table> {
+/// ReDU metadata: one row per sample (raw data file with ReDU metadata) that
+/// `samples` takes, its best match. FASST indexed some acquisitions twice (e.g.
+/// `peak/x.mzML` and `raw/x.mzML`); both copies link to the sample's ReDU row, and
+/// the sample is listed once, with the best match of its copies. An empty table
+/// when nothing matched.
+pub async fn search(db: &Arc<Db>, redu: &Redu, lib: &Table, t: Thresholds, samples: Samples) -> Result<Table> {
     // the library spectra, and the library row standing for each
     let Some(sid_col) = lib.col("spectrum_id_int") else {
         return Ok(Table::default());
@@ -189,7 +189,7 @@ pub async fn search(db: &Arc<Db>, redu: &Redu, lib: &Table, t: Thresholds) -> Re
         return Ok(Table::default());
     }
 
-    let (samples, unique_in_sample) = best_per_sample(&hits, redu);
+    let (samples, unique_in_sample) = best_per_sample(&hits, redu, samples);
 
     let get = |r: usize, c: &str| lib.cell(r, c).cloned().unwrap_or(Value::Null);
     let mut columns: Vec<String> = redu.columns.iter().map(|c| if c == "USI" { "mri".to_string() } else { c.clone() }).collect();
@@ -243,16 +243,17 @@ pub async fn search(db: &Arc<Db>, redu: &Redu, lib: &Table, t: Thresholds) -> Re
     Ok(out)
 }
 
-/// The best match of each sample, with the sample's ReDU row (of the copy with
-/// that match), in the order of the matched files; and how many of the query's
-/// spectra matched each sample (in any of its copies), by its first row.
-/// Files without ReDU metadata are left out.
-fn best_per_sample(hits: &[Hit], redu: &Redu) -> (Vec<(u32, Hit)>, HashMap<u32, i64>) {
+/// The best match of each sample `samples` takes, with the sample's ReDU row (of
+/// the copy with that match), in the order of the matched files; and how many of
+/// the query's spectra matched each sample (in any of its copies), by its first
+/// row. Files without ReDU metadata are left out.
+fn best_per_sample(hits: &[Hit], redu: &Redu, samples: Samples) -> (Vec<(u32, Hit)>, HashMap<u32, i64>) {
     let mut best: HashMap<u32, (u32, Hit)> = HashMap::new();
     let mut pairs: HashSet<(u32, i64)> = HashSet::new();
     let mut row_of: HashMap<i64, Option<u32>> = HashMap::new();
+    let takes = redu.sample_test(samples);
     for h in hits {
-        let Some(row) = *row_of.entry(h.mri).or_insert_with(|| redu.rows_with_id(h.mri).next()) else { continue };
+        let Some(row) = *row_of.entry(h.mri).or_insert_with(|| redu.rows_with_id(h.mri).next().filter(|&r| takes(r))) else { continue };
         let sample = redu.sample_of(row);
         pairs.insert((sample, h.spectrum));
         match best.get_mut(&sample) {
@@ -319,13 +320,19 @@ mod tests {
         let redu = crate::redu::tests::redu_from(crate::redu::tests::SAMPLE);
         let h = |cosine, spectrum, mri, scan| Hit { cosine, peaks: 6, spectrum, mri, scan };
         let hits = [h(0.8, 1, 7, 10), h(0.9, 2, 8, 20), h(0.95, 1, 3, 5), h(0.99, 1, 99, 1), h(0.7, 1, 8, 21)];
-        let (samples, unique) = best_per_sample(&hits, &redu);
+        let (samples, unique) = best_per_sample(&hits, &redu, Samples::All);
         assert_eq!(samples.len(), 2, "x once, y once, the file without ReDU left out");
         assert_eq!((samples[0].0, samples[0].1.mri), (1, 3), "in the order of the files");
         assert_eq!((samples[1].0, samples[1].1.mri, samples[1].1.scan), (2, 8, 20), "x: the best match, in the copy that has it");
         assert_eq!(unique[&0], 2, "spectra 1 and 2 matched x, in either copy");
         assert_eq!(unique[&1], 1);
         assert_eq!(redu.indexed_file(samples[1].0), "mzspec:MSV1:ccms_peak/a/x.mzML");
+
+        // for the GeoMASST map: y, without coordinates, is left out
+        let (mappable, unique) = best_per_sample(&hits, &redu, Samples::Mappable);
+        assert_eq!(mappable.iter().map(|(r, h)| (*r, h.mri, h.scan)).collect::<Vec<_>>(), vec![(2, 8, 20)]);
+        assert_eq!(unique.len(), 1);
+        assert_eq!(unique[&0], 2);
     }
 
     #[test]

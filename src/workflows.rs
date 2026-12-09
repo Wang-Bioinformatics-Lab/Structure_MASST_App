@@ -16,6 +16,7 @@ use crate::fasst;
 use crate::jobs::JobCtx;
 use crate::links;
 use crate::records;
+use crate::redu::Samples;
 use crate::session::{Group, MgfSpectrum, SessionRef};
 use crate::table::{value_as_f64, value_as_i64, value_to_string, Table};
 use crate::validate;
@@ -50,6 +51,11 @@ pub struct SearchInput {
     pub allowed_elements: String,
     #[serde(default = "default_tanimoto")]
     pub tanimoto: String,
+    /// leave out the spectra of synthesis libraries (`library::synthesis_library`;
+    /// left out of the stored form when not set, so searches stored before it
+    /// keep their keys)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclude_synthesis: bool,
     #[serde(default)]
     pub append: bool,
 }
@@ -101,6 +107,16 @@ fn parse_tanimoto(s: &str) -> Result<f64> {
         bail!("Tanimoto threshold must be a number between 0 and 1.");
     }
     Ok(t)
+}
+
+/// The threshold of similarity searches: the page's "Tanimoto threshold", which
+/// must be valid when the page searches by similarity. A batch file's rows that
+/// do (searchtype `tanimoto`) take it too, and 0.8 when it is not valid.
+fn tanimoto_threshold(input: &SearchInput) -> Result<f64> {
+    match parse_tanimoto(&input.tanimoto) {
+        Err(e) if input.searchtype == "tanimoto" => Err(e),
+        t => Ok(t.unwrap_or(0.8)),
+    }
 }
 
 #[derive(Deserialize)]
@@ -494,12 +510,16 @@ fn sha1_12(s: &str) -> String {
 }
 
 /// Library entries for every row of a query table (grouped by name, then InChIKey).
+/// The library spectra of each query, by molecule (InChIKey first block); with
+/// `exclude_synthesis`, without those of synthesis libraries, and how many of
+/// them that left out.
 pub async fn library_groups(
     app: &AppState,
     ctx: &JobCtx,
     query_table: &Table,
     tanimoto: Option<f64>,
     mgf: &IndexMap<String, MgfSpectrum>,
+    exclude_synthesis: bool,
 ) -> Result<IndexMap<String, Group>> {
     let mut groups: IndexMap<String, Group> = IndexMap::new();
     let mut overviews: IndexMap<String, Vec<Table>> = IndexMap::new();
@@ -594,17 +614,31 @@ pub async fn library_groups(
         if lib.is_empty() {
             continue;
         }
+        // "Exclude synthesis libraries": their spectra are set aside per molecule
+        // (`Group::synthesis`), from where the page can put them back
+        let (lib, aside) = if exclude_synthesis {
+            crate::library::split_synthesis(lib)
+        } else {
+            let none = Table::new(lib.columns.clone());
+            (lib, none)
+        };
+        if lib.is_empty() {
+            ctx.warn(format!(
+                "**{name}** has library spectra only in synthesis libraries ({}), which \"Exclude synthesis libraries\" leaves out.",
+                spectra(aside.len())
+            ));
+        }
         let g = groups.entry(name.clone()).or_default();
         let mut ov = Table::new(vec!["Compound_Name".into(), "inchikey_first_block".into(), "Smiles".into()]);
-        for ik in lib.unique("inchikey_first_block") {
-            let ik = value_to_string(&ik);
+        // molecules with spectra to search first, then those with set-aside ones only
+        let mut seen = HashSet::new();
+        let iks = lib.unique("inchikey_first_block").into_iter().chain(aside.unique("inchikey_first_block"));
+        for ik in iks.map(|v| value_to_string(&v)).filter(|ik| seen.insert(ik.clone())) {
             let sub = with_spectrum_links(&lib.filter_eq("inchikey_first_block", &ik));
-            let merged = match g.spectra.get(&ik) {
-                Some(prev) => concat_dedup(prev, &sub),
-                None => sub.clone(),
-            };
-            g.spectra.insert(ik.clone(), merged);
-            ov.rows.push(vec![json!(first_non_null_string(&sub, "Compound_Name")), json!(ik), json!(first_non_null_string(&sub, "Smiles"))]);
+            let sub_aside = with_spectrum_links(&aside.filter_eq("inchikey_first_block", &ik));
+            let named = if sub.is_empty() { &sub_aside } else { &sub };
+            ov.rows.push(vec![json!(first_non_null_string(named, "Compound_Name")), json!(ik), json!(first_non_null_string(named, "Smiles"))]);
+            add_spectra(g, &ik, sub, sub_aside);
         }
         overviews.entry(name).or_default().push(ov);
     }
@@ -615,6 +649,71 @@ pub async fn library_groups(
     }
     groups.retain(|_, g| !g.spectra.is_empty());
     Ok(groups)
+}
+
+/// Adds library spectra of a molecule to a query's entries: `spectra` to search
+/// and `aside`, spectra of synthesis libraries to set aside. Where the query
+/// already holds the molecule, its choice stands: synthesis spectra join the
+/// set-aside ones, or the spectra searched where the page put those back.
+fn add_spectra(g: &mut Group, ik: &str, spectra: Table, aside: Table) {
+    let (spectra, aside) = if g.synthesis.contains_key(ik) {
+        let (other, synthesis) = crate::library::split_synthesis(spectra);
+        (other, concat_dedup(&aside, &synthesis))
+    } else if g.spectra.get(ik).is_some_and(|t| crate::library::synthesis_spectra(t) > 0) {
+        (concat_dedup(&spectra, &aside), Table::default())
+    } else {
+        (spectra, aside)
+    };
+    let merged = match g.spectra.get(ik) {
+        Some(prev) => concat_dedup(prev, &spectra),
+        None => spectra,
+    };
+    g.spectra.insert(ik.to_string(), merged);
+    if !aside.is_empty() {
+        let merged = match g.synthesis.get(ik) {
+            Some(prev) => concat_dedup(prev, &aside),
+            None => aside,
+        };
+        g.synthesis.insert(ik.to_string(), merged);
+    }
+}
+
+/// "Exclude synthesis libraries" of a molecule's spectra: whether its synthesis
+/// library spectra are set aside (ticked), and how many there are; `None` when
+/// it has none.
+pub fn synthesis_state(g: &Group, ik: &str) -> Option<(bool, usize)> {
+    if let Some(t) = g.synthesis.get(ik).filter(|t| !t.is_empty()) {
+        return Some((true, t.len()));
+    }
+    let n = g.spectra.get(ik).map_or(0, crate::library::synthesis_spectra);
+    (n > 0).then_some((false, n))
+}
+
+/// Ticking or unticking "Exclude synthesis libraries" of a molecule's spectra:
+/// sets its synthesis library spectra aside, where they are neither shown nor
+/// searched, or puts them back with its other spectra.
+pub fn synthesis_action(groups: &mut IndexMap<String, Group>, name: &str, ik: &str, exclude: bool) -> Result<()> {
+    let g = groups.get_mut(name).ok_or_else(|| anyhow!("unknown query {name}"))?;
+    let t = g.spectra.get_mut(ik).ok_or_else(|| anyhow!("unknown InChIKey {ik}"))?;
+    if exclude {
+        let (other, synthesis) = crate::library::split_synthesis(std::mem::take(t));
+        *t = other;
+        if !synthesis.is_empty() {
+            let merged = match g.synthesis.get(ik) {
+                Some(prev) => concat_dedup(prev, &synthesis),
+                None => synthesis,
+            };
+            g.synthesis.insert(ik.to_string(), merged);
+        }
+    } else if let Some(aside) = g.synthesis.shift_remove(ik) {
+        *t = concat_dedup(t, &aside);
+    }
+    Ok(())
+}
+
+/// "1 spectrum", "1,234 spectra".
+fn spectra(n: usize) -> String {
+    format!("{} {}", crate::pyfmt::thousands(n as i64), if n == 1 { "spectrum" } else { "spectra" })
 }
 
 /// Molecular_Formula column (after Compound_Name), as the overview table shows it.
@@ -635,16 +734,16 @@ pub async fn library_search(
     upload: Option<Upload>,
 ) -> Result<Value> {
     ctx.progress("Preparing structures…");
-    let tanimoto = if input.searchtype == "tanimoto" { Some(parse_tanimoto(&input.tanimoto)?) } else { None };
+    let tanimoto = Some(tanimoto_threshold(&input)?);
     let (mut query_table, mgf) = build_query_table(&app, &input, upload, Flavor::Main).await?;
     if input.append {
         separate_massql_names(&mut query_table, &session.lock().await.data.groups);
     }
-    let new_groups = library_groups(&app, &ctx, &query_table, tanimoto, &mgf).await?;
+    let new_groups = library_groups(&app, &ctx, &query_table, tanimoto, &mgf, input.exclude_synthesis).await?;
 
     let mut s = session.lock().await;
     let append = input.append && !s.data.groups.is_empty();
-    s.data.raw_results = None;
+    *s.data.raw_results_mut() = None;
     s.data.raw_mode = None;
     s.data.mgf_store.extend(mgf);
     for r in 0..query_table.len() {
@@ -677,12 +776,10 @@ pub async fn library_search(
                 s.data.groups.insert(name, g);
             }
             Some(existing) => {
+                let mut aside = g.synthesis;
                 for (ik, t) in g.spectra {
-                    let merged = match existing.spectra.get(&ik) {
-                        Some(prev) => concat_dedup(prev, &t),
-                        None => t,
-                    };
-                    existing.spectra.insert(ik, merged);
+                    let a = aside.shift_remove(&ik).unwrap_or_default();
+                    add_spectra(existing, &ik, t, a);
                 }
                 let mut ov = Table::concat(&[&existing.overview, &g.overview]);
                 let mut seen = HashSet::new();
@@ -722,7 +819,7 @@ fn remove_queries(data: &mut crate::session::SessionData, names: &HashSet<String
         return;
     }
     data.groups.retain(|n, _| !names.contains(n));
-    if let Some(r) = data.raw_results.as_mut() {
+    if let Some(r) = data.raw_results_mut().as_mut() {
         r.retain(|n, _| !names.contains(n));
     }
     data.query_by_name.retain(|n, _| !names.contains(n));
@@ -790,6 +887,7 @@ pub fn remove_unmatched(data: &mut crate::session::SessionData) -> usize {
             let overview = g.overview.drop_rows(rows);
             let keep: HashSet<String> = overview.unique("inchikey_first_block").iter().map(value_to_string).collect();
             g.spectra.retain(|ik, _| keep.contains(ik));
+            g.synthesis.retain(|ik, _| keep.contains(ik));
             g.overview = overview;
         }
     }
@@ -815,6 +913,7 @@ pub fn molecule_action(data: &mut crate::session::SessionData, name: &str, actio
             let keep: HashSet<String> = overview.unique("inchikey_first_block").iter().map(value_to_string).collect();
             let g = data.groups.get_mut(name).unwrap();
             g.spectra.retain(|ik, _| keep.contains(ik));
+            g.synthesis.retain(|ik, _| keep.contains(ik));
             g.overview = overview;
         }
         RowAction::Split => {
@@ -830,11 +929,10 @@ pub fn molecule_action(data: &mut crate::session::SessionData, name: &str, actio
                 let new_name = format!("{}_{}", cname, idx + 1);
                 let ik = to_split.col("inchikey_first_block").map(|c| value_to_string(&row[c])).unwrap_or_default();
                 let smiles = to_split.col("Smiles").map(|c| value_to_string(&row[c])).unwrap_or_default();
-                let mut spectra = IndexMap::new();
-                if let Some(t) = group.spectra.get(&ik) {
-                    spectra.insert(ik.clone(), t.clone());
-                }
-                groups.insert(new_name.clone(), Group { overview: Table { columns: to_split.columns.clone(), rows: vec![row.clone()] }, spectra });
+                let of_molecule = |m: &IndexMap<String, Table>| m.get(&ik).map(|t| IndexMap::from([(ik.clone(), t.clone())])).unwrap_or_default();
+                let (spectra, synthesis) = (of_molecule(&group.spectra), of_molecule(&group.synthesis));
+                let overview = Table { columns: to_split.columns.clone(), rows: vec![row.clone()] };
+                groups.insert(new_name.clone(), Group { overview, spectra, synthesis });
                 // each split molecule is its own query now (downstream pages look results up by name)
                 new_rows.push(qrow(&smiles, &new_name, "smiles", "exact", "any", "any", &smiles));
                 data.query_by_name.insert(new_name, smiles);
@@ -857,12 +955,17 @@ pub fn spectra_action(groups: &mut IndexMap<String, Group>, name: &str, ik: &str
     if rows.is_empty() {
         bail!("No rows selected!");
     }
-    let t = groups.get_mut(name).and_then(|g| g.spectra.get_mut(ik)).ok_or_else(|| anyhow!("unknown InChIKey {ik}"))?;
+    let g = groups.get_mut(name).ok_or_else(|| anyhow!("unknown query {name}"))?;
+    let t = g.spectra.get_mut(ik).ok_or_else(|| anyhow!("unknown InChIKey {ik}"))?;
     *t = match action {
         RowAction::Remove => t.drop_rows(&rows),
         RowAction::Keep => t.take_rows(&rows),
         RowAction::Split => bail!("invalid action"),
     };
+    // keeping only the spectra selected leaves none set aside to put back
+    if matches!(action, RowAction::Keep) {
+        g.synthesis.shift_remove(ik);
+    }
     Ok(())
 }
 
@@ -1092,6 +1195,19 @@ pub fn arrange_results(t: &Table) -> Table {
 
 /// Port of `filter_analogues_to_parent_datasets`: keep an analogue only where the
 /// unmodified compound was found in the same dataset.
+/// The rows of a results table whose samples `samples` takes (`Samples`; by the
+/// ReDU columns of the rows).
+pub fn keep_samples(mut t: Table, samples: Samples) -> Table {
+    if samples == Samples::All || t.is_empty() {
+        return t;
+    }
+    match (t.col("LatitudeandLongitude"), t.col("ENVOEnvironmentMaterial")) {
+        (Some(ll), Some(env)) => t.rows.retain(|r| crate::geomasst::mappable_cells(&r[ll], &r[env])),
+        _ => t.rows.clear(),
+    }
+    t
+}
+
 pub fn filter_analogues_to_parent_datasets(t: &Table) -> Table {
     let delta_col = "Unit Delta Mass";
     if t.is_empty() || !t.has(delta_col) {
@@ -1466,6 +1582,18 @@ fn massql_results(mut t: Table, name: &str) -> Table {
     arrange_results(&t)
 }
 
+/// The raw data matches of every result set in one table: `query_name` (the
+/// result set's name) first, then every column any of them has, in the order
+/// they first appear. A sample several molecules or queries matched has a row
+/// for each.
+pub fn all_results(results: &IndexMap<String, Table>) -> Table {
+    let tables: Vec<&Table> = results.values().collect();
+    let mut t = Table::concat(&tables);
+    let names: Vec<Value> = results.iter().flat_map(|(name, r)| std::iter::repeat_n(json!(name), r.len())).collect();
+    t.set_column("query_name", names);
+    t.reorder_first(&["query_name"])
+}
+
 /// "1", "1 and 3", "1, 2 and 3".
 fn and_list(ks: &[usize]) -> String {
     let ks: Vec<String> = ks.iter().map(usize::to_string).collect();
@@ -1484,15 +1612,18 @@ fn fasst2_warning_shown(w: &str) -> bool {
 /// What the user should know about a MassQL run: that FASST2 stopped one of its
 /// runs early, or that its scans are in files without ReDU metadata.
 fn massql_notes(name: &str, o: &fasst::MassqlOutcome) -> Vec<String> {
+    use crate::pyfmt::thousands;
     let mut notes = Vec::new();
-    let (scans, n) = (o.scans, o.joined.max(1));
-    let until_then = if n > 1 {
-        format!("the results hold the scans it found until then and those of the other queries ({scans} matching scans in all)")
-    } else {
-        format!("its results are the samples of the {scans} matching scans found until then")
-    };
+    let (scans, n) = (thousands(o.scans as i64), o.joined.max(1));
     for s in &o.stopped {
-        let which = if n > 1 { format!("query {} of {n} of the MassQL query **{name}**", s.query) } else { format!("the MassQL query **{name}**") };
+        // a stop of one of the queries it joins, or (0) of the search of all of them
+        let one = n > 1 && s.query > 0;
+        let until_then = if one {
+            format!("the results hold the scans it found until then and those of the other queries ({scans} matching scans in all)")
+        } else {
+            format!("its results are the samples of the {scans} matching scans found until then")
+        };
+        let which = if one { format!("query {} of {n} of the MassQL query **{name}**", s.query) } else { format!("the MassQL query **{name}**") };
         match (s.status.as_str(), s.stop_reason.as_deref()) {
             (_, Some("timeout")) => notes.push(format!("FASST2 stopped {which} at its time limit: {until_then}.")),
             ("CANCELLED", _) => {
@@ -1506,23 +1637,35 @@ fn massql_notes(name: &str, o: &fasst::MassqlOutcome) -> Vec<String> {
             }
         }
     }
+    if let Some(cut) = o.export_cut {
+        notes.push(format!(
+            "FASST2 exports at most {} matching scans of a MassQL search, and **{name}** matched more: its results are the samples \
+             of the scans in the part of the index FASST2 had searched by then. A more selective query finds every match.",
+            thousands(cut)
+        ));
+    }
     if !o.truncated.is_empty() {
-        let max = o.max_matches.map_or(scans.to_string(), |m| m.to_string());
+        let max = o.max_matches.map_or_else(|| scans.clone(), thousands);
+        // FASST2's limit for its MassQL jobs, or this server's own (FASST_MASSQL_MAX_MATCHES) for an export,
+        // which keeps the scans it finds first (FASST2 searches the index in parallel)
+        let (limit, kept) = if o.exported {
+            (format!("This server keeps at most {max} matching scans of a MassQL query"), format!("{max} of them"))
+        } else {
+            (format!("FASST2 returns at most {max} matching scans for a MassQL query"), format!("the first {max} scans in the index"))
+        };
         notes.push(if n > 1 {
             let queries = if o.truncated.len() > 1 { "queries" } else { "query" };
+            let kept = if o.exported { format!("{max} scans") } else { format!("the first {max} scans in the index") };
             format!(
-                "FASST2 returns at most {max} matching scans for a MassQL query, and {queries} {} of the {n} that **{name}** joins matched \
-                 more: the results hold the first {max} scans in the index of each. A more selective query finds every match.",
+                "{limit}, and {queries} {} of the {n} that **{name}** joins matched more: the results hold {kept} of each. A more \
+                 selective query finds every match.",
                 and_list(&o.truncated)
             )
         } else {
-            format!(
-                "FASST2 returns at most {max} matching scans for a MassQL query, and **{name}** matched more: its results are the samples \
-                 of the first {max} scans in the index. A more selective query finds every match."
-            )
+            format!("{limit}, and **{name}** matched more: its results are the samples of {kept}. A more selective query finds every match.")
         });
     }
-    if scans > 0 && o.table.is_empty() {
+    if o.scans > 0 && o.table.is_empty() {
         notes.push(format!("**{name}** matched {scans} scans, none of them in a file with ReDU metadata."));
     }
     notes
@@ -1536,6 +1679,7 @@ pub async fn raw_results_for(
     mgf: &IndexMap<String, MgfSpectrum>,
     p: &RawSearchParams,
     output_folder: &Path,
+    samples: Samples,
 ) -> Result<IndexMap<String, Table>> {
     p.check()?;
     if p.mode == "FASSTrecords" && has_direct_spectra(groups, mgf) {
@@ -1558,7 +1702,7 @@ pub async fn raw_results_for(
                     ctx.warn(note);
                 }
                 ctx.progress(format!("Searching raw data for {name} ({}/{})…", i + 1, groups.len()));
-                let redu: Table = records::search(&app.db, &redu_table, &df_for_name, thresholds).await?;
+                let redu: Table = records::search(&app.db, &redu_table, &df_for_name, thresholds, samples).await?;
                 if !redu.has("Cosine") || !redu.has("Matching Peaks") {
                     new_results.insert(name.clone(), Table::default());
                     continue;
@@ -1645,7 +1789,7 @@ pub async fn raw_results_for(
                     let step = format!("Running the MassQL query {name} with FASST2 ({}/{})", i + 1, groups.len());
                     ctx.progress(format!("{step}…"));
                     let progress = |m: String| ctx.progress(format!("{step}: {m}…"));
-                    let out = match app.fasst.massql_matches(&redu_table, query, &fasst_params.database, fasst::massql_max_matches(), &progress).await {
+                    let out = match app.fasst.massql_search(&redu_table, query, &fasst_params.database, &progress).await {
                         Ok(out) => out,
                         // with other queries to search, one query FASST2 cannot run is a note
                         Err(e) if groups.len() > 1 => {
@@ -1661,7 +1805,9 @@ pub async fn raw_results_for(
                     for w in out.warnings.iter().filter(|w| fasst2_warning_shown(w) && fasst2_said.insert(w.to_string())) {
                         ctx.warn(format!("FASST2: {w}"));
                     }
-                    new_results.insert(name.clone(), massql_results(out.table, name));
+                    // hundreds of thousands of samples take seconds: not on the server's async threads
+                    let (table, n) = (out.table, name.clone());
+                    new_results.insert(name.clone(), tokio::task::spawn_blocking(move || massql_results(keep_samples(table, samples), &n)).await?);
                     continue;
                 }
                 ctx.progress(format!("Searching raw data with FASST for {name} ({}/{})… this can take several minutes", i + 1, groups.len()));
@@ -1728,6 +1874,10 @@ pub async fn raw_results_for(
                     *t = filter_analogues_to_parent_datasets(t);
                 }
             }
+            // only now: the parent's datasets above count all of its samples
+            for t in new_results.values_mut() {
+                *t = keep_samples(std::mem::take(t), samples);
+            }
         }
         other => bail!("unknown mode {other}"),
     }
@@ -1742,16 +1892,17 @@ pub async fn raw_search(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p:
     if groups.is_empty() {
         bail!("Run 'Get Available Spectra' first.");
     }
-    let results = raw_results_for(&app, &ctx, &groups, &mgf, &p, &dir).await?;
+    let results = raw_results_for(&app, &ctx, &groups, &mgf, &p, &dir, Samples::All).await?;
     let mut s = session.lock().await;
-    s.data.raw_results = Some(results);
+    *s.data.raw_results_mut() = Some(results);
     s.data.raw_mode = Some(p.mode.clone());
     s.save()?;
     Ok(json!({"ok": true}))
 }
 
 /// Library + raw data search from the shared controls on the LifeMASST/GeoMASST
-/// pages (run_structuremasst_search). Does not touch the StructureMASST results.
+/// pages (run_structuremasst_search), keeping the matched samples the page uses
+/// (`samples`). Does not touch the StructureMASST results.
 pub async fn shortcut_search(
     app: &AppState,
     ctx: &JobCtx,
@@ -1759,15 +1910,18 @@ pub async fn shortcut_search(
     upload: Option<Upload>,
     p: &RawSearchParams,
     output_folder: &Path,
+    samples: Samples,
 ) -> Result<(Table, IndexMap<String, Table>)> {
     ctx.progress("Preparing structures…");
-    let tanimoto = if input.searchtype == "tanimoto" { Some(parse_tanimoto(&input.tanimoto)?) } else { None };
+    let tanimoto = Some(tanimoto_threshold(&input)?);
     let (query_table, mgf) = build_query_table(app, input, upload, Flavor::Shortcut).await?;
-    let groups = library_groups(app, ctx, &query_table, tanimoto, &mgf).await?;
+    let mut groups = library_groups(app, ctx, &query_table, tanimoto, &mgf, input.exclude_synthesis).await?;
+    // a query whose spectra are all set aside has nothing to search
+    groups.retain(|_, g| g.spectra.values().any(|t| !t.is_empty()));
     if groups.is_empty() {
         bail!("No spectra available for this input.");
     }
-    let results = raw_results_for(app, ctx, &groups, &mgf, p, output_folder).await?;
+    let results = raw_results_for(app, ctx, &groups, &mgf, p, output_folder, samples).await?;
     Ok((query_table, results))
 }
 
@@ -1781,12 +1935,22 @@ pub async fn stored_shortcut_search(
     p: &RawSearchParams,
     output_folder: &Path,
     store: &Path,
+    samples: Samples,
 ) -> Result<(Table, IndexMap<String, Table>, String)> {
     let key = search_key(input, p, upload.as_ref());
-    if let Some(m) = read_matches(store).filter(|m| m.key == key) {
+    if let Some(mut m) = read_matches(store).filter(|m| m.key == key) {
+        // stored with samples the page does not keep (before it kept only the
+        // ones it uses): stored again without them, so it is read quickly next time
+        let stored: usize = m.results.values().map(Table::len).sum();
+        for t in m.results.values_mut() {
+            *t = keep_samples(std::mem::take(t), samples);
+        }
+        if m.results.values().map(Table::len).sum::<usize>() < stored {
+            write_matches(store, &m)?;
+        }
         return Ok((m.query_table, m.results, key));
     }
-    let (mut query_table, mut results) = shortcut_search(app, ctx, input, upload, p, output_folder).await?;
+    let (mut query_table, mut results) = shortcut_search(app, ctx, input, upload, p, output_folder, samples).await?;
     name_typed_search(input, &mut query_table, &mut results);
     write_matches(store, &StoredMatches { key: key.clone(), query_table: query_table.clone(), results: results.clone(), ..Default::default() })?;
     Ok((query_table, results, key))
@@ -2179,7 +2343,7 @@ pub async fn lifemasst_run(app: Arc<AppState>, session: SessionRef, ctx: JobCtx,
 
     let store = dir.join(MATCHES);
     if let Some(search) = &p.search {
-        let (query_table, results, key) = stored_shortcut_search(&app, &ctx, &search.input, upload, &search.raw, &session_dir, &dir.join(SEARCH)).await?;
+        let (query_table, results, key) = stored_shortcut_search(&app, &ctx, &search.input, upload, &search.raw, &session_dir, &dir.join(SEARCH), Samples::All).await?;
         let current = match read_matches(&store) {
             Some(cur) if p.append => add_matches(cur, &query_table, &results, &key),
             _ => new_matches(query_table, results, &key),
@@ -2410,9 +2574,9 @@ pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: G
     let (query_table, results, origin) = if p.source == "search" {
         let search = p.search.as_ref().ok_or_else(|| anyhow!("Enter a name, SMILES/SMARTS, class, USI or MassQL query to search for."))?;
         let store = session_dir.join(format!("geomasst_{SEARCH}"));
-        let (query_table, results, key) = stored_shortcut_search(&app, &ctx, &search.input, upload, &search.raw, &session_dir, &store).await?;
+        let (query_table, results, key) = stored_shortcut_search(&app, &ctx, &search.input, upload, &search.raw, &session_dir, &store, Samples::Mappable).await?;
         if concat_results(&results).0.is_empty() {
-            bail!("No raw-data matches for that search.");
+            bail!("That search found no samples to map: the map shows the samples with coordinates and an environment material in ReDU.");
         }
         (query_table, results, key)
     } else {
@@ -2431,10 +2595,15 @@ pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: G
     };
     // with "Add to existing", what was mapped before as well
     let store = session_dir.join(GEO_MATCHES);
-    let current = match read_matches(&store) {
+    let mut current = match read_matches(&store) {
         Some(cur) if p.append => add_matches(resolve_matches(&session, cur).await, &query_table, &results, &origin),
         _ => new_matches(query_table, results, &origin),
     };
+    // the samples the map can draw: of the session's results too, and of what
+    // was mapped before the page kept only these
+    for t in current.results.values_mut() {
+        *t = keep_samples(std::mem::take(t), Samples::Mappable);
+    }
     write_matches(&store, &current)?;
     let results = current.results;
     let mut structures = {
@@ -2451,14 +2620,18 @@ pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: G
     }
     let compound_name = if results.len() == 1 { results.keys().next().cloned().unwrap_or_default() } else { ALL_MOLECULES.to_string() };
     let total = concat_results(&results).0.len();
+    if total == 0 {
+        bail!("None of the matched samples has coordinates and an environment material in ReDU, so there is nothing to map.");
+    }
     let (table, n) = concat_results(&filter_all(&results, Strictness { min_score: p.min_score, min_peaks: p.min_peaks }));
     if table.is_empty() {
         bail!("No matches are left at these thresholds.");
     }
+    let count = |n: usize| crate::pyfmt::thousands(n as i64);
     let caption = Some(if table.len() < total {
-        format!("{} of {total} matched samples, across {n} molecule(s), at these thresholds.", table.len())
+        format!("{} of {} matched samples on the map, across {n} molecule(s), at these thresholds.", count(table.len()), count(total))
     } else {
-        format!("{} matched samples across {n} molecule(s).", table.len())
+        format!("{} matched samples on the map, across {n} molecule(s).", count(table.len()))
     });
     // the map's background layer: the rest of ReDU's environmental samples, from
     // the shared ReDU table (without the database here, from the API once per server)
@@ -2760,11 +2933,12 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
         Group {
             overview: t(&["Compound_Name", "inchikey_first_block", "Smiles", "MassQL"], vec![vec![json!("n"), json!(ik), json!(""), json!(q)]]),
             spectra: IndexMap::from([(ik.clone(), t(&["inchikey_first_block", "query_spectrum_id"], vec![vec![json!(ik), json!(q)]]))]),
+            ..Default::default()
         }
     }
 
     fn molecule_group() -> Group {
-        Group { overview: t(&["inchikey_first_block"], vec![vec![json!("ABC")]]), spectra: IndexMap::from([("ABC".to_string(), t(&["query_spectrum_id"], vec![vec![json!("CCMSLIB1")]]))]) }
+        Group { overview: t(&["inchikey_first_block"], vec![vec![json!("ABC")]]), spectra: IndexMap::from([("ABC".to_string(), t(&["query_spectrum_id"], vec![vec![json!("CCMSLIB1")]]))]), ..Default::default() }
     }
 
     #[test]
@@ -2863,6 +3037,53 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
     }
 
     #[test]
+    fn geomasst_keeps_the_samples_its_map_can_draw() {
+        let matches = t(&["USI", "LatitudeandLongitude", "ENVOEnvironmentMaterial", "query_name"],
+            vec![vec![json!("mzspec:A:x.mzML:scan:1"), json!("48.2|16.4"), json!("river water"), json!("q")],
+                 vec![json!("mzspec:A:y.mzML:scan:2"), json!("missing value"), json!("soil"), json!("q")],
+                 vec![json!("mzspec:A:z.mzML:scan:3"), json!("1|2"), json!("missing value"), json!("q")]]);
+        assert_eq!(keep_samples(matches.clone(), Samples::All).len(), 3);
+        let kept = keep_samples(matches.clone(), Samples::Mappable);
+        assert_eq!(kept.column_values("USI"), vec![json!("mzspec:A:x.mzML:scan:1")]);
+        assert_eq!(kept.columns, matches.columns);
+        // without the ReDU columns no sample has a place on the map
+        let bare = t(&["USI"], vec![vec![json!("mzspec:A:x.mzML:scan:1")]]);
+        assert!(keep_samples(bare, Samples::Mappable).is_empty());
+        assert!(keep_samples(Table::default(), Samples::Mappable).columns.is_empty());
+    }
+
+    #[test]
+    fn all_results_hold_every_result_sets_rows_with_its_name_first() {
+        let caffeine = t(&["best_spectral_match", "USI", "Cosine", "UBERONBodyPartName", "query_name"],
+            vec![vec![json!("l1"), json!("mzspec:A:x.mzML:scan:1"), json!(0.9), json!("skin"), json!("caffeine")],
+                 vec![json!("l2"), json!("mzspec:A:y.mzML:scan:4"), json!(0.8), json!("blood"), json!("caffeine")]]);
+        // a MassQL query: other columns, the same sample as caffeine's first row, no query_name of its own
+        let q = t(&["best_spectral_match", "USI", "MassQL Match", "UBERONBodyPartName"],
+            vec![vec![json!("l3"), json!("mzspec:A:x.mzML:scan:9"), json!("MS2PROD 138.06"), json!("skin")]]);
+        let all = all_results(&IndexMap::from([("caffeine".to_string(), caffeine), ("fragment".to_string(), q), ("none".to_string(), Table::default())]));
+        assert_eq!(all.columns, ["query_name", "best_spectral_match", "USI", "Cosine", "UBERONBodyPartName", "MassQL Match"]);
+        assert_eq!(all.column_values("query_name"), [json!("caffeine"), json!("caffeine"), json!("fragment")]);
+        assert_eq!(all.rows[2], [json!("fragment"), json!("l3"), json!("mzspec:A:x.mzML:scan:9"), Value::Null, json!("skin"), json!("MS2PROD 138.06")]);
+        assert_eq!(all.column_values("MassQL Match")[..2], [Value::Null, Value::Null]);
+    }
+
+    #[test]
+    fn the_table_of_all_results_follows_the_results() {
+        use crate::paging::TableRef;
+        let rows = |n: usize, name: &str| t(&["USI", "query_name"], (0..n).map(|i| vec![json!(format!("u{i}")), json!(name)]).collect());
+        let mut d = crate::session::SessionData::default();
+        *d.raw_results_mut() = Some(IndexMap::from([("a".to_string(), rows(2, "a"))]));
+        assert!(d.all_results().is_none() && TableRef::all().find(&d).is_none(), "one result set has no table of all");
+        d.raw_results_mut().as_mut().unwrap().insert("b".into(), rows(3, "b"));
+        assert_eq!(TableRef::all().find(&d).map(Table::len), Some(5));
+        // rows removed from one result set leave the table of all of them
+        d.raw_results_mut().as_mut().unwrap().get_mut("b").unwrap().rows.truncate(1);
+        assert_eq!(d.all_results().map(|t| t.column_values("query_name")), Some(vec![json!("a"), json!("a"), json!("b")]));
+        *d.raw_results_mut() = None;
+        assert!(d.all_results().is_none());
+    }
+
+    #[test]
     fn massql_notes_say_when_fasst2_stopped_early() {
         let o = |status: &str, stop: Option<&str>, truncated: bool, error: Option<&str>, rows: usize| fasst::MassqlOutcome {
             table: t(&["USI"], vec![vec![json!("u")]; rows]),
@@ -2876,11 +3097,14 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
                 vec![fasst::MassqlStop { query: 1, status: status.into(), stop_reason: stop.map(String::from), error: error.map(String::from) }]
             },
             warnings: vec![],
+            exported: false,
+            export_cut: None,
         };
         assert!(massql_notes("q", &o("COMPLETED", None, false, None, 2)).is_empty());
         let n = massql_notes("q", &o("COMPLETED", Some("max_matches"), true, None, 2));
         assert_eq!(n.len(), 1);
-        assert!(n[0].starts_with("FASST2 returns at most 100000 matching scans for a MassQL query, and **q** matched more"), "{n:?}");
+        assert_eq!(n, ["FASST2 returns at most 100,000 matching scans for a MassQL query, and **q** matched more: its results are the samples of \
+            the first 100,000 scans in the index. A more selective query finds every match."]);
         let n = massql_notes("q", &o("FAILED", Some("timeout"), false, Some("timeout"), 2));
         assert_eq!(n, ["FASST2 stopped the MassQL query **q** at its time limit: its results are the samples of the 7 matching scans found until then."]);
         let n = massql_notes("q", &o("FAILED", None, false, Some("engine error"), 2));
@@ -2901,11 +3125,28 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
                  queries (7 matching scans in all).",
                 "FASST2 stopped query 3 of 3 of the MassQL query **q** at its time limit: the results hold the scans it found until then and those of the \
                  other queries (7 matching scans in all).",
-                "FASST2 returns at most 100000 matching scans for a MassQL query, and queries 1 and 3 of the 3 that **q** joins matched more: the results \
-                 hold the first 100000 scans in the index of each. A more selective query finds every match."
+                "FASST2 returns at most 100,000 matching scans for a MassQL query, and queries 1 and 3 of the 3 that **q** joins matched more: the results \
+                 hold the first 100,000 scans in the index of each. A more selective query finds every match."
             ]
         );
         assert_eq!((and_list(&[2]), and_list(&[1, 2, 3])), ("2".to_string(), "1, 2 and 3".to_string()));
+
+        // from an export: one search of all the queries joined, every match unless FASST2's or this server's limit
+        let mut x = o("FAILED", Some("timeout"), false, Some("export timed out after 14400 s"), 2);
+        (x.exported, x.joined, x.max_matches, x.scans, x.stopped[0].query) = (true, 2, None, 12_345_678, 0);
+        assert_eq!(massql_notes("q", &x), ["FASST2 stopped the MassQL query **q** at its time limit: its results are the samples of the 12,345,678 \
+            matching scans found until then."]);
+        let mut x = o("COMPLETED", None, false, None, 2);
+        (x.exported, x.export_cut) = (true, Some(100_000_000));
+        assert_eq!(massql_notes("q", &x), ["FASST2 exports at most 100,000,000 matching scans of a MassQL search, and **q** matched more: its results \
+            are the samples of the scans in the part of the index FASST2 had searched by then. A more selective query finds every match."]);
+        let mut x = o("COMPLETED", None, true, None, 2);
+        (x.exported, x.max_matches) = (true, Some(5_000_000));
+        assert_eq!(massql_notes("q", &x), ["This server keeps at most 5,000,000 matching scans of a MassQL query, and **q** matched more: its results \
+            are the samples of 5,000,000 of them. A more selective query finds every match."]);
+        (x.joined, x.truncated) = (2, vec![2]);
+        assert_eq!(massql_notes("q", &x), ["This server keeps at most 5,000,000 matching scans of a MassQL query, and query 2 of the 2 that **q** joins \
+            matched more: the results hold 5,000,000 scans of each. A more selective query finds every match."]);
     }
 
     fn raw_params(v: Value) -> RawSearchParams {
@@ -2948,6 +3189,17 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
     }
 
     #[test]
+    fn similarity_rows_of_a_batch_take_the_pages_threshold() {
+        let input = |searchtype: &str, tanimoto: &str| SearchInput { searchtype: searchtype.into(), tanimoto: tanimoto.into(), ..Default::default() };
+        assert_eq!(tanimoto_threshold(&input("tanimoto", "0.7")).unwrap(), 0.7);
+        assert!(tanimoto_threshold(&input("tanimoto", "1.5")).is_err(), "checked where the page searches by similarity");
+        // an exact search's batch rows that search by similarity
+        assert_eq!(tanimoto_threshold(&input("exact", "0.75")).unwrap(), 0.75);
+        assert_eq!(tanimoto_threshold(&input("exact", "")).unwrap(), 0.8);
+        assert_eq!(tanimoto_threshold(&input("substructure", "abc")).unwrap(), 0.8);
+    }
+
+    #[test]
     fn batch_names_are_sanitized_like_pandas() {
         assert_eq!(sanitize_batch_name("caffeine (1)", Flavor::Main), "caffeine__1_");
         assert_eq!(sanitize_batch_name("caffeine (1)", Flavor::Shortcut), "caffeine__1");
@@ -2973,7 +3225,7 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
         for (name, iks) in &groups {
             let ov = t(&["Compound_Name", "inchikey_first_block"], iks.iter().map(|ik| vec![json!(format!("mol {ik}")), json!(ik)]).collect());
             let spectra = iks.iter().map(|ik| (ik.to_string(), t(&["spectrum_id"], vec![vec![json!(format!("s_{ik}"))]]))).collect();
-            d.groups.insert(name.to_string(), Group { overview: ov, spectra });
+            d.groups.insert(name.to_string(), Group { overview: ov, spectra, ..Default::default() });
             d.query_by_name.insert(name.to_string(), format!("q_{name}"));
             qt.rows.push(vec![json!(format!("q_{name}")), json!(name)]);
         }
@@ -2996,6 +3248,7 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
         let group = |iks: &[(&str, &[(i64, i64)])]| Group {
             overview: t(&["inchikey_first_block", "Compound_Name"], iks.iter().map(|(ik, _)| vec![json!(ik), json!(format!("mol {ik}"))]).collect()),
             spectra: iks.iter().map(|(ik, rows)| (ik.to_string(), spectra(rows))).collect(),
+            ..Default::default()
         };
         // A: two spectra of cluster 1 (searched); B: one of cluster 5; C: two members
         // of cluster 7, whose representative the library search did not keep
@@ -3055,6 +3308,86 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
         // like a USI query: the matches carry no key the molecule overview knows
         let d = session_with(vec![("u", vec!["K1", "K2"])], vec![("u", vec!["other"])]);
         assert_eq!(unmatched(&d).molecules(&d), 0);
+    }
+
+    const SYNTHESIS: &str = "MULTIPLEX-SYNTHESIS-LIBRARY-ALL-PARTITION-1";
+
+    /// Library spectra (id, InChIKey, library) as the library search gives them.
+    fn library_rows(rows: &[(&str, &str, &str)]) -> Table {
+        t(&["query_spectrum_id", "inchikey_first_block", "GNPS_library_membership"], rows.iter().map(|(id, ik, l)| vec![json!(id), json!(ik), json!(l)]).collect())
+    }
+
+    fn ids(t: &Table) -> Vec<String> {
+        t.column_values("query_spectrum_id").iter().map(value_to_string).collect()
+    }
+
+    /// A query whose molecule A has spectra of both kinds and B of synthesis
+    /// libraries only, set aside as the StructureMASST page's search does.
+    fn query_with_synthesis() -> Group {
+        let (other, aside) = crate::library::split_synthesis(library_rows(&[("a1", "A", "GNPS-LIBRARY"), ("a2", "A", SYNTHESIS), ("b1", "B", SYNTHESIS)]));
+        let mut g = Group { overview: t(&["Compound_Name", "inchikey_first_block"], vec![vec![json!("mol A"), json!("A")], vec![json!("mol B"), json!("B")]]), ..Default::default() };
+        for ik in ["A", "B"] {
+            add_spectra(&mut g, ik, other.filter_eq("inchikey_first_block", ik), aside.filter_eq("inchikey_first_block", ik));
+        }
+        g
+    }
+
+    #[test]
+    fn synthesis_spectra_are_set_aside_per_molecule_and_put_back() {
+        let g = query_with_synthesis();
+        assert_eq!(ids(&g.spectra["A"]), ["a1"]);
+        assert_eq!(ids(&g.synthesis["A"]), ["a2"]);
+        assert!(g.spectra["B"].is_empty() && g.spectra["B"].has("query_spectrum_id"), "a molecule with set-aside spectra only keeps its table");
+        assert_eq!(ids(&g.synthesis["B"]), ["b1"]);
+        assert_eq!((synthesis_state(&g, "A"), synthesis_state(&g, "B")), (Some((true, 1)), Some((true, 1))));
+        let mut groups = IndexMap::from([("q".to_string(), g)]);
+
+        // unticked: A's are back; a later search's synthesis spectra of A join them
+        synthesis_action(&mut groups, "q", "A", false).unwrap();
+        let g = groups.get_mut("q").unwrap();
+        assert_eq!(ids(&g.spectra["A"]), ["a1", "a2"]);
+        assert!(!g.synthesis.contains_key("A"));
+        assert_eq!(synthesis_state(g, "A"), Some((false, 1)));
+        add_spectra(g, "A", library_rows(&[("a1", "A", "GNPS-LIBRARY")]), library_rows(&[("a3", "A", SYNTHESIS)]));
+        assert_eq!(ids(&g.spectra["A"]), ["a1", "a2", "a3"]);
+        // while B's are set aside, a later search's are set aside too, even unasked
+        add_spectra(g, "B", library_rows(&[("b2", "B", SYNTHESIS), ("b3", "B", "GNPS-LIBRARY")]), library_rows(&[]));
+        assert_eq!(ids(&g.spectra["B"]), ["b3"]);
+        assert_eq!(ids(&g.synthesis["B"]), ["b1", "b2"]);
+
+        // ticked again: set aside, without doubles
+        synthesis_action(&mut groups, "q", "A", true).unwrap();
+        synthesis_action(&mut groups, "q", "A", true).unwrap();
+        assert_eq!(ids(&groups["q"].spectra["A"]), ["a1"]);
+        assert_eq!(ids(&groups["q"].synthesis["A"]), ["a2", "a3"]);
+        assert!(synthesis_action(&mut groups, "q", "Z", false).is_err());
+        assert!(synthesis_action(&mut groups, "nope", "A", false).is_err());
+
+        // "Remove selected spectra" leaves the set-aside ones; "Keep only selected
+        // spectra" keeps only those selected, so none stay aside
+        spectra_action(&mut groups, "q", "B", RowAction::Remove, &[0]).unwrap();
+        assert!(groups["q"].spectra["B"].is_empty() && groups["q"].synthesis.contains_key("B"));
+        spectra_action(&mut groups, "q", "A", RowAction::Keep, &[0]).unwrap();
+        assert_eq!(ids(&groups["q"].spectra["A"]), ["a1"]);
+        assert!(!groups["q"].synthesis.contains_key("A"));
+        assert_eq!(synthesis_state(&groups["q"], "A"), None, "no box without synthesis spectra");
+    }
+
+    #[test]
+    fn molecules_take_their_set_aside_spectra_along() {
+        let mut d = session_with(vec![], vec![]);
+        d.groups.insert("q".into(), query_with_synthesis());
+        d.query_by_name.insert("q".into(), "q_q".into());
+        d.raw_results = None;
+        molecule_action(&mut d, "q", RowAction::Split, &[]).unwrap();
+        assert_eq!(d.groups.keys().collect::<Vec<_>>(), ["mol A_1", "mol B_2"]);
+        assert_eq!(ids(&d.groups["mol A_1"].synthesis["A"]), ["a2"]);
+        assert_eq!(ids(&d.groups["mol B_2"].synthesis["B"]), ["b1"]);
+
+        let mut d = session_with(vec![], vec![]);
+        d.groups.insert("q".into(), query_with_synthesis());
+        molecule_action(&mut d, "q", RowAction::Remove, &[1]).unwrap();
+        assert_eq!(d.groups["q"].synthesis.keys().collect::<Vec<_>>(), ["A"], "B went with its set-aside spectra");
     }
 
     #[test]

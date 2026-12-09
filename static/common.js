@@ -109,7 +109,7 @@ const SMA = (() => {
   // settings (trackUrl); a link's settings are handed to it once (linkParams).
   const LINK_KEYS = {
     input: ["name", "smiles", "class", "usi", "massql"],
-    lib: ["searchtype", "tanimoto", "formula", "elements"],
+    lib: ["searchtype", "tanimoto", "formula", "elements", "synthesis"],
     raw: ["mode", "score", "reverse", "cosine", "peaks", "rank", "prectol", "fragtol", "modsearch", "elimination", "addition",
           "analogues", "modformula", "modmass", "modcondition"],
     page: ["source"], // GeoMASST: map this session's results or search from there
@@ -535,6 +535,17 @@ const SMA = (() => {
     };
   }
 
+  // The columns of `table` in which no row has a value: none, an empty text or
+  // one of `texts` (ReDU's "missing value"). A table sent without its rows comes
+  // with them (`empty_columns`, by the same rule).
+  function emptyColumns(table, texts = ["missing value"]) {
+    if (table.paged) return table.empty_columns || [];
+    const rows = table.rows || [];
+    if (!rows.length) return [];
+    const none = new Set(["", ...texts.map((s) => s.toLowerCase())]);
+    return (table.columns || []).filter((c, j) => rows.every((r) => r[j] === null || r[j] === undefined || none.has(String(r[j]).trim().toLowerCase())));
+  }
+
   // ---------- tables (Tabulator) ----------
   // table = {columns:[...], rows:[[...]]}
   // opts: selectable, titles: {col: header}, links: {col: displayText}, images: {col: {width, height}}, height, name,
@@ -557,12 +568,9 @@ const SMA = (() => {
     const links = opts.links || {};
     const images = opts.images || {};
     const hidden = new Set(); // fields of the columns with nothing to show
-    if (opts.hideEmpty && data.length) {
-      const empty = new Set(["", ...opts.hideEmpty.map((s) => s.toLowerCase())]);
-      cols.forEach((c, j) => {
-        const f = "c" + j;
-        if (data.every((d) => d[f] === null || d[f] === undefined || empty.has(String(d[f]).trim().toLowerCase()))) hidden.add(f);
-      });
+    if (opts.hideEmpty) {
+      const empty = new Set(emptyColumns(table, opts.hideEmpty));
+      cols.forEach((c, j) => { if (empty.has(c)) hidden.add("c" + j); });
     }
     const find = tableFind(cols.map((c, j) => (links[c] || images[c] || hidden.has("c" + j) ? null : "c" + j)).filter(Boolean), data);
     const columns = cols.map((c, j) => {
@@ -852,6 +860,6 @@ const SMA = (() => {
     show(active);
   }
 
-  return { ensureSession, api, runJob, fileUrl, h, md, msg, spinner, jobProgress, jobOutcome, shell, makeTable, tabs,
+  return { ensureSession, api, runJob, fileUrl, h, md, msg, spinner, jobProgress, jobOutcome, shell, makeTable, emptyColumns, tabs,
            linkParams, linkHas, trackUrl, syncUrl, searchable, refreshSelect, get sid() { return sid; } };
 })();

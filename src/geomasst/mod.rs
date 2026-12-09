@@ -227,6 +227,28 @@ fn parse_number(s: &str) -> Option<f64> {
 }
 
 static LATLON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*([+-]?\d+(?:\.\d+)?)\s*\|\s*([+-]?\d+(?:\.\d+)?)\s*$").unwrap());
+
+/// The latitude and longitude of a LatitudeandLongitude text ("48.2|16.4"),
+/// when they are a place on the globe.
+fn coordinates(lat_lon: &str) -> Option<(f64, f64)> {
+    let m = LATLON.captures(lat_lon)?;
+    let (lat, lon) = (m[1].parse::<f64>().ok()?, m[2].parse::<f64>().ok()?);
+    ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)).then_some((lat, lon))
+}
+
+/// Whether the map can draw a sample with this LatitudeandLongitude and
+/// ENVOEnvironmentMaterial: coordinates on the globe and a material. The map
+/// leaves out every other sample (`prepare`), so a search from the GeoMASST page
+/// keeps only these.
+pub fn mappable(lat_lon: &str, material: &str) -> bool {
+    let given = |s: &str| !MISSING.contains(&s.trim().to_lowercase().as_str());
+    given(lat_lon) && given(material) && coordinates(lat_lon.trim()).is_some()
+}
+
+/// `mappable` for the cells of a table row.
+pub fn mappable_cells(lat_lon: &Value, material: &Value) -> bool {
+    !lat_lon.is_null() && !material.is_null() && mappable(&cell_str(lat_lon), &cell_str(material))
+}
 static DATE_RANGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(\d{4}-\d{2}-\d{2})(?:[T ][^/]*)?/\S+\s*$").unwrap());
 static FILE_SUFFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r":(?:scan|index|nativeId):.*$").unwrap());
 static USI_DATASET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^mzspec:([^:]+):").unwrap());
@@ -430,13 +452,9 @@ fn prepare(t: &Table, env_col: &str, facet_col: Option<&str>, mol_col: Option<&s
     let dexact_c = facet_c.and(c("Delta Mass"));
     tidy.has = Cols { stype: stype_c.is_some(), ssub: ssub_c.is_some(), mol: mol_c.is_some(), facet: facet_c.is_some(), dexact: dexact_c.is_some(), l_analog: true, pds: false, pfile: false };
     for row in &t.rows {
-        let Some(ll) = clean(&row[ll_c]) else { continue };
-        let Some(m) = LATLON.captures(&ll) else { continue };
-        let (Ok(lat), Ok(lon)) = (m[1].parse::<f64>(), m[2].parse::<f64>()) else { continue };
+        // the samples `mappable` names
+        let Some((lat, lon)) = clean(&row[ll_c]).and_then(|ll| coordinates(&ll)) else { continue };
         let Some(cat) = clean(&row[env_c]) else { continue };
-        if !((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)) {
-            continue;
-        }
         let facet = facet_c.map(|fc| to_numeric(&row[fc]));
         if let Some(None) = facet {
             continue; // out = out[out["facet"].notna()]
@@ -1992,6 +2010,28 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_map_draws_samples_with_coordinates_on_the_globe_and_a_material() {
+        assert!(mappable("48.2|16.4", "river water"));
+        assert!(mappable(" -33.9 | 151.2 ", "soil"), "spaces around the parts");
+        assert!(mappable("90|-180", "sea water"), "the edges of the globe");
+        for (ll, env) in [("missing value", "soil"), ("48.2|16.4", "missing value"), ("48.2|16.4", "nan"), ("48.2|16.4", " "),
+            ("NaN", "soil"), ("48.2", "soil"), ("48.2;16.4", "soil"), ("91|0", "soil"), ("0|180.5", "soil"), ("none", "soil")] {
+            assert!(!mappable(ll, env), "{ll} / {env}");
+        }
+        assert!(mappable_cells(&json!("48.2|16.4"), &json!("river water")));
+        assert!(!mappable_cells(&Value::Null, &json!("river water")));
+        assert!(!mappable_cells(&json!("48.2|16.4"), &Value::Null));
+        // exactly the rows the map draws
+        let t = Table {
+            columns: vec!["LatitudeandLongitude".into(), "ENVOEnvironmentMaterial".into()],
+            rows: vec![vec![json!("48.2|16.4"), json!("river water")], vec![json!("missing value"), json!("soil")], vec![json!("1|2"), json!("missing value")]],
+        };
+        let drawn = prepare(&t, "ENVOEnvironmentMaterial", None, None).rows.len();
+        let kept = t.rows.iter().filter(|r| mappable_cells(&r[0], &r[1])).count();
+        assert_eq!((drawn, kept), (1, 1));
+    }
 
     #[test]
     fn redu_dates_parse_like_pandas() {

@@ -41,6 +41,34 @@ pub struct LibIndex {
     not_searched: Option<Vec<u32>>,
 }
 
+/// Whether a spectrum's library (GNPS_library_membership) is one made by chemical
+/// synthesis, which a search can leave out ("Exclude synthesis libraries"): those
+/// naming SYNTHESIS, the multiplexed synthesis library's partitions
+/// (MULTIPLEX-SYNTHESIS-LIBRARY-ALL-… and -FILTERED-…) and GNPS-SYNTHESIS-CARNITINES.
+pub fn synthesis_library(membership: &str) -> bool {
+    membership.to_ascii_uppercase().contains("SYNTHESIS")
+}
+
+/// Whether a row of a library table is a spectrum of a synthesis library.
+fn synthesis_row(t: &Table) -> impl Fn(&[Value]) -> bool + '_ {
+    let c = t.col("GNPS_library_membership");
+    move |r| c.is_some_and(|c| r[c].as_str().is_some_and(synthesis_library))
+}
+
+/// A library table split into the spectra of other libraries and those of
+/// synthesis libraries, both with the table's columns.
+pub fn split_synthesis(t: Table) -> (Table, Table) {
+    let is_synthesis = synthesis_row(&t);
+    let (synthesis, other): (Vec<_>, Vec<_>) = t.rows.iter().cloned().partition(|r| is_synthesis(r));
+    (Table { columns: t.columns.clone(), rows: other }, Table { columns: t.columns.clone(), rows: synthesis })
+}
+
+/// How many spectra of a library table are from synthesis libraries.
+pub fn synthesis_spectra(t: &Table) -> usize {
+    let is_synthesis = synthesis_row(t);
+    t.rows.iter().filter(|r| is_synthesis(r)).count()
+}
+
 /// Is a spectrum from this mass analyzer one the searches keep (ANALYZER)?
 fn analyzer_kept(analyzer: Option<&str>) -> bool {
     analyzer.is_none_or(|a| !["quadrupole", "ion trap", "qqq"].contains(&a.to_lowercase().as_str()))
@@ -487,6 +515,33 @@ pub async fn class(db: &Arc<Db>, ix: &Arc<LibIndex>, label: &str) -> Result<Tabl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthesis_libraries_are_the_ones_naming_synthesis() {
+        for lib in ["MULTIPLEX-SYNTHESIS-LIBRARY-ALL-PARTITION-2", "MULTIPLEX-SYNTHESIS-LIBRARY-FILTERED-PARTITION-4", "GNPS-SYNTHESIS-CARNITINES"] {
+            assert!(synthesis_library(lib), "{lib}");
+        }
+        for lib in ["GNPS-LIBRARY", "MSNLIB-POSITIVE", "GNPS-C24-BILE-ACIDS-MODIFICATIONS", "BMDMS-NP", ""] {
+            assert!(!synthesis_library(lib), "{lib}");
+        }
+        let t = Table {
+            columns: vec!["spectrum_id".into(), "GNPS_library_membership".into()],
+            rows: vec![
+                vec![json!("a"), json!("GNPS-LIBRARY")],
+                vec![json!("b"), json!("MULTIPLEX-SYNTHESIS-LIBRARY-ALL-PARTITION-1")],
+                vec![json!("c"), Value::Null],
+                vec![json!("d"), json!("GNPS-SYNTHESIS-CARNITINES")],
+            ],
+        };
+        assert_eq!(synthesis_spectra(&t), 2);
+        let (other, synthesis) = split_synthesis(t.clone());
+        assert_eq!(other.column_values("spectrum_id"), vec![json!("a"), json!("c")], "a spectrum without a library is not one");
+        assert_eq!(synthesis.column_values("spectrum_id"), vec![json!("b"), json!("d")]);
+        assert!(other.columns == t.columns && synthesis.columns == t.columns);
+        let no_column = Table { columns: vec!["spectrum_id".into()], rows: vec![vec![json!("a")]] };
+        assert_eq!(synthesis_spectra(&no_column), 0);
+        assert_eq!(split_synthesis(no_column).0.len(), 1);
+    }
 
     #[test]
     fn row_ids_are_queried_in_groups_of_close_ids() {

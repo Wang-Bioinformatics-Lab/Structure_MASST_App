@@ -352,7 +352,7 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(AppState {
         db,
         redu: tokio::sync::OnceCell::new(),
-        fasst: fasst::Fasst::new()?,
+        fasst: fasst::Fasst::new()?.with_export_dir(redu::cache_dir(&cfg.root).join("massql_export")),
         geo_assets: tokio::sync::OnceCell::new(),
         svg_cache: Mutex::new(HashMap::new()),
         life: tokio::sync::OnceCell::new(),
@@ -371,13 +371,16 @@ async fn main() -> anyhow::Result<()> {
     });
     state.worker.start().await?;
     {
-        // tables written for download before the server stopped (src/paging.rs)
+        // tables written for download before the server stopped (src/paging.rs),
+        // and the parts of MassQL exports read then (src/fasst.rs)
         let root = state.cfg.session_dir.clone();
+        let st = state.clone();
         tokio::task::spawn_blocking(move || {
             let n = paging::clear_all_downloads(&root);
             if n > 0 {
                 tracing::info!("Tables written for download removed from {n} session folders");
             }
+            st.fasst.clear_exports();
         });
     }
     // LifeMASST's local Wikidata copy, fetched again when it gets old

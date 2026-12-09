@@ -321,6 +321,20 @@ impl Redu {
         })
     }
 
+    /// Whether `samples` takes the sample of this row (`Samples`): a test made once
+    /// for many rows.
+    pub fn sample_test(&self, samples: Samples) -> impl Fn(u32) -> bool + '_ {
+        let place = match samples {
+            Samples::All => None,
+            Samples::Mappable => Some((self.col("LatitudeandLongitude"), self.col("ENVOEnvironmentMaterial"))),
+        };
+        move |row| match place {
+            None => true,
+            Some((Some(ll), Some(env))) => crate::geomasst::mappable(&self.text(row, ll), &self.text(row, env)),
+            Some(_) => false,
+        }
+    }
+
     /// GeoMASST's background layer without the files that are among the matches:
     /// the columns its map reads, with the USI as `mri`.
     pub fn background_table(&self, hit_files: &HashSet<String>) -> Table {
@@ -786,6 +800,17 @@ pub fn load(conn: &duckdb::Connection, db_path: &Path, cache: &Path) -> Result<R
     Ok(redu)
 }
 
+/// Which matched samples a search keeps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Samples {
+    /// every sample with ReDU metadata
+    #[default]
+    All,
+    /// the samples GeoMASST's map can draw: coordinates and an environment
+    /// material (`geomasst::mappable`), all a search from its page needs
+    Mappable,
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -851,6 +876,9 @@ pub(crate) mod tests {
             let bg = redu.background_table(&HashSet::new());
             assert_eq!(bg.len(), 1);
             assert_eq!(bg.cell(0, "mri"), Some(&json!("mzspec:MSV1:peak/a/x.mzXML")));
+            let mappable = redu.sample_test(Samples::Mappable);
+            assert_eq!((0..4).filter(|&r| mappable(r)).collect::<Vec<_>>(), vec![0, 2, 3], "y has no coordinates");
+            assert!((0..4).all(redu.sample_test(Samples::All)));
             let species = redu.files_per_taxon("NCBISpecies");
             assert_eq!(species.get("Homo sapiens"), Some(&1));
             assert_eq!(species.get("Mus musculus"), Some(&1));

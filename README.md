@@ -89,8 +89,9 @@ cores, at most 8: threads of one database query), `DB_MEMORY_LIMIT` (4GB, DuckDB
 memory in the server; beyond it a query spills to `cache/duckdb_tmp`),
 `FASST_API_SERVER_URL`
 (`https://fasst2.gnps2.org`), `FASST_COMPAT_IN_FLIGHT` (100, FASST searches in
-flight at once for the whole server), `FASST_MASSQL_MAX_MATCHES` (100000, the
-most matching scans FASST2 returns for one MassQL query; it allows no more),
+flight at once for the whole server), `FASST_MASSQL_MAX_MATCHES` (unset: every
+scan a MassQL query matches; else the most to keep of each query, see "MassQL
+queries" below),
 `SESSION_IDLE_MINUTES` (20), `TABLE_INLINE_ROWS` (10000, the most rows of a table
 the page gets whole; see "Big tables" below),
 `WORLDCOVER_CACHE_MB` (2048, GeoMASST's 10 m land cover images on disk),
@@ -289,7 +290,8 @@ https://<host>/?session=<id>&smiles=CN1C%3DNC2C1C(%3DO)N(C(%3DO)N2C)C&searchtype
   folder in `sessionoutput/` exists. A session that is gone is ignored: a new one is
   started and the search settings from the link are filled in.
 - Search settings: `name`, `smiles`, `class`, `usi`, `massql` (what to search
-  for); `searchtype`, `tanimoto`, `formula`, `elements` (library search); `mode`,
+  for); `searchtype`, `tanimoto`, `formula`, `elements` (library search),
+  `synthesis=include` (library search on the LifeMASST and GeoMASST pages); `mode`,
   `score`, `reverse`, `cosine` (the minimum score), `peaks`, `rank`, `prectol`,
   `fragtol`, `modsearch`, `elimination`, `addition`, `analogues`, `modformula`,
   `modmass`, `modcondition` (raw data search); `source=search` (GeoMASST). A link
@@ -327,11 +329,121 @@ The session's own files (state, stored matches, settings, the inputs written for
 the tools) are left out. A session without results gets "This session has no
 results yet." ZIP responses are not gzipped again.
 
+### Batch files
+
+"⬆ Add batch file" takes a CSV file of molecules, families of molecules and
+queries, one per row, on every page, and on the StructureMASST page also an MGF
+file of spectra (at most `MAX_BATCH_QUERIES` rows or spectra and `MAX_BATCH_MB`
+MB). A CSV row has a `name` and a `query`: a SMILES, a SMARTS pattern, a class
+label, a USI or a MassQL query (a `smiles` column serves as the query column
+too; `csv_query_table`). Optional columns:
+- `type`: `smiles`, `smarts`, `class_label`, `usi` or `massql`. Each is
+  recognised by itself except a class label, which needs `class_label`.
+- `searchtype`: `exact`, `substructure` or `tanimoto`, and `class_label`, `usi`
+  or `massql` for those rows; with the column, every row needs one. Without it,
+  structures are searched exact on the StructureMASST page and as the search type
+  chosen on the others. A row searching by similarity takes the page's Tanimoto
+  threshold, 0.8 unless set (`tanimoto_threshold`).
+- `formula` and `allowed_elements`: the fixed formula and the allowed element
+  difference of a substructure search.
+
+In an MGF file, a spectrum's NAME names its molecule (spectra with the same NAME
+are one molecule), PEPMASS is its precursor m/z and SCANS its number
+(`parse_mgf`). Only FASST can search USIs, MGF spectra and MassQL queries: the
+StructureMASST page switches to it for them, and on the LifeMASST and GeoMASST
+pages it is chosen under "Advanced search options".
+
+The popover offers an example of each (`static/examples/`, what each holds on
+hover). The times are this server's, with the database's blocks in memory:
+- `structuremasst_batch_example.csv`, on every page: eleven rows from drugs
+  (carbamazepine), bacteria (desferrioxamine B, acyl homoserine lactones),
+  algae and cyanobacteria (mycosporine-like amino acids), fungi (aflatoxin B1),
+  plants (ferulic acid, genistein, chlorins), the gut (indole-3-propionic acid),
+  personal care (avobenzone) and industry (PFOS), with each kind of library
+  search: exact, Tanimoto similarity, substructure by a SMARTS pattern, with an
+  allowed element difference (C: acyl chains of other lengths) and with a fixed
+  formula (C11H11NO2), and class (Chlorins). On the StructureMASST page "Get
+  Available Spectra" takes 23 s and the FASSTrecords search 20 s, and ferulic
+  acid has spectra of synthesis libraries set aside. GeoMASST maps 3,667 samples
+  of 8 of the queries in 23 s (desferrioxamine B, aflatoxin B1 and the acyl
+  homoserine lactones match no sample with coordinates and an environment
+  material); LifeMASST takes 73 s.
+- `structuremasst_batch_example_usi_massql.csv`, on the StructureMASST page: a
+  GNPS library spectrum and a raw data scan (shinorine in a *Nostoc* culture,
+  MSV000078891) by their USIs, and two queries of the MassQL Compendium (acyl
+  homoserine lactones, cupriachelins). FASST searches them in 11 s.
+- `structuremasst_batch_example.mgf`, on the StructureMASST page: eight GNPS
+  library spectra of seven molecules in both ion modes, desferrioxamine B's two
+  under one NAME. FASST searches them in 12 s.
+
+### Synthesis libraries
+
+The spectra of libraries made by chemical synthesis are left out unless asked
+for: those whose `GNPS_library_membership` names SYNTHESIS, the multiplexed
+synthesis library's partitions (`MULTIPLEX-SYNTHESIS-LIBRARY-ALL-…` and
+`-FILTERED-…`, about 760,000 spectra) and `GNPS-SYNTHESIS-CARNITINES`
+(`library::synthesis_library`). Every library search (exact, substructure,
+similarity, class) sets them aside for each molecule as the spectra arrive
+(`Group::synthesis`, filled by `library_groups` when the search has
+`exclude_synthesis`), where they are neither listed nor searched.
+
+On the StructureMASST page, a molecule's spectra that include any of them have
+the box "Exclude synthesis libraries (516 spectra)", ticked, next to "Remove
+selected spectra" and "Keep only selected spectra". Unticked, the molecule's
+synthesis spectra join its other spectra, in the table and in the raw data
+search; ticked, they are set aside again (`/api/library/synthesis`,
+`workflows::synthesis_action`). The session keeps the choice, and spectra a later
+search adds for the molecule follow it. The query's heading says how many
+spectra are set aside: "Retrieved 392 spectra for molecule (…), leaving out 516
+of synthesis libraries." (ferulic acid). A molecule with synthesis spectra only
+keeps its tab, with an empty table and the box. "Remove selected spectra" leaves
+the set-aside spectra as they are; "Keep only selected spectra" keeps only the
+ones selected, so none stay aside. Removing or splitting molecules takes their
+set-aside spectra along.
+
+On the LifeMASST and GeoMASST pages, whose searches go on to the raw data at once,
+the box is a search option under "Advanced search options", ticked; unticked, a
+link says so with `synthesis=include`. A query whose spectra are all in synthesis
+libraries is named in a note and not searched. Neither page shows the box for a
+USI or a MassQL query, which have no library spectra. The server sets synthesis
+spectra aside only when the search asks for it (`exclude_synthesis`), as the
+pages do.
+
+### The raw data results
+
+The raw data results have a tab per molecule or MassQL query, each with a Sankey
+diagram of its matching samples and their table. The diagram's four columns are
+chosen above it, or with one of its suggested views; both offer only columns in
+which some row has a value, none where every row says "missing value"
+(`emptyColumns` in `static/common.js`, the rule by which the table hides such
+columns: see Big tables). Where a choice kept from before names a column without
+values, the first column offered and not chosen yet takes its place.
+
+When a raw data search ends, the page shows the Sankey diagram of the tab open,
+with its column choices at the top of the window (`showRawSankey` in
+`static/app.js`). While it builds its parts anew, the page keeps its height
+(`loadState`), so the window stays where it is until then.
+
+### Several molecules or queries: the Consensus tab
+
+When more than one molecule or query matched, a first tab, "Consensus", shows
+all of them together: its Sankey starts with the molecule or query
+(`query_name`), then body part, division and organism
+(`query_name → UBERONBodyPartName → NCBIDivision → NCBITaxonomy`), and the other
+suggested views and columns can be chosen as in the other tabs. Its table has
+every result set's rows, `query_name` first and every column any of them has: a
+sample that several molecules matched has a row for each. The server makes that
+table once after each change of the results (`all_results` in
+`src/workflows.rs`, kept in the session's memory but not saved); a big one comes
+in pages as any big table does. Rows are removed or kept in the molecules' own
+tabs, so the Consensus tab has no row actions.
+
 ### Saving plots
 
 - **Sankey diagrams** (StructureMASST): "⬇ SVG" and "⬇ PNG" under each diagram
   (`plot()` in `static/app.js`), named after the query and what it shows
-  (`sankey_<query>_library_spectra`, `sankey_<query>_<the four columns>`); the PNG
+  (`sankey_<query>_library_spectra`, `sankey_<query>_<the four columns>`, and
+  `sankey_all_<the four columns>` in the Consensus tab); the PNG
   is three times the size on screen. The Plotly toolbar's camera saves the same
   SVG; its select tools are left out (they do nothing on a Sankey).
 - **LifeMASST's tree viewer**: "HTML", "Print", "SVG" and "PNG" at its top right,
@@ -379,7 +491,8 @@ The raw data results hide the columns in which no row has a value, where every
 row says "missing value" (how ReDU marks metadata that was not given): usually
 15 to 23 of their 79 columns. Next to the row count it says how many are hidden,
 and pointing at that lists them. The CSV download still has them; the column
-choice for selecting rows by value leaves them out (`hideEmpty` of `makeTable`).
+choice for selecting rows by value leaves them out (`hideEmpty` of `makeTable`),
+as do the column choices of the Sankey diagram above the table.
 
 ### Scores in FASST mode
 
@@ -409,18 +522,36 @@ server's address is registered with the FASST operators as a collaborator.
 The search input also takes a MassQL query: typed into the MassQL box, picked
 from the MassQL Compendium in the list under it, or as a batch CSV row whose
 query starts with `QUERY` (or whose `type` is `massql`). FASST2 runs it as
-written over all the public raw data it indexes (`/api/v2/massql`,
-`src/fasst.rs`): the query's own conditions decide what matches, so it has no
-library spectra, only FASST mode searches it, and the score, peak, tolerance and
-modification settings do not apply to it. A query is named by its first comment
-line (`# caffeine`), otherwise `MassQL_Query`, and is a result set of its own: a
-name a molecule or another query already uses gets a number (`MassQL_Query_2`).
-As in MassQL, a query can join up to 10 queries with `|||` and finds what any of
-them finds: they run one after the other, each a FASST2 run, and a scan two of
-them match counts once, with what the first of them matched.
+written over all the public raw data it indexes (`src/fasst.rs`): the query's
+own conditions decide what matches, so it has no library spectra, only FASST
+mode searches it, and the score, peak, tolerance and modification settings do
+not apply to it. A query is named by its first comment line (`# caffeine`),
+otherwise `MassQL_Query`, and is a result set of its own: a name a molecule or
+another query already uses gets a number (`MassQL_Query_2`). As in MassQL, a
+query can join up to 10 queries with `|||` and finds what any of them finds: a
+scan two of them match counts once, with what the first of them matched.
+
+Every scan a query matches counts. For a server whose address is registered with
+the FASST operators as a collaborator, FASST2 exports them all
+(`POST /api/v2/export`, kind `massql_batch`: one pass over the index for all the
+queries a query joins), as Parquet parts of up to a million scans.
+StructureMASST downloads each part as soon as FASST2 lists it, while the search
+goes on, and DuckDB reads the parts into one row per file: the file's first
+matching scan and how many of its scans matched. The parts stay on disk
+(`cache/massql_export`) only while they are read. Caffeine's fragment
+(`MS2PREC=195.0877 AND MS2PROD=138.0662`) matches 1.4 million scans in 105,000
+files, 47,000 samples with ReDU metadata; the search takes about 25 seconds.
+FASST2 exports at most 100,000,000 scans of a search and stops one after 4
+hours; `FASST_MASSQL_MAX_MATCHES` keeps fewer of each query. Other clients get
+FASST2's MassQL jobs (`/api/v2/massql`, one per query joined), which return the
+first 100,000 matching scans in the index at most (fewer with
+`FASST_MASSQL_MAX_MATCHES`) and stop after 15 minutes: StructureMASST uses them
+when FASST2 refuses it an export, and asks for none again until it restarts.
+When a limit cuts a search short, the results are the samples of the scans found
+until then, and the page says so.
 
 Its results are a molecule's: a row per sample with ReDU metadata, for the first
-of the sample's scans FASST2 returned, with what that scan matched (`MassQL
+of the sample's matching scans in the index, with what that scan matched (`MassQL
 Match`: the observed m/z of each condition and, for a fragment, its relative
 intensity), how many `MS2PROD` conditions it met (`Matched Fragments`) and how
 many of the sample's scans matched (`Matching Scans`); for a query of several,
@@ -434,15 +565,13 @@ FASST2 runs only selective queries of MS2 scans (it stores no MS1 scans):
 product ion windows of at most 10 Da together, or precursor windows of at most 2
 Da. It does not run neutral loss (`MS2NL`) conditions yet (December 2026), and
 says so when it refuses a query. A query sees the peaks FASST2 keeps of each
-spectrum, the 6 largest per 50 Da with none within 17 Da of the precursor.
-FASST2 returns at most 100,000 matching scans (`FASST_MASSQL_MAX_MATCHES`) and
-stops a query after 15 minutes; the results are then the samples of the scans
-found until then, and the page says so. It also shows FASST2's own warnings,
-except its note that queries see the stored peaks, which the MassQL box's help
-gives.
-Clients that are not FASST collaborators may run one MassQL query at a time
-(`GET /api/v2/limits`); StructureMASST queues its users' queries to stay within
-that.
+spectrum, the 6 largest per 50 Da with none within 17 Da of the precursor. The
+page shows FASST2's own warnings, except its note that queries see the stored
+peaks, which the MassQL box's help gives. FASST2 makes two exports at a time for
+all its clients and starts the next when one ends; meanwhile the page says the
+search waits for FASST2. Clients that are not FASST collaborators may run one
+MassQL job at a time (`GET /api/v2/limits`); StructureMASST queues its users'
+queries to stay within that.
 
 The MassQL box is one line high, as the other boxes of the search input; clicked,
 it opens over their row as a larger editor, with a list under it that offers the
@@ -561,6 +690,20 @@ search's own thresholds are the lowest settings.
   and the tree viewer paints the finest level left, under "Filter rows". A MassQL
   query's matches have no pairs, so the tree paints them at every setting; a tree
   of MassQL queries alone has no sliders.
+
+A search from the GeoMASST page keeps only the matched samples its map can draw,
+the ones with coordinates on the globe and an environment material
+(`geomasst::mappable`, the rule by which the map leaves out the rest), as early as
+each kind of search allows: FASSTrecords before it builds the samples' table
+(`Samples::Mappable` in `records::search`), MassQL before its results are made,
+FASST last (after "only analogues found where the parent was", which counts all
+of the parent's samples). Mapping the session's StructureMASST results applies
+the same rule. The map is the one all samples give, and its caption counts the
+samples on it. For cholic acid (21.3 million FASSTrecords matches in 127,235
+samples, 3,299 of them on the map) the search took 16 s instead of 65 s, with
+the database's blocks in memory both times. A search stored before the page kept
+only these samples is stored again without the others the first time it is
+reused.
 
 A search started on these pages is stored in the session and reused while its
 input and settings stay the same. A name typed and not yet looked up is looked

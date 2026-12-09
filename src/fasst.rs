@@ -21,11 +21,13 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
 use crate::links::py_quote_plus;
+use crate::pyfmt::thousands;
 use crate::redu::Redu;
 use crate::table::{format_float, value_as_f64, value_as_i64, value_to_string, Table};
 
@@ -52,10 +54,16 @@ pub const MASSQL_MATCH: &str = "MassQL Match";
 /// The number of MS2PROD conditions a MassQL match met.
 pub const MATCHED_FRAGMENTS: &str = "Matched Fragments";
 
-/// The most scans one MassQL query returns: FASST2's own limit, 100,000, unless
-/// FASST_MASSQL_MAX_MATCHES asks for fewer.
+/// The most scans one MassQL job returns (servers FASST2 makes no exports for):
+/// FASST2's own limit, 100,000, unless FASST_MASSQL_MAX_MATCHES asks for fewer.
 pub fn massql_max_matches() -> i64 {
-    std::env::var("FASST_MASSQL_MAX_MATCHES").ok().and_then(|v| v.trim().parse().ok()).filter(|n: &i64| *n > 0).map_or(100_000, |n| n.min(100_000))
+    export_max_matches().map_or(100_000, |n| n.min(100_000))
+}
+
+/// The most scans a MassQL export keeps per query: every one unless
+/// FASST_MASSQL_MAX_MATCHES sets a limit (FASST2 exports at most 100,000,000).
+pub fn export_max_matches() -> Option<i64> {
+    std::env::var("FASST_MASSQL_MAX_MATCHES").ok().and_then(|v| v.trim().parse().ok()).filter(|n: &i64| *n > 0)
 }
 
 /// MassQL jobs at once when FASST does not say: its limit for the public.
@@ -64,6 +72,8 @@ const MASSQL_PUBLIC_IN_FLIGHT: usize = 1;
 const MASSQL_MAX_WAIT: Duration = Duration::from_secs(960);
 /// How long FASST2 may leave a MassQL job's status unanswered.
 const MASSQL_UNCLEAR: Duration = Duration::from_secs(120);
+/// How long a MassQL export is followed (FASST2 stops one after 4 hours itself).
+const EXPORT_MAX_WAIT: Duration = Duration::from_secs(4 * 3600 + 1800);
 const MAX_BACKOFF: f64 = 30.0;
 const MAX_INTERVAL: f64 = 5.0;
 /// Adducts the ModiFinder app (apps.gnps2.org/modifinder) computes right: it knows
@@ -126,6 +136,19 @@ impl std::fmt::Display for Expired {
 }
 
 impl std::error::Error for Expired {}
+
+/// FASST2 makes no exports for this server (it is not a FASST collaborator, or
+/// the FASST2 server has no exports).
+#[derive(Debug)]
+struct ExportRefused(String);
+
+impl std::fmt::Display for ExportRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for ExportRefused {}
 
 /// Seconds from a Retry-After header (delta-seconds or an HTTP date).
 fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<f64> {
@@ -285,6 +308,11 @@ pub struct MassqlOutcome {
     /// what FASST2 says about how it ran the queries (e.g. that it sees the
     /// stored peaks only), each once
     pub warnings: Vec<String>,
+    /// the scans came from an export of every match (else from MassQL jobs,
+    /// which return at most 100,000 per query)
+    pub exported: bool,
+    /// the export stopped at FASST2's limit of this many scans in all
+    pub export_cut: Option<i64>,
 }
 
 /// A run of a MassQL query that FASST2 did not complete.
@@ -312,6 +340,12 @@ pub struct Fasst {
     /// the last health check that passed
     healthy_at: Mutex<Option<Instant>>,
     massbank_dir: PathBuf,
+    /// where MassQL exports are read (their parts, and what DuckDB spills)
+    export_dir: PathBuf,
+    /// FASST2 refused this server an export: MassQL queries go to its jobs
+    exports_refused: AtomicBool,
+    /// exports combined one at a time (DuckDB's memory)
+    reduce_turn: Semaphore,
 }
 
 impl Fasst {
@@ -336,7 +370,21 @@ impl Fasst {
             massql_slots: OnceCell::new(),
             healthy_at: Mutex::new(None),
             massbank_dir,
+            export_dir: std::env::temp_dir().join("structuremasst_massql_export"),
+            exports_refused: AtomicBool::new(false),
+            reduce_turn: Semaphore::new(1),
         })
+    }
+
+    /// Where MassQL exports are read (the server's cache folder).
+    pub fn with_export_dir(mut self, dir: PathBuf) -> Self {
+        self.export_dir = dir;
+        self
+    }
+
+    /// Removes what MassQL exports left behind (at start: none is being read).
+    pub fn clear_exports(&self) {
+        let _ = std::fs::remove_dir_all(&self.export_dir);
     }
 
     /// Submit with the shared pacing, retrying 429/503 answers.
@@ -1084,7 +1132,7 @@ impl Fasst {
     /// which of them matched its scan.
     pub async fn massql_matches(
         &self,
-        redu: &Redu,
+        redu: &Arc<Redu>,
         query: &str,
         database: &str,
         max_matches: i64,
@@ -1135,25 +1183,359 @@ impl Fasst {
                 }
             }
         }
-        let scans = hits.len();
-        // how many scans of each sample matched (copies of a file count as the file)
-        let files: Vec<String> = hits.iter().filter_map(|h| h["USI"].as_str()?.split_once(":scan:").map(|(f, _)| f.to_string())).collect();
-        let to_redu = align_files_to_redu(&files, redu);
-        let sample = |h: &Value| h["USI"].as_str().and_then(|u| u.split_once(":scan:")).map(|(f, _)| to_redu.get(f).cloned().unwrap_or_else(|| f.to_string()));
-        let mut per_sample: HashMap<String, usize> = HashMap::new();
-        for h in &hits {
-            if let Some(s) = sample(h) {
-                *per_sample.entry(s).or_default() += 1;
-            }
-        }
-        for h in hits.iter_mut() {
-            let n = sample(h).and_then(|s| per_sample.get(&s).copied()).unwrap_or(1);
-            h["Matching Scans"] = json!(n);
-        }
-        o.table = if hits.is_empty() { Table::default() } else { add_redu(vec![(query.to_string(), hits)], redu, None) };
-        o.scans = scans;
+        o.scans = hits.len();
+        let (query, redu) = (query.to_string(), redu.clone());
+        o.table = tokio::task::spawn_blocking(move || massql_samples(hits.into_iter().map(|h| (h, 1)).collect(), &query, &redu)).await?;
         Ok(o)
     }
+
+    /// The samples of a MassQL query's matching scans: every one of them from a
+    /// bulk export (`massql_export`), which FASST2 makes for FASST collaborators;
+    /// on other servers from its MassQL jobs (`massql_matches`), at most 100,000
+    /// scans per query. Once FASST2 refuses this server an export, the jobs it is.
+    pub async fn massql_search(&self, redu: &Arc<Redu>, query: &str, database: &str, progress: &(dyn Fn(String) + Send + Sync)) -> Result<MassqlOutcome> {
+        if !self.exports_refused.load(AtomicOrdering::Relaxed) {
+            match self.massql_export(redu, query, database, progress).await {
+                Err(e) if e.is::<ExportRefused>() => {
+                    self.exports_refused.store(true, AtomicOrdering::Relaxed);
+                    tracing::warn!("FASST2 makes no MassQL exports for this server ({e}): its MassQL jobs return at most {} scans per query", massql_max_matches());
+                }
+                done => return done,
+            }
+        }
+        self.massql_matches(redu, query, database, massql_max_matches(), progress).await
+    }
+
+    /// Every scan a MassQL query matches, from a bulk export (POST /api/v2/export,
+    /// kind massql_batch): FASST2 searches the index once for all the queries the
+    /// query joins with `|||` and writes their matching scans as Parquet parts,
+    /// which are downloaded as it lists them, while it searches on. DuckDB then
+    /// makes one row per file of them (`reduce_export`), and those one row per
+    /// ReDU sample, as for MassQL jobs.
+    async fn massql_export(&self, redu: &Arc<Redu>, query: &str, database: &str, progress: &(dyn Fn(String) + Send + Sync)) -> Result<MassqlOutcome> {
+        let joined = crate::validate::massql_joined(query);
+        let n = joined.len();
+        let mut body = json!({"kind": "massql_batch", "library": database, "queries": joined, "format": "parquet"});
+        if let Some(cap) = export_max_matches() {
+            body["max_matches_per_query"] = json!(cap);
+        }
+        progress("submitting the query to FASST2".into());
+        let job = self.submit(|| self.export_submit(&body, n)).await?;
+        let mut run = ExportRun::new(self, &job)?;
+        let start = Instant::now();
+        let mut interval = 1.0; // FASST asks for at most one status poll per second
+        let mut unclear_since: Option<Instant> = None;
+        let end = loop {
+            let st = self.massql_status(&job).await;
+            match st["status"].as_str().unwrap_or("UNKNOWN") {
+                "COMPLETED" | "FAILED" | "CANCELLED" => break st,
+                "EXPIRED" | "NOT_FOUND" => bail!("FASST2 dropped the MassQL search before it could be read. Please search again."),
+                "PENDING" => {
+                    unclear_since = None;
+                    progress("waiting for FASST2 to start the search (it runs a few at once)".into());
+                }
+                "RUNNING" => {
+                    unclear_since = None;
+                    let e = &st["export"];
+                    let share = match (value_as_i64(&e["shards"]["done"]), value_as_i64(&e["shards"]["total"])) {
+                        (Some(d), Some(t)) if t > 0 => format!(", {}% of the index searched", d * 100 / t),
+                        _ => String::new(),
+                    };
+                    progress(format!("{} matching scans so far{share}", thousands(value_as_i64(&e["found"]).unwrap_or(0))));
+                    // the parts it has written: downloaded while it searches on
+                    run.fetch(&e["parts"], progress).await?;
+                }
+                "WAIT" => {}
+                _ => {
+                    let since = *unclear_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > MASSQL_UNCLEAR {
+                        let said = st.get("error").filter(|e| truthy(e)).map(value_to_string).unwrap_or_else(|| st.to_string());
+                        bail!("FASST2 gave no status for the MassQL search for {} s ({said}).", MASSQL_UNCLEAR.as_secs());
+                    }
+                }
+            }
+            if start.elapsed() > EXPORT_MAX_WAIT {
+                bail!("FASST2 did not finish the MassQL search in {} hours.", EXPORT_MAX_WAIT.as_secs() / 3600);
+            }
+            tokio::time::sleep(Duration::from_secs_f64(interval)).await;
+            interval = (interval * 1.5).min(MAX_INTERVAL);
+        };
+        let e = &end["export"];
+        run.fetch(&e["parts"], progress).await?;
+        let mut o = MassqlOutcome { joined: n, exported: true, max_matches: export_max_matches(), ..Default::default() };
+        let status = end["status"].as_str().unwrap_or_default();
+        if status != "COMPLETED" {
+            // a failed or cancelled export keeps the parts it closed
+            let error = end.get("error").or_else(|| e.get("error")).filter(|v| truthy(v)).map(value_to_string);
+            let timeout = error.as_deref().is_some_and(|t| t.contains("timeout") || t.contains("timed out"));
+            o.stopped.push(MassqlStop { query: 0, status: status.to_string(), stop_reason: timeout.then(|| "timeout".into()), error });
+        }
+        for q in e["per_query"].as_array().into_iter().flatten() {
+            if q["truncated"].as_bool() == Some(true) {
+                o.truncated.extend(value_as_i64(&q["index"]).map(|i| i as usize + 1));
+            }
+        }
+        // FASST2 stopped writing at its limit of rows (100,000,000)
+        if !e["truncated_query"].is_null() || (e["truncated"].as_bool() == Some(true) && o.truncated.is_empty()) {
+            o.export_cut = Some(value_as_i64(&e["max_rows"]).unwrap_or(100_000_000));
+        }
+        progress(format!("combining {} matching scans by sample", thousands(value_as_i64(&e["rows"]).unwrap_or(0))));
+        let t = Instant::now();
+        let files = {
+            let _turn = self.reduce_turn.acquire().await?;
+            let (dir, temp) = (run.dir.clone(), self.export_dir.join("duckdb_tmp"));
+            tokio::task::spawn_blocking(move || reduce_export(&dir, &temp, n)).await??
+        };
+        run.finish().await;
+        let reduced = t.elapsed().as_secs_f64();
+        // half a million files take seconds: not on the server's async threads
+        let (query, redu) = (query.to_string(), redu.clone());
+        let (scans, files, table) = tokio::task::spawn_blocking(move || {
+            let mut scans = 0;
+            let mut hits = Vec::with_capacity(files.len());
+            for f in files {
+                scans += f.scans;
+                let Some(mut h) = massql_hit(&f.row, &query) else { continue };
+                if n > 1 {
+                    h[MASSQL_MATCH] = json!(format!("query {}: {}", f.query + 1, h[MASSQL_MATCH].as_str().unwrap_or_default()));
+                }
+                hits.push((h, f.scans));
+            }
+            (scans, hits.len(), massql_samples(hits, &query, &redu))
+        })
+        .await?;
+        (o.scans, o.table) = (scans, table);
+        tracing::info!(
+            "FASST2 MassQL export: {} scans in {} parts; {files} files ({reduced:.1}s), {} samples ({:.1}s)",
+            o.scans,
+            run.have.len(),
+            o.table.len(),
+            t.elapsed().as_secs_f64() - reduced
+        );
+        Ok(o)
+    }
+
+    async fn export_submit(&self, body: &Value, n: usize) -> Result<Value> {
+        let r = self.http.post(format!("{}/api/v2/export", self.host)).json(body).timeout(Duration::from_secs(60)).send().await?;
+        let status = r.status().as_u16();
+        match status {
+            429 | 503 => {
+                let retry_after = retry_after(r.headers());
+                let text = error_text(r).await;
+                Err(HttpStatus { status, retry_after, text }.into())
+            }
+            // not a collaborator (403), or a FASST2 without exports
+            403 | 404 | 405 | 501 => Err(ExportRefused(format!("HTTP {status}: {}", error_text(r).await)).into()),
+            422 => {
+                // the queries it cannot run, each in its own words; nothing ran
+                let text = r.text().await.unwrap_or_default();
+                let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                let which = |i: i64| if n > 1 { format!("query {} of {n} of this MassQL query", i + 1) } else { "this MassQL query".into() };
+                let said: Vec<String> = v["errors"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|e| format!("FASST2 cannot run {}: {}", which(value_as_i64(&e["index"]).unwrap_or(0)), value_to_string(&e["error"])))
+                    .collect();
+                let said = if said.is_empty() { format!("FASST2 cannot run this MassQL query: {}", v.get("error").map(value_to_string).unwrap_or(text)) } else { said.join(" ") };
+                Err(Rejected(said).into())
+            }
+            s if s >= 400 => Err(anyhow!("FASST2 could not start the MassQL search (HTTP {s}): {}", error_text(r).await)),
+            _ => Ok(r.json().await?),
+        }
+    }
+}
+
+/// One row per ReDU sample of a MassQL query's matching scans (`hits`, each with
+/// the number of scans it stands for: one, or all a file's for the file's first
+/// scan), as `add_redu` makes of spectrum matches: a sample's row is its first
+/// hit's, with how many of the sample's scans matched (`Matching Scans`); copies
+/// of a file count as the file. Each file's sample is found once, and only a
+/// sample's first hit goes on to `add_redu`.
+fn massql_samples(hits: Vec<(Value, usize)>, query: &str, redu: &Redu) -> Table {
+    let files: Vec<Option<String>> = hits.iter().map(|(h, _)| h["USI"].as_str().and_then(|u| u.split_once(":scan:")).map(|(f, _)| f.to_string())).collect();
+    let named: Vec<String> = files.iter().flatten().cloned().collect();
+    let to_redu = align_files_to_redu(&named, redu);
+    drop(named);
+    // each sample's first hit (none for a file without ReDU metadata) and the scans of all its hits
+    let mut first: HashMap<&str, Option<usize>> = HashMap::new();
+    let mut scans = vec![0usize; hits.len()];
+    for (i, f) in files.iter().enumerate() {
+        let Some(f) = f else { continue };
+        let sample = to_redu.get(f).unwrap_or(f).as_str();
+        if let Some(at) = *first.entry(sample).or_insert_with(|| redu.has_usi(sample).then_some(i)) {
+            scans[at] += hits[i].1;
+        }
+    }
+    let firsts: HashSet<usize> = first.into_values().flatten().collect();
+    let hits: Vec<Value> = hits
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| firsts.contains(i))
+        .map(|(i, (mut h, _))| {
+            h["Matching Scans"] = json!(scans[i]);
+            h
+        })
+        .collect();
+    if hits.is_empty() { Table::default() } else { add_redu_aligned(vec![(query.to_string(), hits)], redu, None, Some(&to_redu)) }
+}
+
+/// A MassQL export being read: the parts downloaded so far, in a folder of their
+/// own, removed with it. Dropped before `finish` (the search failed or was
+/// abandoned here), it also cancels the export at FASST2.
+struct ExportRun {
+    http: reqwest::Client,
+    host: String,
+    /// /api/v2/jobs/{id}: its status, and DELETE cancels or deletes it
+    status_url: String,
+    /// /api/v2/jobs/{id}/files: its parts are under it
+    files_url: String,
+    dir: PathBuf,
+    have: HashSet<String>,
+    finished: bool,
+}
+
+impl ExportRun {
+    fn new(f: &Fasst, job: &Value) -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = f.export_dir.join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, AtomicOrdering::Relaxed)));
+        std::fs::create_dir_all(&dir).with_context(|| format!("cannot make {}", dir.display()))?;
+        let url = |k: &str| job[k].as_str().unwrap_or_default().to_string();
+        Ok(ExportRun { http: f.http.clone(), host: f.host.clone(), status_url: url("status_url"), files_url: url("result_url"), dir, have: HashSet::new(), finished: false })
+    }
+
+    /// Downloads the parts in `parts` (FASST2's listing) it does not have yet.
+    async fn fetch(&mut self, parts: &Value, progress: &(dyn Fn(String) + Send + Sync)) -> Result<()> {
+        for p in parts.as_array().into_iter().flatten() {
+            let Some(name) = p["name"].as_str() else { continue };
+            if self.have.contains(name) {
+                continue;
+            }
+            // a plain file name: it becomes a path here and in the URL
+            if !name.ends_with(".parquet") || name.starts_with('.') || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
+                bail!("FASST2 listed a part of the MassQL search named {name:?}.");
+            }
+            progress(format!("downloading the matching scans (part {})", self.have.len() + 1));
+            let mut tries = 0;
+            loop {
+                match self.download(name, value_as_i64(&p["bytes"])).await {
+                    Ok(()) => break,
+                    Err(e) if tries < 2 => {
+                        tries += 1;
+                        tracing::info!("FASST2 export part {name}: {e:#}; downloading it again");
+                    }
+                    Err(e) => return Err(e.context(format!("could not download part {name} of the MassQL search from FASST2"))),
+                }
+            }
+            self.have.insert(name.to_string());
+        }
+        Ok(())
+    }
+
+    async fn download(&self, name: &str, bytes: Option<i64>) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let mut r = self.http.get(format!("{}{}/{name}", self.host, self.files_url)).timeout(Duration::from_secs(3600)).send().await?;
+        if !r.status().is_success() {
+            bail!("HTTP {}", r.status().as_u16());
+        }
+        let mut out = tokio::fs::File::create(self.dir.join(name)).await?;
+        let mut got: i64 = 0;
+        while let Some(chunk) = r.chunk().await? {
+            got += chunk.len() as i64;
+            out.write_all(&chunk).await?;
+        }
+        out.flush().await?;
+        match bytes {
+            Some(b) if b != got => bail!("{got} of its {b} bytes arrived"),
+            _ => Ok(()),
+        }
+    }
+
+    /// Read: FASST2 may delete the export now (it would keep it an hour).
+    async fn finish(&mut self) {
+        self.finished = true;
+        if let Err(e) = self.http.delete(format!("{}{}", self.host, self.status_url)).timeout(Duration::from_secs(15)).send().await {
+            tracing::info!("could not delete a FASST2 export: {e}");
+        }
+    }
+}
+
+impl Drop for ExportRun {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+        if !self.finished {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let (http, url) = (self.http.clone(), format!("{}{}", self.host, self.status_url));
+                rt.spawn(async move {
+                    let _ = http.delete(url).timeout(Duration::from_secs(15)).send().await;
+                });
+            }
+        }
+    }
+}
+
+/// A file's first matching scan in a MassQL export (a MassqlRow), which query
+/// (from 0) it is of, and how many scans of the file matched.
+struct ExportFile {
+    row: Value,
+    query: usize,
+    scans: usize,
+}
+
+/// One row per file of the scans in an export's parts (`dir`): its first scan,
+/// by query, then by FASST2's spectrum id (the order MassQL jobs return scans
+/// in), and how many of its scans matched, a scan several of the `joined`
+/// queries match counting once, as the first of them. DuckDB reads the parts and
+/// spills to `temp` what does not fit its memory; a query of tens of millions of
+/// scans takes seconds.
+fn reduce_export(dir: &Path, temp: &Path, joined: usize) -> Result<Vec<ExportFile>> {
+    let mut parts: Vec<PathBuf> = std::fs::read_dir(dir)?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "parquet")).collect();
+    if parts.is_empty() {
+        return Ok(Vec::new());
+    }
+    parts.sort();
+    std::fs::create_dir_all(temp)?;
+    let c = crate::db::scratch_connection(temp)?;
+    let list: Vec<String> = parts.iter().map(|p| format!("'{}'", p.to_string_lossy().replace('\'', "''"))).collect();
+    let src = format!("read_parquet([{}])", list.join(", "));
+    let file = "split_part(usi, ':scan:', 1)";
+    let sql = if joined > 1 {
+        // a scan several of the queries match counts once: the scans first, then the files
+        format!(
+            "WITH scans AS (SELECT any_value({file}) AS f, spectrum_id, min(query_index) AS q FROM {src} WHERE usi <> '' GROUP BY spectrum_id), \
+                  per_file AS (SELECT count(*) AS n, min({{'q': q, 's': spectrum_id}}) AS first FROM scans GROUP BY f) \
+             SELECT p.n, r.query_index::UBIGINT, r.usi, r.precursor_mz::DOUBLE, r.rt::DOUBLE, r.charge::INTEGER, r.polarity, r.x::DOUBLE, r.matched::VARCHAR \
+             FROM per_file p JOIN {src} r ON r.spectrum_id = p.first.s AND r.query_index = p.first.q \
+             ORDER BY p.first"
+        )
+    } else {
+        // one query: each row is a scan, and one pass makes the files (twice as fast)
+        let row = "{'q': query_index::UBIGINT, 'usi': usi, 'pmz': precursor_mz::DOUBLE, 'rt': rt::DOUBLE, 'charge': charge::INTEGER, \
+                   'pol': polarity, 'x': x::DOUBLE, 'm': matched::VARCHAR}";
+        format!(
+            "SELECT n, r.q, r.usi, r.pmz, r.rt, r.charge, r.pol, r.x, r.m FROM \
+               (SELECT count(*) AS n, arg_min({row}, spectrum_id) AS r, min(spectrum_id) AS k FROM {src} WHERE usi <> '' GROUP BY {file}) \
+             ORDER BY k"
+        )
+    };
+    let mut stmt = c.prepare(&sql).context("could not read FASST2's MassQL export")?;
+    let rows = stmt.query_map([], |r| {
+        let matched: Option<String> = r.get(8)?;
+        Ok(ExportFile {
+            scans: r.get::<_, i64>(0)? as usize,
+            query: r.get::<_, u64>(1)? as usize,
+            row: json!({
+                "usi": r.get::<_, String>(2)?,
+                "precursor_mz": r.get::<_, Option<f64>>(3)?,
+                "rt": r.get::<_, Option<f64>>(4)?,
+                "charge": r.get::<_, Option<i32>>(5)?,
+                "polarity": r.get::<_, Option<String>>(6)?,
+                "x": r.get::<_, Option<f64>>(7)?,
+                "matched": matched.and_then(|m| serde_json::from_str::<Value>(&m).ok()).unwrap_or_else(|| json!([])),
+            }),
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>().context("could not read FASST2's MassQL export")
 }
 
 /// One matching scan of a MassQL query (a `MassqlRow`) as a hit row: the scan,
@@ -1391,36 +1773,46 @@ fn align_files_to_redu(files: &[String], redu: &Redu) -> HashMap<String, String>
     }
     let exact: HashSet<&str> = uniq.iter().filter(|u| redu.has_usi(u)).map(|u| u.as_str()).collect();
     let keys: Vec<(&String, Option<FileKey>)> = uniq.iter().map(|u| (*u, file_key(u))).collect();
-    let datasets: HashSet<&str> = keys.iter().filter(|(u, k)| k.is_some() && !exact.contains(u.as_str())).map(|(_, k)| k.as_ref().unwrap().dataset.as_str()).collect();
-    if datasets.is_empty() {
+    // the dataset and file name of each file not in ReDU as it is
+    let mut wanted: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for (u, k) in &keys {
+        if let Some(k) = k.as_ref().filter(|_| !exact.contains(u.as_str())) {
+            wanted.entry(k.dataset.as_str()).or_default().insert(k.name.as_str());
+        }
+    }
+    if wanted.is_empty() {
         return mapping;
     }
-    // ReDU files of those datasets, by (dataset, file name)
-    let mut redu_by_name: HashMap<(String, String), Vec<(String, FileKey)>> = HashMap::new();
-    for ds in &datasets {
+    // the ReDU files of those datasets with such a name, by (dataset, file name)
+    let mut redu_by_name: HashMap<(&str, &str), Vec<(String, FileKey)>> = HashMap::new();
+    for ds in wanted.keys() {
         for &r in redu.rows_in_dataset(ds) {
             let u = redu.usi(r);
-            if let Some(k) = file_key(&u) {
-                redu_by_name.entry((k.dataset.clone(), k.name.clone())).or_default().push((u, k));
+            let Some(k) = file_key(&u) else { continue };
+            let Some((&dataset, names)) = wanted.get_key_value(k.dataset.as_str()) else { continue };
+            if let Some(&name) = names.get(k.name.as_str()) {
+                redu_by_name.entry((dataset, name)).or_default().push((u, k));
             }
         }
     }
-    let mut matched_by_name: Vec<((String, String), Vec<(&String, FileKey)>)> = Vec::new();
-    let mut index: HashMap<(String, String), usize> = HashMap::new();
+    // the files of each (dataset, file name), in the order met
+    type SameName<'a> = ((&'a str, &'a str), Vec<(&'a String, &'a FileKey)>);
+    let mut matched_by_name: Vec<SameName> = Vec::new();
+    let mut index: HashMap<(&str, &str), usize> = HashMap::new();
     for (u, k) in &keys {
         if let Some(k) = k {
-            let key = (k.dataset.clone(), k.name.clone());
-            let i = *index.entry(key.clone()).or_insert_with(|| {
+            let key = (k.dataset.as_str(), k.name.as_str());
+            let i = *index.entry(key).or_insert_with(|| {
                 matched_by_name.push((key, Vec::new()));
                 matched_by_name.len() - 1
             });
-            matched_by_name[i].1.push((u, k.clone()));
+            matched_by_name[i].1.push((u, k));
         }
     }
     let fit = |fk: &FileKey, rk: &FileKey| -> f64 { if fk.path == rk.path { f64::INFINITY } else { fk.folders.intersection(&rk.folders).count() as f64 } };
     for (key, same_name) in &matched_by_name {
         let Some(redu_files) = redu_by_name.get(key) else { continue };
-        let todo: Vec<&(&String, FileKey)> = same_name.iter().filter(|(u, _)| !exact.contains(u.as_str())).collect();
+        let todo: Vec<(&String, &FileKey)> = same_name.iter().filter(|(u, _)| !exact.contains(u.as_str())).copied().collect();
         if todo.is_empty() {
             continue;
         }
@@ -1431,7 +1823,7 @@ fn align_files_to_redu(files: &[String], redu: &Redu) -> HashMap<String, String>
             }
             continue;
         }
-        for (u, k) in &todo {
+        for &(u, k) in &todo {
             // the folders decide
             let scores: Vec<f64> = redu_files.iter().map(|(_, rk)| fit(k, rk)).collect();
             let best = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -1440,9 +1832,9 @@ fn align_files_to_redu(files: &[String], redu: &Redu) -> HashMap<String, String>
             }
             let pos = scores.iter().position(|&s| s == best).unwrap();
             let (r, rk) = &redu_files[pos];
-            let rivals_lower = same_name.iter().filter(|(o, ok)| o != u && ok.folders != k.folders).all(|(_, ok)| fit(ok, rk) < best);
+            let rivals_lower = same_name.iter().filter(|&&(o, ok)| o != u && ok.folders != k.folders).all(|&(_, ok)| fit(ok, rk) < best);
             if rivals_lower {
-                mapping.insert((*u).clone(), r.clone());
+                mapping.insert(u.clone(), r.clone());
             }
         }
     }
@@ -1459,6 +1851,12 @@ fn sort_key(v: &Value) -> Option<f64> {
 /// FASST's hits with their ReDU metadata (add_redu): the best hit per file (per
 /// file and mass shift in analogue searches), inner-joined with ReDU on the file.
 fn add_redu(hits: Vec<(String, Vec<Value>)>, redu: &Redu, modification_condition: Option<&str>) -> Table {
+    add_redu_aligned(hits, redu, modification_condition, None)
+}
+
+/// `add_redu`, with the hits' files tied to their ReDU entries already
+/// (`align_files_to_redu` of all of them) when `aligned` is given.
+fn add_redu_aligned(hits: Vec<(String, Vec<Value>)>, redu: &Redu, modification_condition: Option<&str>, aligned: Option<&HashMap<String, String>>) -> Table {
     // the hit columns in order of first appearance (as pandas builds the frame)
     let mut columns: Vec<String> = Vec::new();
     let mut known: HashSet<String> = HashSet::new();
@@ -1470,7 +1868,8 @@ fn add_redu(hits: Vec<(String, Vec<Value>)>, redu: &Redu, modification_condition
                     o.insert("spectrum_id".into(), v);
                 }
                 for k in o.keys() {
-                    if known.insert(k.clone()) {
+                    if !known.contains(k) {
+                        known.insert(k.clone());
                         columns.push(k.clone());
                     }
                 }
@@ -1495,8 +1894,15 @@ fn add_redu(hits: Vec<(String, Vec<Value>)>, redu: &Redu, modification_condition
         }
     }
     // converted copies tied to their ReDU file
-    let files: Vec<String> = rows.iter().map(|r| r["mri"].as_str().unwrap_or_default().to_string()).collect();
-    let mapping = align_files_to_redu(&files, redu);
+    let computed;
+    let mapping = match aligned {
+        Some(m) => m,
+        None => {
+            let files: Vec<String> = rows.iter().map(|r| r["mri"].as_str().unwrap_or_default().to_string()).collect();
+            computed = align_files_to_redu(&files, redu);
+            &computed
+        }
+    };
     for r in rows.iter_mut() {
         let f = r["mri"].as_str().unwrap_or_default().to_string();
         if let Some(to) = mapping.get(&f) {
@@ -1506,15 +1912,18 @@ fn add_redu(hits: Vec<(String, Vec<Value>)>, redu: &Redu, modification_condition
     // best first: score, then matching peaks (missing values last)
     let score = ["Cosine", "Entropy", "Reverse Cosine"].into_iter().find(|c| known.contains(*c)).unwrap_or("Cosine");
     let key = |r: &Map<String, Value>, c: &str| r.get(c).and_then(sort_key);
-    rows.sort_by(|a, b| {
-        let desc = |x: Option<f64>, y: Option<f64>| match (x, y) {
-            (Some(x), Some(y)) => y.total_cmp(&x),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        };
-        desc(key(a, score), key(b, score)).then(desc(key(a, "Matching Peaks"), key(b, "Matching Peaks")))
-    });
+    // (hits without a score, as MassQL's, keep their order)
+    if known.contains(score) || known.contains("Matching Peaks") {
+        rows.sort_by(|a, b| {
+            let desc = |x: Option<f64>, y: Option<f64>| match (x, y) {
+                (Some(x), Some(y)) => y.total_cmp(&x),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            };
+            desc(key(a, score), key(b, score)).then(desc(key(a, "Matching Peaks"), key(b, "Matching Peaks")))
+        });
+    }
     // one row per file (and mass shift), counting the query spectra that matched it
     let modified = known.contains("Modified");
     let delta_col = if known.contains("Unit Delta Mass") { "Unit Delta Mass" } else { "Delta Mass" };
@@ -1803,13 +2212,61 @@ mod tests {
     /// first job of one with "gone" is dropped before it is read, one with "second"
     /// finds a scan the others find and a new one; others run once and stop at
     /// max_matches.
+    ///
+    /// Its exports (`/api/v2/export`, `/api/v2/jobs/...`) hold part-00000 (query
+    /// 0: scans 5, 9 and 20 of three files, one of them the copy of another) and,
+    /// for two queries, part-00001 (query 1: scan 5 again and a new one). The
+    /// first status lists part-00000 while running; an export with "slow" fails
+    /// with that part only; a query naming MS1DATA is refused; with
+    /// `refuse_exports` every export is (as for a client that is no collaborator).
     #[derive(Default)]
     struct FakeFasst2 {
         bodies: std::sync::Mutex<Vec<Value>>,
         polls: std::sync::Mutex<HashMap<String, usize>>,
+        refuse_exports: bool,
+        exports: std::sync::Mutex<Vec<Value>>,
+        downloads: std::sync::Mutex<Vec<String>>,
+        deleted: std::sync::Mutex<Vec<String>>,
+        parts: PathBuf,
     }
 
+    /// A folder of its own under the system's temporary one.
+    fn test_dir(what: &str) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let d = std::env::temp_dir().join(format!("sm_{what}_{}_{}", std::process::id(), N.fetch_add(1, AtomicOrdering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A Parquet part of a MassQL export as FASST2 writes them: (query_index,
+    /// spectrum id, USI) and the MassqlRow columns of `massql_row`.
+    fn export_part(path: &Path, rows: &[(u32, u64, &str)]) {
+        let values: Vec<String> = rows
+            .iter()
+            .map(|(q, id, usi)| {
+                let m = massql_row(usi, *id as i64)["matched"].to_string().replace('\'', "''");
+                let file = usi.split_once(":scan:").unwrap().0;
+                format!("({q}::UINTEGER, {id}::UBIGINT, '{usi}', '{file}', 'MSV1', {id}::UINTEGER, 0.26393333::DOUBLE, 195.077702360312::DOUBLE, 0::INTEGER, 'positive', NULL::DOUBLE, '{m}')")
+            })
+            .collect();
+        let c = duckdb::Connection::open_in_memory().unwrap();
+        c.execute_batch(&format!(
+            "COPY (SELECT * FROM (VALUES {}) t(query_index, spectrum_id, usi, file, dataset, scan, rt, precursor_mz, charge, polarity, x, matched)) \
+             TO '{}' (FORMAT parquet)",
+            values.join(", "),
+            path.display()
+        ))
+        .unwrap();
+    }
+
+    const A1: &str = "mzspec:MSV1:ccms_peak/pos/A1.mzML";
+
     async fn fake_fasst2() -> (Arc<FakeFasst2>, String) {
+        fake_fasst2_with(false).await
+    }
+
+    async fn fake_fasst2_with(refuse_exports: bool) -> (Arc<FakeFasst2>, String) {
         use axum::extract::{Path, State};
         use axum::http::StatusCode;
         use axum::routing::{get, post};
@@ -1869,12 +2326,74 @@ mod tests {
             }
             lines.join("\n") + "\n"
         };
-        let fake = Arc::new(FakeFasst2::default());
+        let export = |State(f): S, Json(b): Json<Value>| async move {
+            let mut exports = f.exports.lock().unwrap();
+            exports.push(b.clone());
+            if f.refuse_exports {
+                return (StatusCode::FORBIDDEN, Json(json!({"error": "exports are for whitelisted clients", "code": "not_whitelisted"})));
+            }
+            let qs: Vec<String> = b["queries"].as_array().unwrap().iter().map(|q| q.as_str().unwrap().to_string()).collect();
+            let bad: Vec<Value> = qs.iter().enumerate().filter(|(_, q)| q.contains("MS1DATA")).map(|(i, _)| json!({"index": i, "error": "MS1DATA is not supported on this index"})).collect();
+            if !bad.is_empty() {
+                return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": "invalid queries; nothing was run", "code": "invalid_queries", "errors": bad})));
+            }
+            let id = format!("exp{}", exports.len());
+            (StatusCode::ACCEPTED, Json(json!({"id": id, "kind": "export", "status": "PENDING", "status_url": format!("/api/v2/jobs/{id}"),
+                "result_url": format!("/api/v2/jobs/{id}/files"), "export": "massql_batch", "format": "parquet"})))
+        };
+        let export_status = move |State(f): S, Path(id): Path<String>| async move {
+            let n: usize = id.trim_start_matches("exp").parse().unwrap();
+            let b = f.exports.lock().unwrap()[n - 1].clone();
+            let (joined, slow) = (b["queries"].as_array().unwrap().len(), b.to_string().contains("slow"));
+            let polls = { let mut p = f.polls.lock().unwrap(); let k = p.entry(id.clone()).or_default(); *k += 1; *k };
+            let part = |name: &str, rows: i64| json!({"name": name, "rows": rows, "bytes": std::fs::metadata(f.parts.join(name)).unwrap().len(),
+                "url": format!("/api/v2/jobs/{id}/files/{name}")});
+            let first = part("part-00000.parquet", 4);
+            if polls == 1 {
+                return Json(json!({"id": id, "kind": "export", "status": "RUNNING", "export": {"phase": "searching", "found": 4, "rows": 4,
+                    "shards": {"done": 344, "total": 1376}, "parts": [first], "max_rows": 100_000_000, "truncated": false}}));
+            }
+            if slow {
+                return Json(json!({"id": id, "kind": "export", "status": "FAILED", "error": "export timed out after 14400 s",
+                    "export": {"phase": "done", "found": 4, "rows": 4, "parts": [first], "max_rows": 100_000_000, "truncated": false}}));
+            }
+            let mut parts = vec![first];
+            let mut per_query = vec![json!({"index": 0, "matches": 4, "truncated": false})];
+            if joined > 1 {
+                parts.push(part("part-00001.parquet", 2));
+                per_query.push(json!({"index": 1, "matches": 2, "truncated": false}));
+            }
+            Json(json!({"id": id, "kind": "export", "status": "COMPLETED", "export": {"phase": "done", "found": 6, "rows": 6, "parts": parts,
+                "per_query": per_query, "max_rows": 100_000_000, "truncated": false, "shards": {"done": 1376, "total": 1376}}}))
+        };
+        let export_file = move |State(f): S, Path((_, name)): Path<(String, String)>| async move {
+            f.downloads.lock().unwrap().push(name.clone());
+            match std::fs::read(f.parts.join(&name)) {
+                Ok(bytes) => (StatusCode::OK, bytes),
+                Err(_) => (StatusCode::NOT_FOUND, Vec::new()),
+            }
+        };
+        let export_delete = move |State(f): S, Path(id): Path<String>| async move {
+            f.deleted.lock().unwrap().push(id);
+            Json(json!({"status": "DELETED"}))
+        };
+        let parts = test_dir("export_parts");
+        export_part(&parts.join("part-00000.parquet"), &[
+            (0, 5, "mzspec:MSV1:ccms_peak/pos/A1.mzML:scan:5"),
+            (0, 9, "mzspec:MSV1:ccms_peak/pos/A1.mzML:scan:9"),
+            (0, 12, "mzspec:MSV1:peak/pos/A1.mzXML:scan:2"), // the original of the copy above
+            (0, 20, "mzspec:MSV9:nowhere.mzML:scan:1"),      // no ReDU metadata
+        ]);
+        export_part(&parts.join("part-00001.parquet"), &[(1, 5, "mzspec:MSV1:ccms_peak/pos/A1.mzML:scan:5"), (1, 30, "mzspec:MSV1:ccms_peak/pos/A1.mzML:scan:30")]);
+        let fake = Arc::new(FakeFasst2 { refuse_exports, parts, ..Default::default() });
         let app = Router::new()
             .route("/api/v2/limits", get(|| async { Json(json!({"you": {"features": {"massql_job": {"bulk_in_flight": 1}}}})) }))
             .route("/api/v2/massql", post(submit))
             .route("/api/v2/massql/{id}", get(status))
             .route("/api/v2/massql/{id}/result", get(result))
+            .route("/api/v2/export", post(export))
+            .route("/api/v2/jobs/{id}", get(export_status).delete(export_delete))
+            .route("/api/v2/jobs/{id}/files/{name}", get(export_file))
             .with_state(fake.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1886,7 +2405,7 @@ mod tests {
     async fn a_massql_query_finds_its_samples_at_fasst2() {
         let (fake, host) = fake_fasst2().await;
         let fasst = Fasst::with_host(&host).unwrap();
-        let redu = crate::redu::tests::redu_from(MASSQL_REDU);
+        let redu = Arc::new(crate::redu::tests::redu_from(MASSQL_REDU));
         let said = std::sync::Mutex::new(Vec::new());
         let progress = |m: String| said.lock().unwrap().push(m);
         let q = "QUERY scaninfo(MS2DATA) WHERE MS2PREC=195.0877:TOLERANCEMZ=0.01 AND MS2PROD=138.0662:TOLERANCEMZ=0.01";
@@ -1919,7 +2438,7 @@ mod tests {
     async fn queries_joined_by_bars_run_one_by_one_and_their_scans_are_merged() {
         let (fake, host) = fake_fasst2().await;
         let fasst = Fasst::with_host(&host).unwrap();
-        let redu = crate::redu::tests::redu_from(MASSQL_REDU);
+        let redu = Arc::new(crate::redu::tests::redu_from(MASSQL_REDU));
         let said = std::sync::Mutex::new(Vec::new());
         let progress = |m: String| said.lock().unwrap().push(m);
         let q = "# two rules\nQUERY scaninfo(MS2DATA) WHERE MS2PROD=138.0662\n|||\nQUERY scaninfo(MS2DATA) WHERE MS2PROD=273.22 # second";
@@ -1943,11 +2462,132 @@ mod tests {
         assert_eq!(e.to_string(), "FASST2 cannot run query 2 of 2 of this MassQL query: MS1 data and conditions are not supported");
     }
 
+    #[test]
+    fn an_export_becomes_each_files_first_scan_and_its_number_of_scans() {
+        let dir = test_dir("export_reduce");
+        export_part(&dir.join("part-00000.parquet"), &[(0, 5, &format!("{A1}:scan:5")), (0, 9, &format!("{A1}:scan:9")), (0, 20, "mzspec:MSV9:x.mzML:scan:1")]);
+        // scan 5 again (counts once, as query 0's), a new scan, and a file only query 1 matches
+        export_part(&dir.join("part-00001.parquet"), &[(1, 3, &format!("{A1}:scan:3")), (1, 5, &format!("{A1}:scan:5")), (1, 7, "mzspec:MSV1:B2.mzML:scan:7")]);
+        let files = reduce_export(&dir, &dir.join("tmp"), 2).unwrap();
+        let got: Vec<(&str, usize, usize)> = files.iter().map(|f| (f.row["usi"].as_str().unwrap(), f.query, f.scans)).collect();
+        // by query, then by spectrum id: A1's first is query 0's scan 5, though query 1 matched scan 3 before it
+        // A1: scans 5, 9 and 3 (5 once)
+        assert_eq!(got, [(format!("{A1}:scan:5").as_str(), 0, 3), ("mzspec:MSV9:x.mzML:scan:1", 0, 1), ("mzspec:MSV1:B2.mzML:scan:7", 1, 1)]);
+        let h = massql_hit(&files[0].row, "q").unwrap();
+        assert_eq!(h[MASSQL_MATCH], json!("MS2PREC 195.0777; MS2PROD 138.0602 (94.2%)"));
+        assert_eq!((h["Precursor_MZ"].as_f64(), h["Charge"].as_i64(), h["Polarity"].as_str()), (Some(195.077702360312), Some(0), Some("positive")));
+        // one query: each row is a scan of its own
+        let one = test_dir("export_reduce_one");
+        export_part(&one.join("part-00000.parquet"), &[(0, 9, &format!("{A1}:scan:9")), (0, 5, &format!("{A1}:scan:5"))]);
+        let files = reduce_export(&one, &one.join("tmp"), 1).unwrap();
+        assert_eq!((files.len(), files[0].scans, files[0].row["usi"].as_str()), (1, 2, Some(format!("{A1}:scan:5").as_str())));
+        assert!(reduce_export(&test_dir("export_reduce_none"), &dir.join("tmp"), 1).unwrap().is_empty(), "no parts, no files");
+        for d in [dir, one] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    /// Times the steps from a MassQL export's parts to samples, on real parts
+    /// (MASSQL_BENCH_PARTS) and the real ReDU table (FASSTRECORDS_DB,
+    /// STRUCTUREMASST_CACHE_DIR): `cargo test --release bench_export -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_export_to_samples() {
+        let var = |k: &str| PathBuf::from(std::env::var(k).unwrap_or_else(|_| panic!("set {k}")));
+        let (parts, db, cache) = (var("MASSQL_BENCH_PARTS"), var("FASSTRECORDS_DB"), var("STRUCTUREMASST_CACHE_DIR"));
+        let conn = crate::db::open_connection(&db, None).unwrap();
+        let redu = crate::redu::load(&conn, &db, &cache).unwrap();
+        let joined = std::env::var("MASSQL_BENCH_JOINED").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+        let t = Instant::now();
+        let lap = |what: &str, t: &mut Instant| {
+            eprintln!("{what}: {:.2}s", t.elapsed().as_secs_f64());
+            *t = Instant::now();
+        };
+        let mut t = t;
+        let files = reduce_export(&parts, &cache.join("bench_tmp"), joined).unwrap();
+        lap(&format!("reduce_export: {} files", files.len()), &mut t);
+        let hits: Vec<(Value, usize)> = files.into_iter().filter_map(|f| massql_hit(&f.row, "q").map(|h| (h, f.scans))).collect();
+        lap("massql_hit", &mut t);
+        let names: Vec<String> = hits.iter().filter_map(|(h, _)| h["USI"].as_str()?.split_once(":scan:").map(|(f, _)| f.to_string())).collect();
+        let m = align_files_to_redu(&names, &redu);
+        lap(&format!("align_files_to_redu: {} tied", m.len()), &mut t);
+        let table = massql_samples(hits, "q", &redu);
+        lap(&format!("massql_samples: {} samples", table.len()), &mut t);
+        drop(table);
+        lap("drop", &mut t);
+    }
+
+    #[tokio::test]
+    async fn a_collaborator_gets_every_match_from_an_export() {
+        let (fake, host) = fake_fasst2().await;
+        let exports = test_dir("exports");
+        let fasst = Fasst::with_host(&host).unwrap().with_export_dir(exports.clone());
+        let redu = Arc::new(crate::redu::tests::redu_from(MASSQL_REDU));
+        let said = std::sync::Mutex::new(Vec::new());
+        let progress = |m: String| said.lock().unwrap().push(m);
+        let q = "# two rules\nQUERY scaninfo(MS2DATA) WHERE MS2PROD=138.0662\n|||\nQUERY scaninfo(MS2DATA) WHERE MS2PROD=273.22";
+        let o = fasst.massql_search(&redu, q, "metabolomicspanrepo_index", &progress).await.unwrap();
+        assert_eq!(fake.exports.lock().unwrap()[0], json!({"kind": "massql_batch", "library": "metabolomicspanrepo_index", "format": "parquet",
+            "queries": ["# two rules\nQUERY scaninfo(MS2DATA) WHERE MS2PROD=138.0662", "QUERY scaninfo(MS2DATA) WHERE MS2PROD=273.22"]}));
+        assert!(fake.bodies.lock().unwrap().is_empty(), "no MassQL jobs");
+        // the scans of both queries, scan 5 once: the same samples as from MassQL jobs, from every match
+        assert_eq!((o.exported, o.joined, o.scans, o.truncated.clone(), o.export_cut, o.stopped.len()), (true, 2, 5, vec![], None, 0));
+        assert_eq!(o.table.len(), 1, "one row per ReDU sample: a copy counts as its original, a file without ReDU drops out");
+        assert_eq!(o.table.cell(0, "Matching Scans"), Some(&json!(4)));
+        assert_eq!(o.table.cell(0, MASSQL_MATCH), Some(&json!("query 1: MS2PREC 195.0777; MS2PROD 138.0602 (94.2%)")));
+        assert_eq!(o.table.cell(0, "SampleType"), Some(&json!("x")));
+        assert_eq!(o.table.cell(0, "query_spectrum_id"), Some(&json!(q)));
+        let said = said.lock().unwrap().clone();
+        for m in ["4 matching scans so far, 25% of the index searched", "downloading the matching scans (part 1)", "downloading the matching scans (part 2)", "combining 6 matching scans by sample"] {
+            assert!(said.iter().any(|s| s == m), "{m:?} not in {said:?}");
+        }
+        // each part downloaded once, though listed twice; the export deleted at FASST2 and here
+        assert_eq!(*fake.downloads.lock().unwrap(), ["part-00000.parquet", "part-00001.parquet"]);
+        assert_eq!(*fake.deleted.lock().unwrap(), ["exp1"]);
+        let left: Vec<_> = std::fs::read_dir(&exports).unwrap().flatten().map(|e| e.file_name()).filter(|n| n != "duckdb_tmp").collect();
+        assert!(left.is_empty(), "{left:?}");
+
+        // FASST2's words for a query it cannot run; nothing runs
+        let e = fasst.massql_search(&redu, "QUERY scaninfo(MS2DATA) WHERE MS2PROD=138.0662 ||| QUERY scaninfo(MS1DATA) WHERE MS1MZ=195.0877", "metabolomicspanrepo_index", &progress).await.unwrap_err();
+        assert_eq!(e.to_string(), "FASST2 cannot run query 2 of 2 of this MassQL query: MS1DATA is not supported on this index");
+        assert!(fake.bodies.lock().unwrap().is_empty(), "a refused query is not sent as jobs either");
+        let _ = std::fs::remove_dir_all(&exports);
+    }
+
+    #[tokio::test]
+    async fn an_export_fasst2_stops_keeps_the_scans_it_wrote() {
+        let (fake, host) = fake_fasst2().await;
+        let exports = test_dir("exports");
+        let fasst = Fasst::with_host(&host).unwrap().with_export_dir(exports.clone());
+        let redu = Arc::new(crate::redu::tests::redu_from(MASSQL_REDU));
+        let o = fasst.massql_search(&redu, "QUERY scaninfo(MS2DATA) WHERE MS2PROD=138.0662 # slow", "metabolomicspanrepo_index", &|_| {}).await.unwrap();
+        let stop = MassqlStop { query: 0, status: "FAILED".into(), stop_reason: Some("timeout".into()), error: Some("export timed out after 14400 s".into()) };
+        assert_eq!((o.stopped, o.scans, o.table.len()), (vec![stop], 4, 1));
+        assert_eq!(o.table.cell(0, "Matching Scans"), Some(&json!(3)));
+        assert_eq!(o.table.cell(0, MASSQL_MATCH), Some(&json!("MS2PREC 195.0777; MS2PROD 138.0602 (94.2%)")), "one query: no 'query 1:'");
+        assert_eq!(*fake.deleted.lock().unwrap(), ["exp1"]);
+        let _ = std::fs::remove_dir_all(&exports);
+    }
+
+    #[tokio::test]
+    async fn a_server_fasst2_makes_no_exports_for_gets_its_capped_jobs() {
+        let (fake, host) = fake_fasst2_with(true).await;
+        let fasst = Fasst::with_host(&host).unwrap().with_export_dir(test_dir("exports"));
+        let redu = Arc::new(crate::redu::tests::redu_from(MASSQL_REDU));
+        let q = "QUERY scaninfo(MS2DATA) WHERE MS2PREC=195.0877:TOLERANCEMZ=0.01 AND MS2PROD=138.0662:TOLERANCEMZ=0.01";
+        let o = fasst.massql_search(&redu, q, "metabolomicspanrepo_index", &|_| {}).await.unwrap();
+        assert_eq!((o.exported, o.scans, o.truncated.clone(), o.max_matches), (false, 4, vec![1], Some(50)));
+        assert_eq!(o.table.cell(0, "Matching Scans"), Some(&json!(3)));
+        // asked once: later queries go to the jobs straight away
+        fasst.massql_search(&redu, q, "metabolomicspanrepo_index", &|_| {}).await.unwrap();
+        assert_eq!((fake.exports.lock().unwrap().len(), fake.bodies.lock().unwrap().len()), (1, 2));
+    }
+
     #[tokio::test]
     async fn a_massql_job_fasst2_drops_is_run_again() {
         let (fake, host) = fake_fasst2().await;
         let fasst = Fasst::with_host(&host).unwrap();
-        let redu = crate::redu::tests::redu_from(MASSQL_REDU);
+        let redu = Arc::new(crate::redu::tests::redu_from(MASSQL_REDU));
         let o = fasst.massql_matches(&redu, "QUERY scaninfo(MS2DATA) WHERE MS2PROD=138.0662 # gone", "metabolomicspanrepo_index", 50, &|_| {}).await.unwrap();
         assert_eq!(fake.bodies.lock().unwrap().len(), 2);
         assert_eq!((o.stopped.len(), o.table.len()), (0, 1));

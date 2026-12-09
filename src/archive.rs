@@ -541,7 +541,7 @@ mod tests {
         workflows::write_matches(&dir.join("lifemasst").join(workflows::MATCHES), &old).unwrap();
         let data = SessionData {
             query_table: Some(Table { columns: vec!["name".into()], rows: vec![vec![json!("caffeine")]] }),
-            groups: IndexMap::from([("caffeine".to_string(), Group { overview: usis(1), spectra: IndexMap::from([("RYYV".to_string(), usis(2)), ("XXXX".to_string(), usis(1))]) })]),
+            groups: IndexMap::from([("caffeine".to_string(), Group { overview: usis(1), spectra: IndexMap::from([("RYYV".to_string(), usis(2)), ("XXXX".to_string(), usis(1))]), ..Default::default() })]),
             raw_results: Some(IndexMap::from([("caffeine".to_string(), usis(3)), ("water".to_string(), Table::default())])),
             raw_mode: Some("FASSTrecords".into()),
             ..Default::default()

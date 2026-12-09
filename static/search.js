@@ -211,16 +211,35 @@ const SearchUI = (() => {
       const massqlBox = h("div", { class: "massql-box" }, massqlPop);
       const fileInput = h("input", { type: "file", accept: this.opts.mgf ? ".csv,.mgf,text/csv" : ".csv,text/csv" });
       const fileName = h("div", { class: "small muted", style: "margin-top:0.4rem" });
-      // an example of each kind of batch file the page takes; the limits on hover
-      const example = (ext) => h("a", { href: `/static/examples/structuremasst_batch_example.${ext}`,
-        download: `structuremasst_batch_example.${ext}` }, ext.toUpperCase());
+      // examples of the batch files the page takes (static/examples), what each
+      // holds on hover; the limits on hover of ⓘ. USIs and MassQL queries go to
+      // FASST, which the StructureMASST page (the one taking MGF files) switches
+      // to by itself, so their example is offered there.
+      const example = (file, label, about) => h("a", { href: `/static/examples/${file}`, download: file, title: about }, label);
+      const examples = [
+        example("structuremasst_batch_example.csv", "structures (CSV)",
+          "Molecules and families of molecules from drugs, microbes, algae, fungi, plants and industry, " +
+          "with each kind of library search: exact, Tanimoto similarity, substructure (a SMARTS pattern, " +
+          "allowed element differences, a fixed formula) and class."),
+        this.opts.mgf ? example("structuremasst_batch_example_usi_massql.csv", "USIs and MassQL queries (CSV)",
+          "A library spectrum and a raw data scan by their USIs, and two MassQL queries from the MassQL Compendium; " +
+          "searched with FASST.") : null,
+        this.opts.mgf ? example("structuremasst_batch_example.mgf", "spectra (MGF)",
+          "Eight library spectra of seven molecules in both ion modes; spectra with the same NAME are searched as one molecule.") : null,
+      ].filter(Boolean).flatMap((a, i) => (i ? [" · ", a] : [a]));
       const limitHelp = h("span", { class: "help" }, " ⓘ");
       limits().then((l) => {
         limitHelp.title = `Up to ${l.batch_queries} ${this.opts.mgf ? "molecules or spectra" : "molecules"} and ${l.batch_mb} MB per file; for more, reach out to us to run it locally.`;
       });
+      // what a CSV row holds (csv_query_table): rows without a searchtype are exact
+      // searches on the StructureMASST page and of the type chosen on the others
+      const csvHelp = "Each CSV row has a name and a query: a SMILES, SMARTS or class label" +
+        (this.opts.mgf ? ", a USI or a MassQL query" : " (a USI or a MassQL query with FASST, under Advanced search options)") +
+        ". Optional columns: type (class_label for a class label), searchtype (exact, substructure or tanimoto; " +
+        (this.opts.mgf ? "exact" : "the search type chosen") + " when left out), and formula and allowed_elements for substructure searches.";
       const pop = h("div", { class: this.opts.batchBelowName ? "popover-body left hidden" : "popover-body hidden" },
-        h("p", { class: "small", style: "margin-top:0" }, "Download an example: ", example("csv"),
-          this.opts.mgf ? [" · ", example("mgf")] : null, limitHelp),
+        h("p", { class: "small", style: "margin-top:0" }, "Download an example: ", examples, limitHelp),
+        h("p", { class: "small muted" }, csvHelp),
         fileInput,
         h("div", { class: "btn-row" }, h("button", { type: "button", onclick: () => { this.file = null; fileInput.value = ""; fileName.textContent = ""; } }, "Remove file")));
       const batch = h("div", { style: this.opts.batchBelowName ? "margin-top:0.8rem" : "" },
@@ -263,9 +282,9 @@ const SearchUI = (() => {
           help("Search all public raw data with a MassQL query, run by FASST2 as written. No structure is required. " +
             "FASST2 runs MS2PROD and MS2PREC conditions with their qualifiers (neutral losses, MS2NL, not yet) and needs a narrow one: " +
             "MS2PROD windows of at most 10 Da in all, or MS2PREC windows of at most 2 Da. It sees the peaks it indexes " +
-            "(the 6 most intense per 50 Da, none within 17 Da of the precursor) and returns at most 100,000 matching scans. " +
-            "A first line '# name' names the query. Queries joined with ||| run one after the other; " +
-            "the scans any of them matches are the results.")),
+            "(the 6 most intense per 50 Da, none within 17 Da of the precursor) and finds every scan that matches, " +
+            "so a broad query takes a few minutes. A first line '# name' names the query. " +
+            "With queries joined by |||, the scans any of them matches are the results.")),
           massqlBox));
       container.append(row);
       if (!this.opts.batchBelowName) container.append(batch);
@@ -584,10 +603,21 @@ const SearchUI = (() => {
     massql: ["exact", "None: FASST2 runs the MassQL query as written"],
   };
 
+  // the libraries "Exclude synthesis libraries" leaves out (library::synthesis_library):
+  // on the LifeMASST and GeoMASST pages a search option, on the StructureMASST page
+  // a choice for each molecule's spectra
+  const SYNTHESIS_LIBRARIES = "libraries made by chemical synthesis: those whose name says SYNTHESIS, " +
+    "the multiplexed synthesis library (MULTIPLEX-SYNTHESIS-LIBRARY-ALL-… and -FILTERED-… partitions) and GNPS-SYNTHESIS-CARNITINES";
+  const SYNTHESIS_HELP = {
+    search: `Leave out the spectra of ${SYNTHESIS_LIBRARIES}.`,
+    spectra: `Set this molecule's spectra of ${SYNTHESIS_LIBRARIES} aside: they are neither listed nor searched. Untick to put them back.`,
+  };
+
   class LibraryOptions {
     constructor(container, prefix, input, opts = {}) {
       this.key = `sm_lib_${prefix}`;
-      const defaults = { searchtype: "exact", tanimoto: "0.8", formula: "", elements: "" };
+      // synthesis: "exclude" (the default) or "include" the spectra of synthesis libraries
+      const defaults = { searchtype: "exact", tanimoto: "0.8", formula: "", elements: "", synthesis: "exclude" };
       this.st = loadState(this.key, defaults);
       this.input = input;
       const p = SMA.linkParams("lib");
@@ -595,11 +625,14 @@ const SearchUI = (() => {
         this.st = Object.assign({}, defaults, {
           searchtype: SEARCH_OPTIONS.some((o) => o[0] === p.searchtype) ? p.searchtype : defaults.searchtype,
           tanimoto: p.tanimoto !== undefined && Number(p.tanimoto) >= 0 && Number(p.tanimoto) <= 1 ? p.tanimoto : defaults.tanimoto,
-          formula: p.formula || "", elements: p.elements || "",
+          formula: p.formula || "", elements: p.elements || "", synthesis: p.synthesis === "include" ? "include" : "exclude",
         });
         saveState(this.key, this.st);
       }
       this.label = opts.label || "Find available MS/MS spectra";
+      // the box "Exclude synthesis libraries"; without it (StructureMASST) their
+      // spectra are set aside, and each molecule's spectra have the box
+      this.synthesisBox = !!opts.synthesisBox;
       this.root = h("div");
       container.append(this.root);
       input.onChange(() => this.render());
@@ -613,12 +646,20 @@ const SearchUI = (() => {
       return fixed ? fixed[0] : this.st.searchtype;
     }
 
+    // Whether what was entered finds library spectra (a USI's spectrum and a
+    // MassQL query are searched as they are).
+    findsLibrary() { return !["usi", "massql"].includes(this.input.type); }
+
+    // Leave out the spectra of synthesis libraries, where there are library spectra.
+    excludesSynthesis() { return this.findsLibrary() && (!this.synthesisBox || this.st.synthesis !== "include"); }
+
     urlParams() {
       if (!this.input.hasInput()) return {}; // nothing entered yet: keep the address short
       const { tanimoto, formula, elements } = this.st;
       const t = this.current();
       return { searchtype: t, tanimoto: t === "tanimoto" ? tanimoto : "",
-        formula: t === "substructure" ? formula : "", elements: t === "substructure" ? elements : "" };
+        formula: t === "substructure" ? formula : "", elements: t === "substructure" ? elements : "",
+        synthesis: this.synthesisBox && !this.excludesSynthesis() ? "include" : "" }; // the default needs no word
     }
 
     render() {
@@ -633,7 +674,11 @@ const SearchUI = (() => {
           h("label", { class: "field" }, this.label),
           h("div", { class: "radio-group" }, fixed ? h("span", {}, fixed[1]) : SEARCH_OPTIONS.map(([v, label]) => h("label", {},
             h("input", { type: "radio", name: `${this.key}_st`, value: v, checked: v === t,
-              onchange: () => { this.st.searchtype = v; saveState(this.key, this.st); this.render(); } }), label)))));
+              onchange: () => { this.st.searchtype = v; saveState(this.key, this.st); this.render(); } }), label))),
+          this.synthesisBox && this.findsLibrary() ? h("label", { class: "check synthesis", title: SYNTHESIS_HELP.search },
+            h("input", { type: "checkbox", checked: this.st.synthesis !== "include",
+              onchange: (e) => { this.st.synthesis = e.target.checked ? "exclude" : "include"; saveState(this.key, this.st); } }),
+            "Exclude synthesis libraries") : null));
       // the formula and element filters are applied by substructure searches only
       if (t === "substructure") {
         row.append(text("Fixed molecular formula (optional)", "formula", "Specify a fixed molecular formula that must be matched by returned molecules."));
@@ -653,7 +698,8 @@ const SearchUI = (() => {
     values() {
       const t = this.current();
       return { searchtype: t, tanimoto: this.st.tanimoto,
-        allowed_formula: t === "substructure" ? this.st.formula : "", allowed_elements: t === "substructure" ? this.st.elements : "" };
+        allowed_formula: t === "substructure" ? this.st.formula : "", allowed_elements: t === "substructure" ? this.st.elements : "",
+        exclude_synthesis: this.excludesSynthesis() };
     }
   }
 
@@ -897,5 +943,5 @@ const SearchUI = (() => {
     body.append(h("div", { class: "btn-row" }, btn), status);
   }
 
-  return { StructureInput, LibraryOptions, RawOptions, logProgress, showLog, prepPanel };
+  return { StructureInput, LibraryOptions, RawOptions, logProgress, showLog, prepPanel, SYNTHESIS_HELP };
 })();
