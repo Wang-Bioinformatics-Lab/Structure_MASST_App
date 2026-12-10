@@ -94,12 +94,24 @@ select[multiple] { min-height: 6.5em; }
   background: #f7f8fa; box-shadow: none; min-height: 0;
 }
 .ts-wrapper.multi .ts-control { padding: 4px 8px; }
+/* a dropdown shows an arrow at its right (Tom Select's base style draws none),
+   pointing up while its list is open; the box keeps room for it (--ts-pr-caret) */
+.ts-wrapper { --ts-pr-caret: 1.9rem; }
+.ts-wrapper .ts-control::after {
+  content: ""; position: absolute; top: 50%; right: 0.85rem;
+  width: 0.45rem; height: 0.45rem; margin-top: -0.33rem;
+  border: solid var(--muted); border-width: 0 2px 2px 0;
+  transform: rotate(45deg); pointer-events: none;
+}
+.ts-wrapper.dropdown-active .ts-control::after { margin-top: -0.08rem; transform: rotate(-135deg); }
 .ts-wrapper.focus .ts-control { outline: 2px solid #ff4b4b55; border-color: var(--primary); box-shadow: none; }
 .ts-wrapper .ts-control input, .ts-wrapper .ts-control input[type=text] {
   width: auto; min-width: 5rem; padding: 0; border: 0; border-radius: 0; background: transparent;
   outline: none; font: inherit; color: var(--text);
 }
 .ts-wrapper.disabled .ts-control { opacity: 0.55; background: #eef0f3; }
+/* a one-choice box being typed in shows what is typed, not the choice (common.js) */
+.ts-wrapper.single.typing .ts-control > .item { display: none; }
 .ts-wrapper.multi .ts-control > .item {
   background: var(--primary-soft); color: var(--text); border: 1px solid #ffc9c9; border-radius: 6px;
 }
@@ -188,6 +200,25 @@ details.expander > .body { padding: 0 1rem 1rem; }
 .editor-frame { width: 100%; height: 600px; border: 1px solid var(--border); border-radius: 8px; }
 .plot { width: 100%; min-height: 450px; }
 .sankey-cols { scroll-margin-top: 0.75rem; }
+/* the filters on a results tab's rows, chips above its Sankey (app.js sankeyViews) */
+.row-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.6rem; margin: 0.8rem 0 0.3rem; min-height: 1.9rem; }
+.row-filter {
+  display: inline-flex; align-items: center; max-width: min(36rem, 100%);
+  padding: 1px 2px 1px 0.7rem; border: 1px solid #b6cfee; border-radius: 999px; background: #eef5fd; font-size: 0.9rem;
+}
+.row-filter-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-filter-col { color: var(--muted); }
+button.row-filter-x {
+  margin-left: 0.25rem; padding: 0 0.45rem; border: 0; border-radius: 999px; background: transparent;
+  font-size: 1.1rem; line-height: 1.35; color: var(--muted);
+}
+button.row-filter-x:hover:not(:disabled) { color: #b42318; background: #fde4e4; }
+/* a filter leaving the rows of a bar out (double-clicked) */
+.row-filter.not { border-color: #efb7b2; background: #fdf1f0; }
+.row-filter.not button.row-filter-x:hover:not(:disabled) { color: #1d4ed8; background: #e3ecfb; }
+button.row-filters-clear { font-size: 0.85rem; padding: 2px 10px; border-radius: 8px; }
+/* a results Sankey's bars filter the rows when clicked */
+.plot .sankey .node-rect { cursor: pointer; }
 .plot-tools { display: flex; justify-content: flex-end; gap: 0.4rem; margin: 0.1rem 0 0.8rem; }
 .plot-tools button { font-size: 0.8rem; padding: 2px 10px; border-radius: 8px; }
 .report-frame { width: 100%; height: 1000px; border: 1px solid var(--border); border-radius: 8px; }
@@ -218,22 +249,39 @@ details.expander > .body { padding: 0 1rem 1rem; }
 .tabulator .tabulator-cell img { display: block; margin: auto; }
 .tabulator .tabulator-tableholder { background: #fff; scroll-padding-left: 48px; } /* a found cell is not hidden under the frozen selection column */
 .input-row-5 { grid-template-columns: 4fr 0.6fr 4fr 0.6fr 4fr 0.6fr 4fr 0.6fr 4fr; }
+.input-row-6 { grid-template-columns: 4fr 0.6fr 4fr 0.6fr 4fr 0.6fr 4fr 0.6fr 4fr 0.6fr 4fr; }
 /* the MassQL query: one line high, like the other boxes; clicked, it opens over
    the row of boxes, as wide as the row (search.js), its text where it was */
-.massql-box { position: relative; }
-.massql-pop.open {
+.massql-box, .spectrum-box { position: relative; }
+.massql-pop.open, .spectrum-pop.open {
   position: absolute; top: -9px; right: -9px; z-index: 40;
   padding: 8px; background: #fff; border: 1px solid var(--border); border-radius: 12px;
   box-shadow: 0 12px 32px rgba(15, 23, 42, 0.18);
 }
 /* closed: its first line alone, in a line as high as an input box (the next line starts below it) */
-.massql-pop:not(.open) textarea.code {
+.massql-pop:not(.open) textarea.code, .spectrum-pop:not(.open) textarea.code {
   resize: none; overflow: hidden; white-space: pre; font: inherit; font-size: clamp(13px, 1.0vw, 17px);
   padding-top: 0; padding-bottom: 0; line-height: calc(1.5em + 12px);
 }
-.massql-pop:not(.open) .massql-more { display: none; }
+.massql-pop:not(.open) .massql-more, .spectrum-pop:not(.open) .spectrum-more { display: none; }
+/* the pasted spectrum: its precursor m/z and the formats read, under the peaks */
+.spectrum-more { margin-top: 0.5rem; }
+.spectrum-more input { max-width: 12rem; }
+.spectrum-more p { margin: 0.5rem 0 0; }
+/* the peaks read, as a stick plot (search.js spectrumPlot) */
+.spectrum-plot-box { max-width: 640px; margin: 0.4rem 0 0.6rem; }
+.spectrum-plot { display: block; width: 100%; height: auto; overflow: visible; }
+.spectrum-plot .grid { stroke: #e5e7eb; stroke-width: 1; }
+.spectrum-plot .axis { stroke: #9ca3af; stroke-width: 1; }
+.spectrum-plot .tick { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.spectrum-plot .precursor { stroke: #9ca3af; stroke-width: 1; }
+.spectrum-plot .stick { stroke: #257de0; stroke-width: 1.5; stroke-linecap: round; }
+.spectrum-plot .hit { stroke: transparent; stroke-width: 9; pointer-events: stroke; }
+.spectrum-plot .peak:hover .stick { stroke: #1a5fb4; stroke-width: 2.5; }
 .massql-more { margin-top: 0.5rem; }
-.massql-pick { display: flex; align-items: center; gap: 0.4rem; }
+.massql-tools { display: flex; align-items: center; gap: 0.75rem; }
+.massql-pick { display: flex; align-items: center; gap: 0.4rem; flex: 1; min-width: 0; }
+.massql-docs { margin-left: auto; white-space: nowrap; font-size: 0.85rem; }
 .massql-pick .ts-wrapper { flex: 1; min-width: 0; }
 .massql-about:not(:empty) { margin-top: 0.4rem; }
 textarea {
@@ -247,7 +295,7 @@ pre.massql {
   background: #f7f8fa; border: 1px solid var(--border); border-radius: 8px; padding: 0.6rem 0.8rem;
   white-space: pre-wrap; word-break: break-word; margin: 0.75rem 0;
 }
-@media (max-width: 900px) { .input-row-5 { grid-template-columns: 1fr; } }
+@media (max-width: 900px) { .input-row-5, .input-row-6 { grid-template-columns: 1fr; } }
 pre.joblog {
   background: #0f172a; color: #e2e8f0; font-size: 0.78rem; line-height: 1.35;
   padding: 0.75rem 1rem; border-radius: 8px; max-height: 360px; overflow: auto; white-space: pre-wrap;

@@ -89,12 +89,12 @@ def test_exact_substructure_and_smarts(data, tmp_path):
         ["mzspec:X", "a spectrum", "usi", "exact", "5"],                     # not a structure
     ])
     summary = wl.search(mols, tmp_path / "summary.tsv", tmp_path / "matches.tsv", data)
-    assert list(summary.columns) == ["NCBI_ID", "wd_caffeine", "wd_theobromine_core", "wd_carbonyl_smarts",
-                                     "wd_octane", "wd_a_spectrum"]
+    assert list(summary.columns) == ["NCBI_ID", "wd_caffeine", "wd_theobromine core", "wd_carbonyl smarts",
+                                     "wd_octane", "wd_a spectrum"]
     found = {c: sorted(summary.loc[summary[c].notna(), "NCBI_ID"]) for c in summary.columns[1:]}
-    assert found == {"wd_caffeine": [4442, 13443], "wd_theobromine_core": [4442, 13443],
-                     "wd_carbonyl_smarts": [4442, 13443],       # Q1 (CC=O) is only in a taxon without NCBI id
-                     "wd_octane": [], "wd_a_spectrum": []}
+    assert found == {"wd_caffeine": [4442, 13443], "wd_theobromine core": [4442, 13443],
+                     "wd_carbonyl smarts": [4442, 13443],       # Q1 (CC=O) is only in a taxon without NCBI id
+                     "wd_octane": [], "wd_a spectrum": []}
     written = pd.read_csv(tmp_path / "summary.tsv", sep="\t")
     assert list(written.columns) == list(summary.columns)
     details = pd.read_csv(tmp_path / "matches.tsv", sep="\t", dtype=str, keep_default_na=False)

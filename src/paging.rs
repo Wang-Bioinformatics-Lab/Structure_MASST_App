@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -18,7 +19,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::session::SessionData;
-use crate::table::{value_as_f64, Table};
+use crate::table::{value_as_f64, value_to_string, Table};
 
 /// Most rows of one table `/api/state` sends (override with TABLE_INLINE_ROWS).
 pub fn inline_rows() -> usize {
@@ -102,6 +103,15 @@ pub fn empty_columns(t: &Table) -> Vec<&str> {
         .collect()
 }
 
+/// The columns none of these rows (places in `t`, such as those filters keep)
+/// has a value in.
+pub fn empty_columns_in<'a>(t: &'a Table, rows: &[usize]) -> Vec<&'a str> {
+    (0..t.columns.len())
+        .filter(|&j| rows.iter().all(|&r| t.rows.get(r).and_then(|row| row.get(j)).is_none_or(is_empty)))
+        .map(|j| t.columns[j].as_str())
+        .collect()
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Sort {
     pub col: String,
@@ -136,16 +146,87 @@ pub struct PageReq {
     /// the columns "*" looks in (the page's columns of text); all when empty
     #[serde(default)]
     pub fields: Vec<String>,
+    /// the rows looked in: those these keep (all without any)
+    #[serde(default)]
+    pub filters: Vec<RowFilter>,
+}
+
+/// A filter the page puts on a table's rows, a bar of a results Sankey clicked:
+/// the rows whose `column` holds one of `values` (written as the diagram writes
+/// them); with `exclude`, those whose `column` holds none of them or nothing
+/// (the diagram's "others", beyond the values it shows).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct RowFilter {
+    pub column: String,
+    #[serde(default)]
+    pub values: Vec<String>,
+    #[serde(default)]
+    pub exclude: bool,
+}
+
+/// Most filters on a table at once, and most values of one.
+const MAX_FILTERS: usize = 100;
+const MAX_FILTER_VALUES: usize = 10_000;
+
+/// The rows (their places in the table, in table order) that every filter
+/// keeps; all rows without filters. A column the table lacks has no values.
+pub fn kept(t: &Table, filters: &[RowFilter]) -> Result<Vec<usize>> {
+    if filters.len() > MAX_FILTERS || filters.iter().any(|f| f.values.len() > MAX_FILTER_VALUES) {
+        bail!("Too many filters: at most {MAX_FILTERS}, of at most {MAX_FILTER_VALUES} values each.");
+    }
+    let tests: Vec<(Option<usize>, HashSet<&str>, bool)> =
+        filters.iter().map(|f| (t.col(&f.column), f.values.iter().map(String::as_str).collect(), f.exclude)).collect();
+    Ok((0..t.len())
+        .filter(|&i| {
+            tests.iter().all(|(c, values, exclude)| match c.and_then(|c| t.rows[i].get(c)).filter(|v| !v.is_null()) {
+                Some(v) => values.contains(value_to_string(v).as_str()) != *exclude,
+                None => *exclude,
+            })
+        })
+        .collect())
+}
+
+/// What `filters` keep, said under a figure of those rows: one line, or a
+/// line for each filter where that would be long. A filter of one value says
+/// `=` or `≠` it; of more (a diagram's "others" bar), one of or none of them,
+/// the first three named.
+pub fn filters_note(filters: &[RowFilter], kept: usize, total: usize) -> Vec<String> {
+    let said: Vec<String> = filters
+        .iter()
+        .map(|f| {
+            let shown: Vec<&str> = f.values.iter().take(3).map(String::as_str).collect();
+            let more = f.values.len().saturating_sub(shown.len());
+            let list = if more > 0 { format!("{} and {more} more", shown.join(", ")) } else { shown.join(", ") };
+            match (f.exclude, f.values.len()) {
+                (false, 1) => format!("{} = {list}", f.column),
+                (true, 1) => format!("{} ≠ {list}", f.column),
+                (false, _) => format!("{} = one of {list}", f.column),
+                (true, _) => format!("{} = none of {list}", f.column),
+            }
+        })
+        .collect();
+    let head = format!(
+        "Filtered to {} of {} rows:",
+        crate::pyfmt::thousands(kept as i64),
+        crate::pyfmt::thousands(total as i64)
+    );
+    let one = format!("{head} {}", said.join(", "));
+    if one.chars().count() <= 120 {
+        return vec![one];
+    }
+    std::iter::once(head).chain(said).collect()
 }
 
 /// One page of the rows found: `rows`, their places in the table (`index`,
-/// what row actions name), `total` (the table's rows), `matched` (the rows
-/// found), `page` and `last_page`.
+/// what row actions name), `total` (the table's rows), `filtered` (those the
+/// filters keep), `matched` (the rows found among them), `page` and `last_page`.
 pub fn page(t: &Table, req: &PageReq) -> Result<Value> {
     if req.size == 0 || req.size > MAX_PAGE_ROWS {
         bail!("A page has 1 to {MAX_PAGE_ROWS} rows.");
     }
-    let found = select(t, &req.sort, &req.find, &req.fields)?;
+    let base = kept(t, &req.filters)?;
+    let filtered = base.len();
+    let found = select_in(t, base, &req.sort, &req.find, &req.fields)?;
     let last_page = found.len().div_ceil(req.size).max(1);
     let page = req.page.clamp(1, last_page);
     let at = &found[((page - 1) * req.size).min(found.len())..(page * req.size).min(found.len())];
@@ -153,17 +234,25 @@ pub fn page(t: &Table, req: &PageReq) -> Result<Value> {
         "rows": at.iter().map(|&i| &t.rows[i]).collect::<Vec<_>>(),
         "index": at,
         "total": t.len(),
+        "filtered": filtered,
         "matched": found.len(),
         "page": page,
         "last_page": last_page,
     }))
 }
 
-/// The rows (their places in the table) that contain every text asked for, case
-/// ignored: a column's own text in that column, the text under "*" in any of
-/// `fields`. In the order `sort` asks for (numbers by value, then text, empty
-/// cells last either way; ties in table order), else in table order.
-pub fn select(t: &Table, sort: &[Sort], find: &IndexMap<String, String>, fields: &[String]) -> Result<Vec<usize>> {
+/// `select_in` among all the rows.
+#[cfg(test)]
+fn select(t: &Table, sort: &[Sort], find: &IndexMap<String, String>, fields: &[String]) -> Result<Vec<usize>> {
+    select_in(t, (0..t.len()).collect(), sort, find, fields)
+}
+
+/// The rows among `rows` (places in the table, in table order) that contain
+/// every text asked for, case ignored: a column's own text in that column, the
+/// text under "*" in any of `fields`. In the order `sort` asks for (numbers by
+/// value, then text, empty cells last either way; ties in table order), else in
+/// table order.
+pub fn select_in(t: &Table, rows: Vec<usize>, sort: &[Sort], find: &IndexMap<String, String>, fields: &[String]) -> Result<Vec<usize>> {
     let col = |name: &str| match t.col(name) {
         Some(c) => Ok(c),
         None => bail!("The table has no column {name}."),
@@ -181,7 +270,8 @@ pub fn select(t: &Table, sort: &[Sort], find: &IndexMap<String, String>, fields:
         };
         wanted.push((cols, text));
     }
-    let mut found: Vec<usize> = (0..t.len())
+    let mut found: Vec<usize> = rows
+        .into_iter()
         .filter(|&i| {
             wanted.iter().all(|(cols, text)| cols.iter().any(|&c| t.rows[i].get(c).and_then(cell_text).is_some_and(|s| contains_ci(&s, text))))
         })
@@ -375,7 +465,7 @@ mod tests {
     #[test]
     fn a_page_holds_its_rows_and_their_places_in_the_table() {
         let t = table();
-        let req = |page, size| PageReq { at: TableRef::raw("q"), page, size, sort: sort("score", false), find: IndexMap::new(), fields: vec![] };
+        let req = |page, size| PageReq { at: TableRef::raw("q"), page, size, sort: sort("score", false), find: IndexMap::new(), fields: vec![], filters: vec![] };
         let p = page(&t, &req(2, 2)).unwrap();
         assert_eq!(p["index"], json!([3, 4]));
         assert_eq!(p["rows"], json!([t.rows[3], t.rows[4]]));
@@ -387,6 +477,45 @@ mod tests {
         let none = PageReq { find: find(&[("name", "zzz")]), ..req(1, 2) };
         let p = page(&t, &none).unwrap();
         assert_eq!((p["rows"].clone(), p["matched"].clone(), p["last_page"].clone()), (json!([]), json!(0), json!(1)));
+    }
+
+    #[test]
+    fn filters_keep_the_rows_of_the_bars_clicked() {
+        let t = table();
+        let f = |column: &str, values: &[&str], exclude| RowFilter { column: column.into(), values: values.iter().map(|v| v.to_string()).collect(), exclude };
+        // a value as the diagram writes it, a number's too
+        assert_eq!(kept(&t, &[f("name", &["beta"], false)]).unwrap(), [0]);
+        assert_eq!(kept(&t, &[f("score", &["1"], false)]).unwrap(), [3]);
+        assert_eq!(kept(&t, &[f("score", &["0.9"], false)]).unwrap(), [0]);
+        // "others": the rows with none of the values, or with no value
+        assert_eq!(kept(&t, &[f("score", &["0.9", "1"], true)]).unwrap(), [1, 2, 4]);
+        // filters together: the rows each of them keeps
+        assert_eq!(kept(&t, &[f("score", &["0.9", "1"], true), f("place", &["Gut"], false)]).unwrap(), [2]);
+        // a column the table lacks has no values
+        assert_eq!(kept(&t, &[f("nope", &["x"], false)]).unwrap(), Vec::<usize>::new());
+        assert_eq!(kept(&t, &[f("nope", &["x"], true)]).unwrap(), [0, 1, 2, 3, 4]);
+        assert_eq!(kept(&t, &[]).unwrap(), [0, 1, 2, 3, 4]);
+        // the columns the rows kept have no value in: "missing value", none or empty
+        assert_eq!(empty_columns_in(&t, &kept(&t, &[f("name", &["beta", "Alpha", "delta"], false)]).unwrap()), ["place"]);
+        assert_eq!(empty_columns_in(&t, &[0, 2]), Vec::<&str>::new());
+        // a page: what the find fields find among the rows kept
+        let req = PageReq {
+            at: TableRef::raw("q"), page: 1, size: 10, sort: vec![], find: find(&[("name", "ta")]), fields: vec![],
+            filters: vec![f("place", &["missing value", "Gut", ""], false)],
+        };
+        let p = page(&t, &req).unwrap();
+        assert_eq!(
+            (p["index"].clone(), p["filtered"].clone(), p["matched"].clone(), p["total"].clone()),
+            (json!([0, 4]), json!(3), json!(2), json!(5))
+        );
+        // said under a figure: one line, or a line each where that is long
+        assert_eq!(filters_note(&[f("place", &["Gut"], false)], 1234, 12613), ["Filtered to 1,234 of 12,613 rows: place = Gut"]);
+        assert_eq!(filters_note(&[f("place", &["Gut"], true), f("name", &["a", "b"], false)], 2, 5), ["Filtered to 2 of 5 rows: place ≠ Gut, name = one of a, b"]);
+        let long = [f("NCBITaxonomy", &["9606|Homo sapiens"], false), f("UBERONBodyPartName", &["a", "b", "c", "d", "e"], true), f("SampleType", &["animal"], true)];
+        assert_eq!(
+            filters_note(&long, 5, 10),
+            ["Filtered to 5 of 10 rows:", "NCBITaxonomy = 9606|Homo sapiens", "UBERONBodyPartName = none of a, b, c and 2 more", "SampleType ≠ animal"]
+        );
     }
 
     #[test]

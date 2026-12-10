@@ -52,6 +52,9 @@ const SearchUI = (() => {
     return classesPromise;
   }
 
+  // how to write a MassQL query
+  const MASSQL_DOCS = "https://mwang87.github.io/MassQueryLanguage_Documentation/";
+
   // The MassQL Compendium's queries of MS2 scans that FASST2 runs, by name
   // (static/massql_compendium.json, written by bin/update_massql_compendium.py):
   // each as the MassQL box holds it, its name in a first comment line.
@@ -124,6 +127,100 @@ const SearchUI = (() => {
     timer = setTimeout(go, 2000); // a release this page did not see (outside the window)
   });
 
+  // -------------------------------------------------------------------------
+  // A pasted spectrum (src/spectrum.rs reads it)
+  // -------------------------------------------------------------------------
+  const SPECTRUM_FORMATS = "One peak per line, its m/z and intensity separated by a space, tab, comma or semicolon " +
+    "(other columns and lines that do not begin with a number are left aside), or m/z:intensity pairs (MS-DIAL, MoNA), " +
+    "[[m/z, intensity], …] (GNPS) or one spectrum of an MGF or MSP file, whose PEPMASS or PrecursorMZ is searched " +
+    "when no precursor m/z is entered. Its NAME, or a first line '# name', names the spectrum.";
+  // the longest peak list the address bar mirrors (SMA.syncUrl)
+  const SPECTRUM_IN_LINK = 8000;
+
+  const fmtMz = (v) => String(Math.round(v * 10000) / 10000);
+
+  // What the preview shows: the spectrum's name, peaks and precursor m/z, a stick
+  // plot of its peaks, and what keeps it from being searched.
+  function spectrumPreviewParts(r) {
+    const peaks = r.peaks || [];
+    const out = [];
+    if (peaks.length) {
+      const n = peaks.length;
+      const range = n > 1 ? `, m/z ${fmtMz(peaks[0][0])} to ${fmtMz(peaks[n - 1][0])}` : `, m/z ${fmtMz(peaks[0][0])}`;
+      const prec = r.precursor_mz !== null && r.precursor_mz !== undefined
+        ? `; precursor m/z ${fmtMz(r.precursor_mz)}${r.precursor_from === "text" ? " (from the pasted text)" : ""}` : "";
+      const name = r.name ? `**${r.name}**: ` : "";
+      out.push(h("div", { class: "small", html: SMA.md(`${name}${n} peak${n === 1 ? "" : "s"}${range}${prec}`) }));
+      const marked = [r.precursor_mz, r.text_precursor_mz].find((v) => v !== null && v !== undefined);
+      out.push(spectrumPlot(peaks, marked === undefined ? null : marked));
+    }
+    if (r.problem) out.push(msg("warning", r.problem));
+    const notes = [];
+    if (r.unread) notes.push(`${r.unread} line${r.unread === 1 ? " that begins" : "s that begin"} with a number could not be read as a peak.`);
+    if (r.empty) notes.push(`${r.empty} peak${r.empty === 1 ? "" : "s"} with an intensity or m/z of 0 ${r.empty === 1 ? "was" : "were"} left out.`);
+    if (r.precursor_from === "typed" && r.text_precursor_mz !== null && r.text_precursor_mz !== undefined &&
+        Math.abs(r.text_precursor_mz - r.precursor_mz) > 0.001) {
+      notes.push(`The pasted text gives precursor m/z ${fmtMz(r.text_precursor_mz)}; the one entered, ${fmtMz(r.precursor_mz)}, is searched.`);
+    }
+    if (peaks.length && peaks.length < 5 && !r.problem) {
+      notes.push(`A match needs at least the Minimum Matching Peaks of the search (5 by default), and the spectrum has ${peaks.length}.`);
+    }
+    if (notes.length) out.push(msg("info", notes.join(" ")));
+    return out;
+  }
+
+  // The peaks as a stick plot: relative intensity over m/z, every peak drawn, the
+  // precursor m/z marked. Hovering a peak gives its m/z and intensity.
+  function spectrumPlot(peaks, precursor) {
+    const NS = "http://www.w3.org/2000/svg";
+    const el = (tag, attrs, ...kids) => {
+      const e = document.createElementNS(NS, tag);
+      for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, String(v));
+      kids.forEach((c) => e.append(c));
+      return e;
+    };
+    const W = 640, H = 180, L = 44, R = 14, T = 24, B = 30;
+    const hasPrec = Number.isFinite(precursor);
+    const mzs = peaks.map((p) => p[0]);
+    const lo0 = Math.min(...mzs, hasPrec ? precursor : Infinity);
+    const hi0 = Math.max(...mzs, hasPrec ? precursor : -Infinity);
+    const pad = Math.max((hi0 - lo0) * 0.04, 1);
+    const lo = Math.max(0, lo0 - pad), hi = hi0 + pad;
+    const top = Math.max(...peaks.map((p) => p[1]));
+    const x = (mz) => L + ((mz - lo) / (hi - lo)) * (W - L - R);
+    const y = (rel) => H - B - rel * (H - T - B);
+    const svg = el("svg", { class: "spectrum-plot", viewBox: `0 0 ${W} ${H}`, role: "img",
+      "aria-label": `Pasted spectrum: ${peaks.length} peaks, relative intensity over m/z` });
+    // gridlines and the intensity axis (0, 50 and 100 % of the highest peak)
+    for (const rel of [0, 0.5, 1]) {
+      svg.append(el("line", { x1: L, x2: W - R, y1: y(rel), y2: y(rel), class: rel ? "grid" : "axis" }));
+      svg.append(el("text", { x: L - 6, y: y(rel) + 4, "text-anchor": "end", class: "tick" }, `${rel * 100}%`));
+    }
+    // m/z ticks at round steps
+    const raw = (hi - lo) / 6;
+    const mag = 10 ** Math.floor(Math.log10(raw));
+    const step = [1, 2, 5, 10].map((f) => f * mag).find((s) => s >= raw);
+    for (let t = Math.ceil(lo / step) * step; t <= hi; t += step) {
+      svg.append(el("text", { x: x(t), y: H - B + 16, "text-anchor": "middle", class: "tick" }, fmtMz(t)));
+    }
+    svg.append(el("text", { x: W - R, y: H - 2, "text-anchor": "end", class: "tick" }, "m/z"));
+    if (hasPrec) {
+      const px = x(precursor);
+      svg.append(el("line", { x1: px, x2: px, y1: T - 8, y2: H - B, class: "precursor" }));
+      const right = px > W - 150;
+      svg.append(el("text", { x: right ? px - 4 : px + 4, y: T - 10, "text-anchor": right ? "end" : "start", class: "tick" },
+        `precursor ${fmtMz(precursor)}`));
+    }
+    for (const [mz, int] of peaks) {
+      const px = x(mz), py = y(int / top);
+      svg.append(el("g", { class: "peak" },
+        el("title", {}, `m/z ${fmtMz(mz)}: ${Math.round((int / top) * 1000) / 10}% (intensity ${int.toLocaleString("en-US")})`),
+        el("line", { x1: px, x2: px, y1: H - B, y2: py, class: "stick" }),
+        el("line", { x1: px, x2: px, y1: H - B, y2: Math.min(py, H - B - 6), class: "hit" })));
+    }
+    return h("div", { class: "spectrum-plot-box" }, svg);
+  }
+
   class StructureInput {
     constructor(container, prefix, opts = {}) {
       this.prefix = prefix;
@@ -131,10 +228,10 @@ const SearchUI = (() => {
       this.key = `sm_input_${prefix}`;
       this.st = loadState(this.key, {
         nameQuery: "", lastFetched: null, suggestions: [], nameChoice: null, nameWarning: null,
-        smiles: "", newSmiles: "", editorOpen: false, classLabel: "", usi: "", massql: "",
+        smiles: "", newSmiles: "", editorOpen: false, classLabel: "", usi: "", massql: "", spectrum: "", precursorMz: "",
       });
       this.file = null;
-      this.type = null; // smiles | smarts | Invalid | class_label | usi | massql | null
+      this.type = null; // smiles | smarts | Invalid | class_label | usi | spectrum | massql | null
       this.listeners = [];
       this.lookup = null; // the name lookup under way (track)
       const link = SMA.linkParams("input");
@@ -146,14 +243,15 @@ const SearchUI = (() => {
 
     save() { saveState(this.key, this.st); }
 
-    // A link's ?usi= / ?massql= / ?smiles= (with ?name= when it came from a name
-    // search) / ?class= / ?name= replaces this tab's input.
+    // A link's ?usi= / ?spectrum= (with ?pmz=) / ?massql= / ?smiles= (with ?name=
+    // when it came from a name search) / ?class= / ?name= replaces this tab's input.
     fromLink(p) {
       if (!p) return;
       const v = (k) => String(p[k] || "").trim();
       Object.assign(this.st, { nameQuery: "", lastFetched: null, suggestions: [], nameChoice: null, nameWarning: null,
-        smiles: "", newSmiles: "", editorOpen: false, classLabel: "", usi: "", massql: "" });
+        smiles: "", newSmiles: "", editorOpen: false, classLabel: "", usi: "", massql: "", spectrum: "", precursorMz: "" });
       if (v("usi")) this.st.usi = v("usi");
+      else if (v("spectrum")) Object.assign(this.st, { spectrum: v("spectrum"), precursorMz: v("pmz") });
       else if (v("massql")) this.st.massql = v("massql");
       else if (v("smiles")) Object.assign(this.st, { smiles: v("smiles"), nameQuery: v("name") });
       else if (v("class")) this.st.classLabel = v("class");
@@ -164,6 +262,8 @@ const SearchUI = (() => {
     urlParams() {
       const s = this.st;
       if (s.usi) return { usi: s.usi };
+      // a long peak list stays out of the address (the tab keeps it)
+      if (s.spectrum) return s.spectrum.length <= SPECTRUM_IN_LINK ? { spectrum: s.spectrum, pmz: s.precursorMz } : {};
       if (s.massql) return { massql: s.massql };
       if (s.classLabel) return { class: s.classLabel };
       return { name: s.nameQuery, smiles: s.smiles.trim() ? this.effective() : "" };
@@ -174,8 +274,11 @@ const SearchUI = (() => {
 
     // The search input sent to the server (see workflows::SearchInput).
     input() {
+      const spectrum = this.st.spectrum.trim();
       return {
         usi: this.st.usi.trim(),
+        spectrum,
+        precursor_mz: spectrum ? this.st.precursorMz.trim() : "",
         massql: this.st.massql.trim(),
         smiles: this.st.smiles.trim() ? this.effective() : "",
         class_label: this.st.classLabel,
@@ -184,7 +287,7 @@ const SearchUI = (() => {
     }
     hasInput() {
       const i = this.input();
-      return !!(i.usi || i.massql || i.smiles || i.class_label || i.name_query.trim() || this.file);
+      return !!(i.usi || i.spectrum || i.massql || i.smiles || i.class_label || i.name_query.trim() || this.file);
     }
 
     render(container) {
@@ -207,8 +310,23 @@ const SearchUI = (() => {
       const compHelp = h("span", { class: "help", title: "The GNPS2 MassQL Compendium's queries of MS2 scans." }, " ⓘ");
       const compPick = h("div", { class: "massql-pick hidden" }, compSel, compHelp);
       const compAbout = h("div", { class: "small muted massql-about" });
-      const massqlPop = h("div", { class: "massql-pop" }, massqlInput, h("div", { class: "massql-more" }, compPick, compAbout));
+      // the MassQL documentation, on the compendium's line (there also without it)
+      const massqlDocs = h("a", { class: "massql-docs", href: MASSQL_DOCS, target: "_blank", rel: "noopener" }, "MassQL documentation");
+      const massqlPop = h("div", { class: "massql-pop" }, massqlInput,
+        h("div", { class: "massql-more" }, h("div", { class: "massql-tools" }, compPick, massqlDocs), compAbout));
       const massqlBox = h("div", { class: "massql-box" }, massqlPop);
+      // a pasted spectrum: a box like the others, one line high; clicked, it opens
+      // over its neighbours, the precursor m/z under the peaks
+      const spectrumHint = { closed: "Paste peaks…", open: "138.0662 100\n110.0713 12.5\n…" };
+      const spectrumInput = h("textarea", { id: id("spectrum"), class: "code", rows: 1, autocomplete: "off", spellcheck: "false",
+        placeholder: spectrumHint.closed });
+      const pmzInput = h("input", { type: "text", id: id("pmz"), inputmode: "decimal", autocomplete: "off", spellcheck: "false",
+        placeholder: "e.g., 195.0877" });
+      const spectrumPop = h("div", { class: "spectrum-pop" }, spectrumInput,
+        h("div", { class: "spectrum-more" },
+          h("label", { class: "field", for: id("pmz") }, "Precursor m/z"), pmzInput,
+          h("p", { class: "small muted" }, SPECTRUM_FORMATS)));
+      const spectrumBox = h("div", { class: "spectrum-box" }, spectrumPop);
       const fileInput = h("input", { type: "file", accept: this.opts.mgf ? ".csv,.mgf,text/csv" : ".csv,text/csv" });
       const fileName = h("div", { class: "small muted", style: "margin-top:0.4rem" });
       // examples of the batch files the page takes (static/examples), what each
@@ -264,7 +382,7 @@ const SearchUI = (() => {
       const col = (...c) => h("div", {}, ...c);
       const or = () => h("div", { class: "or" }, "or");
       const help = (t) => h("span", { class: "help", title: t }, " ⓘ");
-      const row = h("div", { class: "input-row input-row-5" },
+      const row = h("div", { class: "input-row input-row-6" },
         col(h("label", { class: "field", for: id("name") }, "Chemical name", help("Type a chemical name to search PubChem for its structure.")), nameInput, nameSuggest, nameStatus,
             this.opts.batchBelowName ? batch : ""),
         or(),
@@ -277,6 +395,11 @@ const SearchUI = (() => {
             classSel),
         or(),
         col(h("label", { class: "field", for: id("usi") }, "USI", help("Provide a USI to directly search this spectrum. No structure is required.")), usiInput),
+        or(),
+        col(h("label", { class: "field", for: id("spectrum") }, "Spectrum",
+          help("Paste one MS/MS spectrum, its peaks and its precursor m/z, to search it with FASST as a USI's spectrum is. " +
+            "No structure is required. " + SPECTRUM_FORMATS)),
+          spectrumBox),
         or(),
         col(h("label", { class: "field", for: id("massql") }, "MassQL query",
           help("Search all public raw data with a MassQL query, run by FASST2 as written. No structure is required. " +
@@ -291,7 +414,8 @@ const SearchUI = (() => {
       this.preview = h("div");
       container.append(this.preview);
 
-      this.el = { nameInput, nameSuggest, nameStatus, smilesInput, classSel, usiInput, massqlInput, massqlPop, compSel, compPick, compAbout };
+      this.el = { nameInput, nameSuggest, nameStatus, smilesInput, classSel, usiInput, spectrumInput, pmzInput, spectrumPop,
+        massqlInput, massqlPop, compSel, compPick, compAbout };
       const isOpen = () => massqlPop.classList.contains("open");
       // as wide as the row, the box's padding over its edges (style.css)
       const fit = () => { massqlPop.style.width = `${row.getBoundingClientRect().width + 18}px`; };
@@ -323,11 +447,46 @@ const SearchUI = (() => {
       document.addEventListener("pointerdown", (e) => { if (isOpen() && !e.composedPath().includes(massqlBox)) closeMassql(); });
       massqlBox.addEventListener("focusout", (e) => { if (e.relatedTarget && !massqlBox.contains(e.relatedTarget)) closeMassql(); });
       window.addEventListener("resize", () => { if (isOpen()) fit(); });
+      // the spectrum box: as wide as the row, up to a peak list's width, and at
+      // least as wide as the box itself (one box to a line on a narrow screen)
+      const spectrumOpen = () => spectrumPop.classList.contains("open");
+      const fitSpectrum = () => {
+        const own = spectrumBox.getBoundingClientRect().width + 18;
+        spectrumPop.style.width = `${Math.max(own, Math.min(row.getBoundingClientRect().width + 18, 560))}px`;
+      };
+      const openSpectrum = () => {
+        if (spectrumOpen()) return;
+        spectrumBox.style.height = `${spectrumBox.getBoundingClientRect().height}px`;
+        fitSpectrum();
+        spectrumPop.classList.add("open");
+        spectrumInput.placeholder = spectrumHint.open;
+        this.sizeSpectrum();
+      };
+      const closeSpectrum = () => {
+        if (!spectrumOpen()) return;
+        spectrumPop.classList.remove("open");
+        spectrumPop.style.width = "";
+        spectrumBox.style.height = "";
+        spectrumInput.placeholder = spectrumHint.closed;
+        this.sizeSpectrum();
+        spectrumInput.scrollTop = 0;
+        spectrumInput.scrollLeft = 0;
+      };
+      spectrumInput.addEventListener("focus", openSpectrum);
+      spectrumInput.addEventListener("input", () => this.sizeSpectrum());
+      spectrumPop.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") { e.preventDefault(); document.activeElement.blur(); closeSpectrum(); }
+      });
+      document.addEventListener("pointerdown", (e) => { if (spectrumOpen() && !e.composedPath().includes(spectrumBox)) closeSpectrum(); });
+      spectrumBox.addEventListener("focusout", (e) => { if (e.relatedTarget && !spectrumBox.contains(e.relatedTarget)) closeSpectrum(); });
+      window.addEventListener("resize", () => { if (spectrumOpen()) fitSpectrum(); });
       nameInput.addEventListener("change", () => this.onName());
       nameSuggest.querySelector("select").addEventListener("change", (e) => this.onChoice(e.target.value));
       smilesInput.addEventListener("change", () => this.onSmiles());
       classSel.addEventListener("change", () => this.onClass());
       usiInput.addEventListener("change", () => this.onUsi());
+      spectrumInput.addEventListener("change", () => this.onSpectrum());
+      pmzInput.addEventListener("change", () => this.onSpectrum());
       massqlInput.addEventListener("change", () => this.onMassql());
       compSel.addEventListener("change", () => this.onCompendium());
       SMA.searchable(classSel, "Type to search class labels…");
@@ -359,10 +518,12 @@ const SearchUI = (() => {
     // what the boxes hold: at once, as it does not move the page (later, it could
     // undo what is typed into a box meanwhile)
     syncValues() {
-      const { nameInput, smilesInput, classSel, usiInput, massqlInput } = this.el;
+      const { nameInput, smilesInput, classSel, usiInput, spectrumInput, pmzInput, massqlInput } = this.el;
       nameInput.value = this.st.nameQuery;
       smilesInput.value = this.st.smiles;
       usiInput.value = this.st.usi;
+      spectrumInput.value = this.st.spectrum;
+      pmzInput.value = this.st.precursorMz;
       massqlInput.value = this.st.massql;
       classSel.value = this.st.classLabel;
       SMA.refreshSelect(classSel);
@@ -385,6 +546,14 @@ const SearchUI = (() => {
       const q = this.compendiumQuery();
       this.el.compAbout.replaceChildren(...(q ? compendiumAbout(q, this.comp) : []));
       this.sizeMassql();
+    }
+
+    // one line high, as the other boxes; opened, as high as the peaks (8 to 16 lines)
+    sizeSpectrum() {
+      const { spectrumInput: ta, spectrumPop } = this.el;
+      if (!spectrumPop.classList.contains("open")) { ta.rows = 1; return; }
+      ta.rows = 8;
+      while (ta.rows < 16 && ta.scrollHeight > ta.clientHeight) ta.rows += 1;
     }
 
     // one line high, as the other boxes; opened, as high as the query with its
@@ -440,7 +609,8 @@ const SearchUI = (() => {
       const q = this.el.nameInput.value;
       if (this.lookup && this.lookup.q === q) return this.lookup.done; // under way
       if (q === this.st.nameQuery && (!q || q === this.st.lastFetched)) return Promise.resolve(); // nothing new
-      Object.assign(this.st, { nameQuery: q, editorOpen: false, newSmiles: "", smiles: "", classLabel: "", usi: "", massql: "" });
+      Object.assign(this.st, { nameQuery: q, editorOpen: false, newSmiles: "", smiles: "", classLabel: "", usi: "", massql: "",
+        spectrum: "", precursorMz: "" });
       if (!q) {
         this.lookup = null;
         Object.assign(this.st, { suggestions: [], lastFetched: null, nameWarning: null });
@@ -482,19 +652,29 @@ const SearchUI = (() => {
     onSmiles() {
       this.lookup = null;
       Object.assign(this.st, { smiles: this.el.smilesInput.value.trim(), editorOpen: false, newSmiles: "", nameQuery: "",
-        suggestions: [], lastFetched: null, nameWarning: null, classLabel: "", usi: "", massql: "" });
+        suggestions: [], lastFetched: null, nameWarning: null, classLabel: "", usi: "", massql: "", spectrum: "", precursorMz: "" });
       this.save(); this.redraw();
     }
 
     onClass() {
       this.lookup = null;
-      Object.assign(this.st, { classLabel: this.el.classSel.value, editorOpen: false, newSmiles: "", smiles: "", usi: "", massql: "" });
+      Object.assign(this.st, { classLabel: this.el.classSel.value, editorOpen: false, newSmiles: "", smiles: "", usi: "", massql: "",
+        spectrum: "", precursorMz: "" });
       this.save(); this.redraw();
     }
 
     onUsi() {
       this.lookup = null;
-      Object.assign(this.st, { usi: this.el.usiInput.value.trim(), massql: "", smiles: "", newSmiles: "", editorOpen: false, classLabel: "",
+      Object.assign(this.st, { usi: this.el.usiInput.value.trim(), massql: "", spectrum: "", precursorMz: "", smiles: "", newSmiles: "",
+        editorOpen: false, classLabel: "", nameQuery: "", suggestions: [], lastFetched: null, nameWarning: null });
+      this.save(); this.redraw();
+    }
+
+    // the peaks or the precursor m/z changed: the spectrum is the input
+    onSpectrum() {
+      this.lookup = null;
+      Object.assign(this.st, { spectrum: this.el.spectrumInput.value.trim(), precursorMz: this.el.pmzInput.value.trim(),
+        usi: "", massql: "", smiles: "", newSmiles: "", editorOpen: false, classLabel: "",
         nameQuery: "", suggestions: [], lastFetched: null, nameWarning: null });
       this.save(); this.redraw();
     }
@@ -511,8 +691,8 @@ const SearchUI = (() => {
 
     onMassql() {
       this.lookup = null;
-      Object.assign(this.st, { massql: this.el.massqlInput.value.trim(), usi: "", smiles: "", newSmiles: "", editorOpen: false, classLabel: "",
-        nameQuery: "", suggestions: [], lastFetched: null, nameWarning: null });
+      Object.assign(this.st, { massql: this.el.massqlInput.value.trim(), usi: "", spectrum: "", precursorMz: "", smiles: "", newSmiles: "",
+        editorOpen: false, classLabel: "", nameQuery: "", suggestions: [], lastFetched: null, nameWarning: null });
       this.save(); this.redraw();
     }
 
@@ -520,6 +700,7 @@ const SearchUI = (() => {
       const area = this.preview;
       const seq = (this.seq = (this.seq || 0) + 1);
       if (this.st.usi) { this.type = "usi"; area.replaceChildren(); this.emit(); return; }
+      if (this.st.spectrum) { this.type = "spectrum"; this.emit(); this.spectrumPreview(area, seq); return; }
       if (this.st.massql) { this.type = "massql"; area.replaceChildren(); this.emit(); return; }
       if (!this.st.smiles) {
         if (this.st.classLabel) {
@@ -554,6 +735,21 @@ const SearchUI = (() => {
         area.append(msg("warning", "Not a valid SMILES/SMARTS"));
       }
       this.emit();
+    }
+
+    // the pasted spectrum as the server reads it: what it is searched as, its peaks
+    // drawn, and what keeps it from being searched
+    async spectrumPreview(area, seq) {
+      area.replaceChildren(spinner("Reading the spectrum…"));
+      let r;
+      try {
+        r = await api("/api/preview/spectrum", { body: { text: this.st.spectrum, precursor_mz: this.st.precursorMz } });
+      } catch (e) {
+        if (seq === this.seq) area.replaceChildren(msg("error", e.message));
+        return;
+      }
+      if (seq !== this.seq) return;
+      area.replaceChildren(...spectrumPreviewParts(r));
     }
 
     editorBlock(smiles) {
@@ -600,6 +796,7 @@ const SearchUI = (() => {
     smarts: ["substructure", "Substructure match (a SMARTS pattern is always searched as a substructure)"],
     class_label: ["exact", "Class search: all library molecules in the class (a class has no structure to compare)"],
     usi: ["exact", "None: the spectrum the USI points to is searched as it is"],
+    spectrum: ["exact", "None: the pasted spectrum is searched as it is"],
     massql: ["exact", "None: FASST2 runs the MassQL query as written"],
   };
 
@@ -646,9 +843,9 @@ const SearchUI = (() => {
       return fixed ? fixed[0] : this.st.searchtype;
     }
 
-    // Whether what was entered finds library spectra (a USI's spectrum and a
-    // MassQL query are searched as they are).
-    findsLibrary() { return !["usi", "massql"].includes(this.input.type); }
+    // Whether what was entered finds library spectra (a USI's spectrum, a pasted
+    // spectrum and a MassQL query are searched as they are).
+    findsLibrary() { return !["usi", "spectrum", "massql"].includes(this.input.type); }
 
     // Leave out the spectra of synthesis libraries, where there are library spectra.
     excludesSynthesis() { return this.findsLibrary() && (!this.synthesisBox || this.st.synthesis !== "include"); }
@@ -719,13 +916,19 @@ const SearchUI = (() => {
     index: ["Raw data spectrum", "Peaks of the raw data spectrum without a match in the query are ignored, e.g. co-isolated ions."],
     query: ["Query spectrum", "Peaks of the query spectrum without a match in the raw data spectrum are ignored."],
   };
+  // FASSTrecords keeps a match when its library spectrum ranks at most this high
+  // among the library spectra matching that scan (annotation_rank; 1 is the best
+  // match, 0 keeps every rank)
+  const DEFAULT_RANK = 1;
 
   class RawOptions {
     constructor(container, prefix, opts = {}) {
-      this.key = `sm_raw_${prefix}`;
+      // "raw2": the annotation rank's default is 1 since 2026-12-09 (it was 0), which
+      // the settings a tab kept from before would otherwise hold on to
+      this.key = `sm_raw2_${prefix}`;
       this.opts = Object.assign({ cards: false, analogues: false, forceFasst: false }, opts);
       const defaults = {
-        mode: "FASSTrecords", minCos: 0.7, minPeaks: 5, minRank: 0, precTol: "0.02", fragTol: "0.02",
+        mode: "FASSTrecords", minCos: 0.7, minPeaks: 5, minRank: DEFAULT_RANK, precTol: "0.02", fragTol: "0.02",
         modSearch: false, elimination: true, addition: true, analoguesSameDataset: false,
         modFormula: "", modMass: "", subsetMod: false, modCondition: "Raw file",
         score: "cosine", reverse: "index",
@@ -739,7 +942,7 @@ const SearchUI = (() => {
         this.st = Object.assign({}, defaults, {
           mode: ["FASSTrecords", "FASST"].includes(p.mode) ? p.mode : defaults.mode,
           minCos: num("cosine", defaults.minCos), minPeaks: Math.round(num("peaks", defaults.minPeaks)),
-          minRank: Math.min(10, Math.max(0, Math.round(num("rank", 0)))),
+          minRank: Math.min(10, Math.max(0, Math.round(num("rank", DEFAULT_RANK)))),
           precTol: p.prectol || defaults.precTol, fragTol: p.fragtol || defaults.fragTol,
           modSearch: flag("modsearch", false), elimination: flag("elimination", true), addition: flag("addition", true),
           analoguesSameDataset: flag("analogues", false), modFormula: p.modformula || "", modMass: p.modmass || "",
@@ -764,7 +967,8 @@ const SearchUI = (() => {
         out.score = s.score;
         if (s.score === "reverse_cosine") out.reverse = s.reverse;
       }
-      Object.assign(out, { cosine: s.minCos, peaks: s.minPeaks, rank: Number(s.minRank) ? s.minRank : "" });
+      Object.assign(out, { cosine: s.minCos, peaks: s.minPeaks });
+      if (mode === "FASSTrecords") out.rank = this.minRank(); // 0 too: a link without it means the default
       if (mode === "FASST") {
         Object.assign(out, { prectol: s.precTol, fragtol: s.fragTol });
         if (s.modSearch) {
@@ -781,6 +985,11 @@ const SearchUI = (() => {
     // below: they are left out when all are.
     setForceFasst(v, massql = null) { this.opts.forceFasst = v; this.massql = v ? massql : null; this.render(); SMA.syncUrl(); }
     mode() { return this.opts.forceFasst ? "FASST" : this.st.mode; }
+    // the rank as a search takes it: 0 to 10, the default where the box is empty
+    minRank() {
+      const r = parseInt(this.st.minRank, 10);
+      return Number.isFinite(r) ? Math.min(10, Math.max(0, r)) : DEFAULT_RANK;
+    }
 
     render() {
       const mode = this.mode();
@@ -798,7 +1007,7 @@ const SearchUI = (() => {
       root.append(h("div", {}, h("label", { class: "field" }, "Mode"),
         h("div", { class: "radio-group" }, ["FASSTrecords", "FASST"].map((m) => h("label", {},
           h("input", { type: "radio", name: `${this.key}_mode`, value: m, checked: mode === m, disabled: this.opts.forceFasst, onchange: rerender("mode") }), m)))));
-      if (this.opts.forceFasst) root.append(h("div", { class: "small muted" }, "USI, MGF and MassQL queries have no library spectrum ids, so only FASST can search them."));
+      if (this.opts.forceFasst) root.append(h("div", { class: "small muted" }, "USIs, pasted or MGF spectra and MassQL queries have no library spectrum ids, so only FASST can search them."));
       const massqlNote = this.massql === "all"
         ? "A MassQL query is run by FASST2 as written: its own conditions decide what matches, so it takes no score, peak, tolerance or modification settings."
         : "MassQL queries are run by FASST2 as written: the settings below apply to the other queries.";
@@ -814,7 +1023,7 @@ const SearchUI = (() => {
         });
         root.append(h("div", { class: "row" },
           records,
-          h("div", { class: "col card orange", html: `<h4><strong>FASST</strong></h4><p>Can be slow especially for molecules expected to be present in many datasets or large numbers of spectra. Searches can take several minutes and even fail depending on current traffic.<br/>Allows the discovery of unknown chemical analogues through modification search, and scoring by cosine, spectral entropy or reverse cosine.<br/>Always up to date with the latest raw data indexed at <a href="https://fasst.gnps2.org/" target="_blank" style="color:#e76f51;">fasst.gnps2.org</a>.</p>` })));
+          h("div", { class: "col card orange", html: `<h4><strong>FASST</strong></h4><p>Can be slow especially for molecules expected to be present in many datasets or large numbers of spectra. Searches can take several minutes and even fail depending on current traffic.<br/>Allows the discovery of unknown chemical analogues through modification search, and scoring by cosine, spectral entropy or reverse cosine.</p>` })));
       }
       if (this.massql === "all") { this.root.replaceChildren(root); return; }
 
@@ -837,9 +1046,11 @@ const SearchUI = (() => {
       const minimums = [
         num(`Minimum ${SCORES[score].column}`, "minCos", { min: minCosAllowed, max: 1, step: 0.01 }),
         num("Minimum Matching Peaks", "minPeaks", { min: minPeaksAllowed, step: 1 }),
-        num("Minimum Annotation Rank (0 disables)", "minRank", { min: 0, max: 10, step: 1 }),
       ];
-      root.append(mode === "FASST" ? h("div", { class: "row" }, scoreCol, ...minimums) : h("div", { class: "row" }, ...minimums, scoreCol));
+      // the annotation rank is FASSTrecords' own (annotation_rank of its matches);
+      // FASST has none. The row keeps four columns, as the one under it.
+      if (mode === "FASST") root.append(h("div", { class: "row" }, scoreCol, ...minimums, h("div", { class: "col" })));
+      else root.append(h("div", { class: "row" }, ...minimums, num("Minimum Annotation Rank (0 disables)", "minRank", { min: 0, max: 10, step: 1 }), scoreCol));
 
       if (mode === "FASST") {
         const text = (label, key, ph) => h("div", {}, h("label", { class: "field" }, label),
@@ -876,7 +1087,8 @@ const SearchUI = (() => {
       const mode = this.mode();
       const mod = mode === "FASST" && this.st.modSearch;
       return {
-        mode, min_cosine: Number(this.st.minCos), min_peaks: parseInt(this.st.minPeaks, 10), min_rank: parseInt(this.st.minRank, 10) || 0,
+        mode, min_cosine: Number(this.st.minCos), min_peaks: parseInt(this.st.minPeaks, 10),
+        min_rank: mode === "FASSTrecords" ? this.minRank() : 0,
         score: mode === "FASST" ? this.st.score : "cosine", reverse: this.st.reverse,
         prec_tol: this.st.precTol, frag_tol: this.st.fragTol,
         modification_search: mod, elimination: this.st.elimination, addition: this.st.addition,

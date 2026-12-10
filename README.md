@@ -289,8 +289,9 @@ https://<host>/?session=<id>&smiles=CN1C%3DNC2C1C(%3DO)N(C(%3DO)N2C)C&searchtype
 - `session` reopens that session - its results and files - for as long as its
   folder in `sessionoutput/` exists. A session that is gone is ignored: a new one is
   started and the search settings from the link are filled in.
-- Search settings: `name`, `smiles`, `class`, `usi`, `massql` (what to search
-  for); `searchtype`, `tanimoto`, `formula`, `elements` (library search),
+- Search settings: `name`, `smiles`, `class`, `usi`, `spectrum` and `pmz` (a
+  pasted spectrum of up to 8,000 characters and its precursor m/z), `massql`
+  (what to search for); `searchtype`, `tanimoto`, `formula`, `elements` (library search),
   `synthesis=include` (library search on the LifeMASST and GeoMASST pages); `mode`,
   `score`, `reverse`, `cosine` (the minimum score), `peaks`, `rank`, `prectol`,
   `fragtol`, `modsearch`, `elimination`, `addition`, `analogues`, `modformula`,
@@ -405,7 +406,7 @@ On the LifeMASST and GeoMASST pages, whose searches go on to the raw data at onc
 the box is a search option under "Advanced search options", ticked; unticked, a
 link says so with `synthesis=include`. A query whose spectra are all in synthesis
 libraries is named in a note and not searched. Neither page shows the box for a
-USI or a MassQL query, which have no library spectra. The server sets synthesis
+USI, a pasted spectrum or a MassQL query, which have no library spectra. The server sets synthesis
 spectra aside only when the search asks for it (`exclude_synthesis`), as the
 pages do.
 
@@ -592,6 +593,36 @@ accepts one, which stops that search). The file keeps the queries FASST2
 refuses, with its reason, and the page does not offer them; run the script again
 when the compendium changes or FASST2 runs more, such as neutral losses.
 
+### A pasted spectrum
+
+The Spectrum box takes one MS/MS spectrum, pasted, with its precursor m/z, on
+all three pages. FASST searches it as it searches a spectrum of an uploaded MGF
+file, so only FASST mode searches it, and the library search does not apply to
+it. Like the MassQL box, it is one line high and, clicked, opens over its
+neighbours, with the precursor m/z under the peaks. The server reads the text
+(`src/spectrum.rs`) as tools and web pages give spectra:
+
+- one peak per line, m/z and intensity separated by spaces, tabs, commas or
+  semicolons; further columns (a relative intensity, an annotation) and lines
+  that do not begin with a number (headers) are left aside;
+- m/z:intensity pairs (MS-DIAL, MoNA), several peaks on a line separated by
+  semicolons (NIST MSP), or one line of numbers, m/z and intensity in turn;
+- JSON: `[[m/z, intensity], ...]` (GNPS), a list of `{"mz": ..., "intensity":
+  ...}`, or the GNPS USI resolver's download (`peaks`, `precursor_mz`);
+- one spectrum of an MGF or MSP file or a MassBank record, whose precursor m/z
+  (`PEPMASS`, `PrecursorMZ`, `MS$FOCUSED_ION: PRECURSOR_M/Z`) is searched when
+  none is typed. A text with several spectra is refused.
+
+Decimal commas (`138,0662`, as a spreadsheet in German writes numbers) are read
+as such where no peak has a decimal point, and a spreadsheet's thousands
+separators (`1,250` between tabs) are dropped. Peaks with an intensity of 0 are
+left out, and a spectrum may have at most 2,000 peaks. The spectrum is named after
+the text's `NAME` (MSP `Name:`, MassBank `CH$NAME:`), else after a first line `#
+name`, else after its precursor m/z (`Spectrum_195_0877`). Under the row the page
+shows what the server read: the name, the number of peaks and their m/z range,
+the precursor m/z, a stick plot of the peaks, and what keeps the spectrum from
+being searched (no precursor m/z, no peaks).
+
 ### GeoMASST's map layers
 
 A GeoMASST map page carries its matches and background sites, not its map
@@ -657,14 +688,14 @@ lakes lie under them.
 ### Searching from the LifeMASST and GeoMASST pages
 
 Neither page requires a StructureMASST run first: both offer the StructureMASST
-search controls directly — name, SMILES/SMARTS, class label, USI or MassQL
-query, a batch CSV, and the same advanced options — and run the same search
+search controls directly — name, SMILES/SMARTS, class label, USI, a pasted
+spectrum or a MassQL query, a batch CSV, and the same advanced options — and run the same search
 behind them. Those controls live in `static/search.js` (keyed by a page prefix)
 and the search behind them in `src/workflows.rs`, so all three pages share one
 implementation instead of each growing its own subset of the options. The
 library search type is offered only where the input leaves a choice: a SMARTS
-pattern is always searched as a substructure, and a class label, a USI or a
-MassQL query has no structure to compare (the class search takes every library
+pattern is always searched as a substructure, and a class label, a USI, a
+pasted spectrum or a MassQL query has no structure to compare (the class search takes every library
 molecule in the class), so for those the search is stated instead. The fixed
 formula and the allowed element difference show only for substructure searches,
 the one kind that applies them, and only then are they sent.

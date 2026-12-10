@@ -15,6 +15,7 @@ use crate::external;
 use crate::paging;
 use crate::plots;
 use crate::session::SessionRef;
+use crate::spectrum;
 use crate::table::Table;
 use crate::validate;
 use crate::workflows::{self, RowAction, Upload};
@@ -87,6 +88,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/pubchem/suggest", get(pubchem_suggest))
         .route("/api/pubchem/resolve", get(pubchem_resolve))
         .route("/api/preview", post(preview))
+        .route("/api/preview/spectrum", post(preview_spectrum))
         .route("/api/render", get(render))
         .route("/api/search/library", post(search_library).layer(axum::extract::DefaultBodyLimit::max(upload_limit)))
         .route("/api/jobs/{id}", get(job))
@@ -99,6 +101,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/results/values", get(result_values))
         .route("/api/results/sankey", post(result_sankey))
         .route("/api/table/rows", post(table_rows))
+        .route("/api/table/match", post(table_match))
         .route("/api/table/csv", post(table_csv))
         .route("/api/domainmasst", post(domainmasst))
         .route("/api/domainmasst/files", get(domainmasst_files))
@@ -192,8 +195,22 @@ async fn state(Sess(sid, s): Sess) -> ApiResult<Json<Value>> {
 async fn classes(State(app): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
     let labels = app.classes().await?;
     let ix = app.lib_index().await?;
-    let counts = (ix.class_labels.len() == labels.len()).then(|| ix.class_counts.clone());
-    Ok(Json(json!({"classes": labels, "counts": counts})))
+    let counts = (ix.class_labels.len() == labels.len()).then_some(ix.class_counts.as_slice());
+    Ok(Json(offered_classes(labels, counts)))
+}
+
+/// The class labels the search form offers, each with the molecules a search for
+/// it finds. A class with none (no molecule of it has a spectrum the search
+/// keeps) would find nothing, so it is left out; a batch file may still name it.
+/// Without the numbers, every label.
+fn offered_classes(labels: &[String], counts: Option<&[u64]>) -> Value {
+    match counts {
+        Some(counts) => {
+            let (classes, counts): (Vec<&String>, Vec<u64>) = labels.iter().zip(counts.iter().copied()).filter(|(_, n)| *n > 0).unzip();
+            json!({"classes": classes, "counts": counts})
+        }
+        None => json!({"classes": labels, "counts": null}),
+    }
 }
 
 /// The FASSTrecords release the server reads (its version_table): the search
@@ -264,6 +281,34 @@ async fn preview(State(app): State<Arc<AppState>>, Json(req): Json<PreviewReq>) 
         _ => (None, Some("Not a valid SMILES/SMARTS".to_string())),
     };
     Ok(Json(json!({"type": typ, "image": image, "warning": warning})))
+}
+
+#[derive(Deserialize)]
+struct SpectrumPreviewReq {
+    text: String,
+    #[serde(default)]
+    precursor_mz: String,
+}
+
+/// A pasted spectrum as the server reads it (src/spectrum.rs), for the form to
+/// show before it is searched: its peaks, the precursor m/z and the name it is
+/// searched with, and why it cannot be searched yet (`problem`).
+async fn preview_spectrum(Json(req): Json<SpectrumPreviewReq>) -> ApiResult<Json<Value>> {
+    spectrum::check_text(&req.text)?;
+    let p = spectrum::read(&req.text);
+    let q = spectrum::query(&p, &req.precursor_mz);
+    let typed = spectrum::typed(&req.precursor_mz).ok().flatten();
+    let from = if typed.is_some() { Some("typed") } else { p.precursor_mz.map(|_| "text") };
+    Ok(Json(json!({
+        "peaks": p.peaks,
+        "text_precursor_mz": p.precursor_mz,
+        "precursor_mz": q.as_ref().ok().map(|q| q.precursor_mz),
+        "precursor_from": from,
+        "name": q.as_ref().ok().map(|q| q.name.clone()),
+        "unread": p.unread,
+        "empty": p.empty,
+        "problem": q.err().map(|e| e.to_string()),
+    })))
 }
 
 #[derive(Deserialize)]
@@ -442,6 +487,9 @@ struct SankeyReq {
     #[serde(default)]
     all: bool,
     cols: Vec<String>,
+    /// of the rows these keep only (bars of the diagram clicked)
+    #[serde(default)]
+    filters: Vec<paging::RowFilter>,
 }
 
 async fn result_sankey(Sess(_, s): Sess, Json(req): Json<SankeyReq>) -> ApiResult<Json<Value>> {
@@ -455,7 +503,45 @@ async fn result_sankey(Sess(_, s): Sess, Json(req): Json<SankeyReq>) -> ApiResul
         s.data.raw_results.as_ref().and_then(|r| r.get(&req.name))
     };
     let t = t.ok_or_else(|| ApiError::bad("no results"))?;
-    Ok(Json(tokio::task::block_in_place(|| plots::raw_data_sankey(t, &req.cols))))
+    // `kept`: how many rows it shows
+    let fig = tokio::task::block_in_place(|| -> anyhow::Result<Value> {
+        if req.filters.is_empty() {
+            let mut fig = plots::raw_data_sankey(t, &req.cols, None);
+            fig["kept"] = json!(t.len());
+            return Ok(fig);
+        }
+        let kept = paging::kept(t, &req.filters)?;
+        let mut fig = plots::raw_data_sankey(t, &req.cols, Some(&kept));
+        plots::add_note(&mut fig, &paging::filters_note(&req.filters, kept.len(), t.len()));
+        fig["kept"] = json!(kept.len());
+        Ok(fig)
+    })?;
+    Ok(Json(fig))
+}
+
+#[derive(Deserialize)]
+struct MatchReq {
+    #[serde(flatten)]
+    at: paging::TableRef,
+    filters: Vec<paging::RowFilter>,
+    /// with the places of the rows kept (for a table the page has whole)
+    #[serde(default)]
+    index: bool,
+}
+
+/// The rows of a table the filters keep: how many (`kept` of `total`), the
+/// columns none of them has a value in (`empty_columns`: the Sankey does not
+/// offer those while the filters are on), with `index` where they are in it.
+async fn table_match(Sess(_, s): Sess, Json(req): Json<MatchReq>) -> ApiResult<Json<Value>> {
+    let s = s.lock().await;
+    let t = tokio::task::block_in_place(|| req.at.find(&s.data)).ok_or_else(|| ApiError::bad("This table is no longer in the session."))?;
+    let kept = tokio::task::block_in_place(|| paging::kept(t, &req.filters))?;
+    let empty = tokio::task::block_in_place(|| paging::empty_columns_in(t, &kept));
+    let mut out = json!({"kept": kept.len(), "total": t.len(), "empty_columns": empty});
+    if req.index {
+        out["index"] = json!(kept);
+    }
+    Ok(Json(out))
 }
 
 /// One page of a table /api/state sent without its rows, sorted and filtered.
@@ -471,6 +557,9 @@ struct CsvReq {
     at: paging::TableRef,
     /// what the file is called (made safe and at most 200 characters long)
     file_name: String,
+    /// of the rows these keep only
+    #[serde(default)]
+    filters: Vec<paging::RowFilter>,
 }
 
 /// A table /api/state sent without its rows, as a CSV file in the session
@@ -478,7 +567,12 @@ struct CsvReq {
 async fn table_csv(Sess(_, s): Sess, Json(req): Json<CsvReq>) -> ApiResult<Json<Value>> {
     let s = s.lock().await;
     let t = req.at.find(&s.data).ok_or_else(|| ApiError::bad("This table is no longer in the session."))?;
-    let file = tokio::task::block_in_place(|| paging::write_csv(t, &s.dir, &req.file_name))?;
+    let file = tokio::task::block_in_place(|| -> anyhow::Result<String> {
+        if req.filters.is_empty() {
+            return paging::write_csv(t, &s.dir, &req.file_name);
+        }
+        paging::write_csv(&t.take_rows(&paging::kept(t, &req.filters)?), &s.dir, &req.file_name)
+    })?;
     Ok(Json(json!({"file": file})))
 }
 
@@ -711,4 +805,18 @@ async fn session_file(Sess(_, s): Sess, AxPath(path): AxPath<String>) -> Respons
         }
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classes_that_find_nothing_are_not_offered() {
+        let labels: Vec<String> = ["Glycerophospholipids", "Enones", "Bilirubins"].iter().map(|s| s.to_string()).collect();
+        let offered = offered_classes(&labels, Some(&[1086, 0, 6]));
+        assert_eq!(offered, json!({"classes": ["Glycerophospholipids", "Bilirubins"], "counts": [1086, 6]}));
+        // without the numbers nothing can be told apart: every label
+        assert_eq!(offered_classes(&labels, None)["classes"].as_array().unwrap().len(), 3);
+    }
 }

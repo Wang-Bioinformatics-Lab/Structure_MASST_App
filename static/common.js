@@ -108,7 +108,7 @@ const SMA = (() => {
   // a refresh keeps what is on screen. Each kind of search control reports its
   // settings (trackUrl); a link's settings are handed to it once (linkParams).
   const LINK_KEYS = {
-    input: ["name", "smiles", "class", "usi", "massql"],
+    input: ["name", "smiles", "class", "usi", "spectrum", "pmz", "massql"],
     lib: ["searchtype", "tanimoto", "formula", "elements", "synthesis"],
     raw: ["mode", "score", "reverse", "cosine", "peaks", "rank", "prectol", "fragtol", "modsearch", "elimination", "addition",
           "analogues", "modformula", "modmass", "modcondition"],
@@ -209,6 +209,77 @@ const SMA = (() => {
     return String(text).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
 
+  // A dataset accession's page in its repository: MassIVE (MSV...), Metabolomics
+  // Workbench (ST...), MetaboLights (MTBLS...) or NORMAN's Digital Sample Freezing
+  // Platform (NORMAN-<its dataset id>); null for any other text. GeoMASST's map
+  // links the datasets of a site the same way (map_template.html, dsLink).
+  function datasetPage(accession) {
+    const s = String(accession === null || accession === undefined ? "" : accession).trim();
+    const id = s.toUpperCase();
+    if (/^MSV\d{9}$/.test(id)) return { url: `https://massive.ucsd.edu/ProteoSAFe/dataset.jsp?accession=${id}`, repo: "MassIVE" };
+    if (/^ST\d{6,}$/.test(id)) return { url: `https://www.metabolomicsworkbench.org/data/DRCCMetadata.php?Mode=Study&StudyID=${id}`, repo: "Metabolomics Workbench" };
+    if (/^MTBLS\d+$/.test(id)) return { url: `https://www.ebi.ac.uk/metabolights/${id}`, repo: "MetaboLights" };
+    const m = /^NORMAN-([0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12})$/.exec(id);
+    if (m) return { url: `https://dsfp.norman-data.eu/dataset/${m[1].toLowerCase()}`, repo: "NORMAN's Digital Sample Freezing Platform" };
+    return null;
+  }
+  // the table columns of dataset accessions: each links to its dataset's page
+  const DATASET_COLS = new Set(["ATTRIBUTE_DatasetAccession", "Dataset"]);
+  // A dataset accession's cell: its text (`html`, with what was found marked), as
+  // a link to the dataset's page when it has one.
+  function datasetCell(value, html) {
+    const page = datasetPage(value);
+    if (!page) return html;
+    const a = document.createElement("a");
+    a.className = "dataset-link";
+    a.href = page.url; a.target = "_blank"; a.rel = "noopener noreferrer";
+    a.title = `Open ${String(value).trim()} on ${page.repo}`;
+    a.innerHTML = html;
+    selectableLink(a);
+    return a;
+  }
+
+  // the text position under a point of the window: [node, offset], or null
+  function caretAt(x, y) {
+    if (document.caretPositionFromPoint) {
+      const p = document.caretPositionFromPoint(x, y);
+      return p && p.offsetNode ? [p.offsetNode, p.offset] : null;
+    }
+    const r = document.caretRangeFromPoint ? document.caretRangeFromPoint(x, y) : null;
+    return r ? [r.startContainer, r.startOffset] : null;
+  }
+
+  // Browsers drag a link instead of selecting its text (Chrome selects it only
+  // with Alt held). For a link made with this a click still opens it, and a drag
+  // over it selects its text to copy, as in any other cell; the click that ends
+  // such a drag opens nothing.
+  function selectableLink(a) {
+    let dragged = false;
+    a.addEventListener("mousedown", (e) => {
+      if (e.button !== 0 || e.detail > 1 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      e.preventDefault(); // no drag of the link: the text is selected below
+      dragged = false;
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      const from = caretAt(e.clientX, e.clientY);
+      const move = (ev) => {
+        if (!(ev.buttons & 1)) { up(); return; } // released outside the window
+        if (!dragged && Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) <= 4) return;
+        dragged = true;
+        const to = caretAt(ev.clientX, ev.clientY);
+        if (from && to) sel.setBaseAndExtent(from[0], from[1], to[0], to[1]);
+      };
+      const up = () => {
+        document.removeEventListener("mousemove", move);
+        document.removeEventListener("mouseup", up);
+        setTimeout(() => { dragged = false; }, 0); // after this release's click
+      };
+      document.addEventListener("mousemove", move);
+      document.addEventListener("mouseup", up);
+    });
+    a.addEventListener("click", (e) => { if (dragged) e.preventDefault(); });
+  }
+
   // Minimal **bold** support for messages (as st.markdown did); everything else is escaped.
   function md(text) {
     return escapeHtml(text).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
@@ -301,7 +372,7 @@ const SMA = (() => {
     if (typeof TomSelect === "undefined" || select.tomselect) return select; // without the library: a plain select
     // an empty choice ("") shows the hint instead, and × clears the box back to it
     const clearable = !select.multiple && [...select.options].some((o) => o.value === "");
-    new TomSelect(select, {
+    const ts = new TomSelect(select, {
       maxOptions: null, // every match, as a plain select would list them
       allowEmptyOption: false,
       placeholder: placeholder || "Type to search…",
@@ -309,11 +380,29 @@ const SMA = (() => {
       render: { no_results: () => '<div class="no-results">No matches</div>', option: withCount, item: withCount },
       ...more,
     });
+    // one choice: what is typed takes the place of the choice shown (style.css),
+    // which comes back if the box closes without a new one. Tom Select empties
+    // the text when the box closes or a choice is made, and says so with "update".
+    if (!select.multiple) {
+      const typing = () => ts.wrapper.classList.toggle("typing", ts.control_input.value !== "");
+      ts.control_input.addEventListener("input", typing);
+      ts.control_input.addEventListener("update", typing);
+    }
     return select;
   }
 
+  // Tom Select's sync() only adds options: its list is emptied first, so an
+  // option taken out of the select is no longer offered either. Setting the value
+  // again, it puts an empty choice into a one-choice select that has none; that
+  // goes again.
   function refreshSelect(select) {
-    if (select && select.tomselect) select.tomselect.sync();
+    const ts = select && select.tomselect;
+    if (!ts) return;
+    const hadEmpty = !!select.querySelector('option[value=""]');
+    ts.clearOptions(() => false);
+    ts.sync();
+    const added = !hadEmpty && select.querySelector('option[value=""]');
+    if (added && !added.selected) added.remove();
   }
 
   // ---------- finding text in a table ----------
@@ -490,7 +579,8 @@ const SMA = (() => {
           if ((el.findKey || "") === key) continue;
           el.findKey = key;
           const s = str(d[f]);
-          el.innerHTML = s === null ? NONE : markHtml(s, key ? marks[f] : null);
+          const link = el.firstElementChild && el.firstElementChild.classList.contains("dataset-link") ? el.firstElementChild : null;
+          (s !== null && link ? link : el).innerHTML = s === null ? NONE : markHtml(s, key ? marks[f] : null); // a dataset keeps its link
         }
       }
     }
@@ -523,6 +613,16 @@ const SMA = (() => {
         host = el;
         tab.on("scrollVertical", paintSoon);
         tab.on("renderComplete", paintSoon);
+        // a filter on the rows changes which rows are there to match
+        tab.on("dataFiltered", () => requestAnimationFrame(() => {
+          if (!active()) return;
+          hits = tab.getRows("active").filter((r) => rowMatches(r.getData()));
+          hitSet = new Set(hits.map((r) => r.getData().__i));
+          pos = cur ? hits.indexOf(cur.row) : -1;
+          if (pos < 0) setCurrent(null);
+          show();
+          paint();
+        }));
         // sorting changes the order of the matches, not which rows match
         tab.on("dataSorted", () => requestAnimationFrame(() => {
           if (!active()) return;
@@ -551,6 +651,56 @@ const SMA = (() => {
   // opts: selectable, titles: {col: header}, links: {col: displayText}, images: {col: {width, height}}, height, name,
   //   hideEmpty: [texts] hides the columns in which every row is empty or one of these texts
   //   (e.g. ReDU's "missing value"); they stay in the CSV download
+  // A column's width from its text, measured on a canvas in the table's fonts,
+  // so that Tabulator ("fitData") does not measure every cell in the page, which
+  // takes seconds for a table of 70 columns: the header with its sort arrow, the
+  // longest values, and at most the 420 px every column has (a longer text is
+  // cut there; the column can be dragged wider).
+  let tableFonts = null; // [cells, headers]
+  let canvas = null;
+  function textWidth(title, values) {
+    if (!tableFonts) {
+      const cell = h("div", { class: "tabulator-cell" });
+      const head = h("div", { class: "tabulator-col-title" });
+      const probe = h("div", { class: "tabulator", style: "position:absolute; visibility:hidden" },
+        h("div", { class: "tabulator-header" }, h("div", { class: "tabulator-col" }, head)),
+        h("div", { class: "tabulator-row" }, cell));
+      document.body.append(probe);
+      const font = (el) => { const s = getComputedStyle(el); return `${s.fontStyle} ${s.fontWeight} ${s.fontSize} ${s.fontFamily}`; };
+      tableFonts = [font(cell), font(head)];
+      probe.remove();
+      canvas = document.createElement("canvas").getContext("2d");
+    }
+    const text = (v) => (v === null || v === undefined ? "None" : String(v));
+    let longest = 0;
+    for (const v of values) longest = Math.max(longest, text(v).length);
+    // the longest texts, each once: a long text of narrow letters can be narrower than a shorter one
+    const texts = new Set();
+    for (const v of values) if (text(v).length >= longest * 0.8) texts.add(text(v));
+    canvas.font = tableFonts[1];
+    let w = canvas.measureText(String(title)).width + 36; // the header, its padding and sort arrow
+    canvas.font = tableFonts[0];
+    for (const t of texts) w = Math.max(w, canvas.measureText(t).width + 12);
+    return Math.max(48, Math.min(420, Math.ceil(w)));
+  }
+
+  // Rows are chosen with a click, but the text of a cell can be selected and
+  // copied: Tabulator's own click selection clears the page's text selection on
+  // every click. A click chooses or unchooses its row; a drag (the pointer moved
+  // between press and release) selects text and leaves the row as it was, and so
+  // does the double click that selects a word.
+  function selectOnClick(tab) {
+    let down = null;
+    tab.element.addEventListener("mousedown", (e) => { down = [e.clientX, e.clientY]; }, true);
+    tab.on("rowClick", (e, row) => {
+      if (e.target.closest("a, button, input, select, textarea, label")) return;
+      if (e.detail === 2) { row.toggleSelect(); return; } // the second click of a double click: undo the first
+      if (e.detail > 2) return;
+      if (down && Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4) return; // a drag over text
+      row.toggleSelect();
+    });
+  }
+
   function makeTable(container, table, opts = {}) {
     if (table.paged) return makePagedTable(container, table, opts);
     const wrap = h("div", { class: "table-wrap" });
@@ -588,6 +738,7 @@ const SMA = (() => {
           return a;
         };
         def.headerSort = false;
+        def.width = textWidth((opts.titles || {})[c] || c, [links[c]]);
       } else if (images[c]) {
         def.formatter = (cell) => {
           const v = cell.getValue();
@@ -601,9 +752,10 @@ const SMA = (() => {
         def.width = images[c].width + 16;
         def.maxWidth = undefined;
       } else {
-        def.formatter = (cell) => find.format(cell);
+        def.formatter = DATASET_COLS.has(c) ? (cell) => datasetCell(cell.getValue(), find.format(cell)) : (cell) => find.format(cell);
         // a find field under the header: Tabulator places it, it never filters (no success() call)
         const title = (opts.titles || {})[c] || c;
+        def.width = textWidth(title, data.map((o) => o[def.field]));
         Object.assign(def, { headerFilter: () => find.input(def.field, title), headerFilterLiveFilter: false, headerFilterPlaceholder: "find…" });
       }
       return def;
@@ -611,7 +763,7 @@ const SMA = (() => {
     if (opts.selectable) {
       columns.unshift({
         formatter: "rowSelection", titleFormatter: "rowSelection", hozAlign: "center",
-        headerSort: false, width: 40, frozen: true, cellClick: (e, cell) => cell.getRow().toggleSelect(),
+        headerSort: false, width: 40, frozen: true,
       });
     }
     const tab = new Tabulator(target, {
@@ -619,17 +771,19 @@ const SMA = (() => {
       columns,
       layout: "fitData",
       height: opts.height || (data.length > 12 ? 440 : false),
-      selectableRows: opts.selectable ? true : false,
+      selectableRows: opts.selectable ? "highlight" : false, // chosen with selectOnClick
       rowHeight: opts.rowHeight,
       rowFormatter: find.row,
       placeholder: "No rows",
       columnDefaults: { resizable: true },
     });
+    if (opts.selectable) selectOnClick(tab);
     const csvBtn = h("button", {
       onclick: () => tab.download("csv", (opts.name || "table") + ".csv"),
     }, "Download CSV");
     const hiddenNames = cols.filter((c, j) => hidden.has("c" + j));
-    const count = h("span", { class: "muted", style: "margin-right:auto" }, `${data.length} rows`);
+    const countText = h("span", {}, `${data.length} rows`);
+    const count = h("span", { class: "muted", style: "margin-right:auto" }, countText);
     if (hiddenNames.length) {
       const n = hiddenNames.length;
       count.append(" · ", h("span", {
@@ -639,10 +793,37 @@ const SMA = (() => {
     }
     find.attach(tab, target);
     tools.append(count, ...find.tools, csvBtn);
+    // filters on the rows (filterRows) wait for the table to be built
+    let built = false;
+    const whenBuilt = [];
+    tab.on("tableBuilt", () => { built = true; whenBuilt.splice(0).forEach((f) => f()); });
+    let filtered = "[]";
     return {
       tabulator: tab,
       hidden: hiddenNames,
       selected: () => tab.getSelectedData().map((d) => d.__i).sort((a, b) => a - b),
+      // Only the rows `filters` keep, at `index` (their places in the table, as
+      // POST /api/table/match gives them); without filters every row. Rows
+      // chosen are no longer. The CSV download has the rows shown.
+      filterRows(filters, index) {
+        const on = !!(filters && filters.length);
+        if (on && !index) return; // which rows is not known yet
+        const key = JSON.stringify(on ? filters : []);
+        if (key === filtered) return;
+        filtered = key;
+        const apply = () => {
+          if (opts.selectable) tab.deselectRow();
+          if (on) {
+            const keep = new Set(index);
+            tab.setFilter((d) => keep.has(d.__i));
+            countText.textContent = `${keep.size.toLocaleString("en-US")} of ${data.length.toLocaleString("en-US")} rows`;
+          } else {
+            tab.clearFilter();
+            countText.textContent = `${data.length} rows`;
+          }
+        };
+        if (built) apply(); else whenBuilt.push(apply);
+      },
     };
   }
 
@@ -711,6 +892,7 @@ const SMA = (() => {
           return a;
         };
         def.headerSort = false;
+        def.width = textWidth((opts.titles || {})[c] || c, [links[c]]);
       } else if (images[c]) {
         def.formatter = (cell) => {
           const v = cell.getValue();
@@ -726,8 +908,11 @@ const SMA = (() => {
       } else {
         def.formatter = (cell) => {
           const s = str(cell.getValue());
-          return s === null ? NONE : markHtml(s, marks[c] || null);
+          if (s === null) return NONE;
+          const html = markHtml(s, marks[c] || null);
+          return DATASET_COLS.has(c) ? datasetCell(s, html) : html;
         };
+        def.width = textWidth(title, []); // the first page's text sets it (ajaxRequestFunc)
         // a field under the header: Tabulator places it; the server filters (no success() call)
         def.headerFilter = () => bind(h("input", { type: "search", size: 1, class: "find-col", "aria-label": `Find in ${title}`,
           title: findTip(title) }), c);
@@ -738,7 +923,7 @@ const SMA = (() => {
     if (opts.selectable) {
       columns.unshift({
         formatter: "rowSelection", titleFormatter: "rowSelection", hozAlign: "center",
-        headerSort: false, width: 40, frozen: true, cellClick: (e, cell) => cell.getRow().toggleSelect(),
+        headerSort: false, width: 40, frozen: true,
       });
     }
 
@@ -747,6 +932,10 @@ const SMA = (() => {
     const count = h("span", { class: "muted", style: "margin-right:auto" }, countText);
     const chosen = new Set(); // places in the table of the rows chosen, on any page
     let loading = false;      // while a page replaces the last, its rows' selection events are not the user's
+    let sized = false;        // the columns' widths are set from the first page's text
+    let rowFilters = [];      // the rows looked in: those these keep (filterRows)
+    let asked = null;         // the filters of the page asked for last
+    let built = false;
     tab = new Tabulator(target, {
       columns,
       layout: "fitData",
@@ -762,15 +951,29 @@ const SMA = (() => {
       ajaxRequestFunc: async (url, config, params) => {
         loading = true;
         problem.replaceChildren();
+        const filters = rowFilters;
+        asked = filters;
         try {
           const r = await api("/api/table/rows", { body: Object.assign({}, table.paged, {
             page: params.page, size: params.size,
             sort: (params.sort || []).map((s) => ({ col: cols[Number(s.field.slice(1))], desc: s.dir === "desc" })),
-            find: terms, fields: textCols,
+            find: terms, fields: textCols, filters,
           }) });
+          const n = (x) => x.toLocaleString("en-US");
+          const base = r.filtered === undefined ? r.total : r.filtered; // the rows the filters keep
           countText.textContent = Object.keys(terms).length
-            ? `${r.matched.toLocaleString("en-US")} of ${r.total.toLocaleString("en-US")} rows contain the text`
-            : `${r.total.toLocaleString("en-US")} rows`;
+            ? `${n(r.matched)} of ${n(base)} rows contain the text`
+            : filters.length ? `${n(base)} of ${n(r.total)} rows` : `${n(r.total)} rows`;
+          if (!sized && tab) {
+            sized = true;
+            cols.forEach((c, j) => {
+              const col = !hidden.has(c) && !images[c] && tab.getColumn("c" + j);
+              if (!col) return;
+              const w = textWidth((opts.titles || {})[c] || c, links[c] ? [links[c]] : r.rows.map((row) => row[j]));
+              col.getDefinition().width = w; // Tabulator goes back to it when it lays the table out again
+              col.setWidth(w);
+            });
+          }
           const data = r.rows.map((row, k) => {
             const o = { __i: r.index[k] };
             row.forEach((v, j) => { o["c" + j] = v; });
@@ -783,10 +986,15 @@ const SMA = (() => {
           return { last_page: 1, last_row: 0, data: [] };
         }
       },
-      selectableRows: opts.selectable ? true : false,
+      selectableRows: opts.selectable ? "highlight" : false, // chosen with selectOnClick
       rowHeight: opts.rowHeight,
       placeholder: "No rows",
       columnDefaults: { resizable: true },
+    });
+    if (opts.selectable) selectOnClick(tab);
+    tab.on("tableBuilt", () => {
+      built = true;
+      if (asked !== null && asked !== rowFilters) tab.setPage(1); // filters set while the first page came
     });
     tab.on("rowSelected", (row) => { if (!loading) chosen.add(row.getData().__i); });
     tab.on("rowDeselected", (row) => { if (!loading) chosen.delete(row.getData().__i); });
@@ -804,7 +1012,7 @@ const SMA = (() => {
         csvBtn.textContent = "Preparing…";
         problem.replaceChildren();
         try {
-          const r = await api("/api/table/csv", { body: Object.assign({}, table.paged, { file_name: opts.name || "table" }) });
+          const r = await api("/api/table/csv", { body: Object.assign({}, table.paged, { file_name: opts.name || "table", filters: rowFilters }) });
           const a = h("a", { href: fileUrl(r.file), download: r.file.split("/").pop() });
           document.body.append(a);
           a.click();
@@ -832,6 +1040,17 @@ const SMA = (() => {
       tabulator: tab,
       hidden: hiddenNames,
       selected: () => [...chosen].sort((a, b) => a - b),
+      // Only the rows `filters` keep (the server applies them to every page,
+      // and to the CSV download); without filters every row. Rows chosen are no longer.
+      filterRows(filters) {
+        const next = filters && filters.length ? filters : [];
+        if (JSON.stringify(next) === JSON.stringify(rowFilters)) return;
+        rowFilters = next;
+        chosen.clear();
+        if (!built) return; // the first page is asked for with them
+        if (opts.selectable) tab.deselectRow();
+        tab.setPage(1);
+      },
     };
   }
 
@@ -860,6 +1079,6 @@ const SMA = (() => {
     show(active);
   }
 
-  return { ensureSession, api, runJob, fileUrl, h, md, msg, spinner, jobProgress, jobOutcome, shell, makeTable, emptyColumns, tabs,
+  return { ensureSession, api, runJob, fileUrl, h, md, msg, spinner, jobProgress, jobOutcome, shell, makeTable, emptyColumns, datasetPage, tabs,
            linkParams, linkHas, trackUrl, syncUrl, searchable, refreshSelect, get sid() { return sid; } };
 })();

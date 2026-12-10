@@ -464,11 +464,12 @@ impl Flows {
         let x_of = |c: usize| if k > 1 { 0.01 + 0.98 * c as f64 / (k - 1) as f64 } else { 0.5 };
         let round = |v: f64| (v * 1e6).round() / 1e6;
         let mut index: Vec<Vec<usize>> = self.labels.iter().map(|l| vec![0; l.len()]).collect();
-        let (mut labels, mut xs, mut ys) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut labels, mut xs, mut ys, mut columns) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for c in 0..k {
             for &i in &order[c] {
                 index[c][i] = labels.len();
                 labels.push(self.labels[c][i].clone());
+                columns.push(c);
                 xs.push(round(x_of(c)));
                 ys.push(round((y0[c][i] + self.sizes[c][i] * g.ky / 2.0) / g.h));
             }
@@ -518,6 +519,8 @@ impl Flows {
                     "label": labels,
                     "x": xs,
                     "y": ys,
+                    // each box's column (the page filters by the box clicked)
+                    "customdata": columns,
                     "color": vec!["#F2F2F2"; index.iter().map(Vec::len).sum()],
                     "pad": PAD, "thickness": THICKNESS,
                     "line": {"color": "black", "width": 0.5}
@@ -531,6 +534,32 @@ impl Flows {
                 "annotations": stage_annotations(stage_names)
             }
         })
+    }
+}
+
+/// A note in grey under a figure, a line for each of `lines` (a filtered
+/// Sankey says which rows it shows); the figure grows by its height.
+pub fn add_note(fig: &mut Value, lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
+    let extra = 10.0 + 17.0 * lines.len() as f64;
+    // the text Plotly reads as markup: <br> only
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let text = lines.iter().map(|l| esc(l)).collect::<Vec<_>>().join("<br>");
+    let layout = &mut fig["layout"];
+    let b = layout["margin"]["b"].as_f64().unwrap_or(0.0);
+    layout["margin"]["b"] = json!(b + extra);
+    if let Some(h) = layout["height"].as_f64() {
+        layout["height"] = json!(h + extra);
+    }
+    let note = json!({
+        "x": 0, "y": 0, "xref": "paper", "yref": "paper", "xanchor": "left", "yanchor": "top", "yshift": -6,
+        "align": "left", "showarrow": false, "text": text, "font": {"size": 12, "color": "#555555"}
+    });
+    match layout["annotations"].as_array_mut() {
+        Some(a) => a.push(note),
+        None => layout["annotations"] = json!([note]),
     }
 }
 
@@ -591,13 +620,19 @@ pub fn library_sankey(df: &Table) -> Option<Value> {
 }
 
 /// Port of `raw_data_sankey(df, col1, col2, col3, col4)`: each column's top 10
-/// values and "others".
-pub fn raw_data_sankey(df: &Table, cols: &[String]) -> Value {
+/// values and "others", of the table's `rows` (places in it; all without).
+pub fn raw_data_sankey(df: &Table, cols: &[String], rows: Option<&[usize]>) -> Value {
     // 1) Collapse each column to its top 10 values + "others" (NaN → others).
     let stage_vals: Vec<Vec<String>> = cols
         .iter()
         .map(|c| {
-            let vals = df.column_values(c);
+            let vals = match rows {
+                None => df.column_values(c),
+                Some(rows) => {
+                    let j = df.col(c);
+                    rows.iter().map(|&i| j.and_then(|j| df.rows.get(i)?.get(j)).cloned().unwrap_or(Value::Null)).collect()
+                }
+            };
             let mut counts: Vec<(String, usize, usize)> = Vec::new(); // (key, count, first_seen)
             let mut pos: HashMap<String, usize> = HashMap::new();
             for (i, v) in vals.iter().enumerate() {
@@ -657,9 +692,14 @@ mod tests {
                 vec![json!("y"), Value::Null],
             ],
         };
-        let fig = raw_data_sankey(&df, &["a".to_string(), "b".to_string()]);
+        let fig = raw_data_sankey(&df, &["a".to_string(), "b".to_string()], None);
         let labels = fig["data"][0]["node"]["label"].as_array().unwrap();
         assert_eq!(labels, &vec![json!("x"), json!("y"), json!("1"), json!("others")]);
+        // each box says its column (what a click on it filters)
+        assert_eq!(fig["data"][0]["node"]["customdata"], json!([0, 0, 1, 1]));
+        // of some rows only: their values
+        let some = raw_data_sankey(&df, &["a".to_string(), "b".to_string()], Some(&[2]));
+        assert_eq!(some["data"][0]["node"]["label"], json!(["y", "others"]));
         // y's flow ends in "others", so it is drawn first (beneath)
         assert_eq!(fig["data"][0]["link"]["value"], json!([1, 2]));
         assert_eq!(fig["data"][0]["link"]["color"], json!(["rgba(204, 102, 119, 0.55)", "rgba(136, 204, 238, 0.55)"]));

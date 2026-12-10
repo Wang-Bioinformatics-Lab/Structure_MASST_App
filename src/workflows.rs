@@ -35,6 +35,12 @@ pub struct SearchInput {
     /// form when empty, so searches stored before it keep their keys)
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub massql: String,
+    /// a pasted spectrum's text (src/spectrum.rs) and the precursor m/z typed
+    /// next to it, searched with FASST (left out of the stored form when empty)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub spectrum: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub precursor_mz: String,
     /// effective SMILES/SMARTS (structure editor result if applied)
     #[serde(default)]
     pub smiles: String,
@@ -245,9 +251,10 @@ fn separate_massql_names(t: &mut Table, existing: &IndexMap<String, Group>) {
     }
 }
 
-/// Turn the controls into the canonical query table (priority: USI > MassQL >
-/// SMILES/SMARTS > batch file > class label > name). Returns the table and any
-/// MGF spectra.
+/// Turn the controls into the canonical query table (priority: USI > pasted
+/// spectrum > MassQL > SMILES/SMARTS > batch file > class label > name). Returns
+/// the table and the spectra it searches by their peaks (an MGF file's, or the
+/// pasted one).
 pub async fn build_query_table(
     app: &AppState,
     input: &SearchInput,
@@ -265,9 +272,12 @@ pub async fn build_query_table(
 
     let smiles = input.smiles.trim();
     let massql = input.massql.trim();
+    let spectrum = input.spectrum.trim();
     // check what was typed before it reaches RDKit or the database
     if !input.usi.trim().is_empty() {
         validate::usi(input.usi.trim())?;
+    } else if !spectrum.is_empty() {
+        crate::spectrum::check_text(spectrum)?;
     } else if !massql.is_empty() {
         validate::massql(massql)?;
     } else if !smiles.is_empty() {
@@ -279,6 +289,12 @@ pub async fn build_query_table(
     }
     if !input.usi.trim().is_empty() {
         table.rows.push(qrow(input.usi.trim(), "USI_Query", "usi", "usi", "any", "any", ""));
+    } else if !spectrum.is_empty() {
+        // searched as a spectrum of an MGF file is
+        let s = crate::spectrum::search_query(spectrum, &input.precursor_mz)?;
+        let id = s.id();
+        mgf.insert(id.clone(), MgfSpectrum { precursor_mz: json!(s.precursor_mz), peaks: json!(s.peaks) });
+        table.rows.push(qrow(&id, &s.name, "mgf_spectrum", "mgf_spectrum", "any", "any", ""));
     } else if !massql.is_empty() {
         table.rows.push(qrow(massql, &massql_name(massql), "massql", "massql", "any", "any", ""));
     } else if !smiles.is_empty() {
@@ -315,7 +331,7 @@ pub async fn build_query_table(
     } else if !input.name_query.trim().is_empty() {
         bail!("Name search did not resolve to a usable single-component SMILES.");
     } else {
-        bail!("Please enter a USI, a MassQL query, SMILES/SMARTS, upload a CSV, or select a class label.");
+        bail!("Please enter a USI, a spectrum, a MassQL query, SMILES/SMARTS, upload a CSV, or select a class label.");
     }
 
     // empty names become "Input_query"
@@ -488,6 +504,24 @@ fn first_non_null_string(t: &Table, col: &str) -> String {
     t.column_values(col).iter().find(|v| !v.is_null()).map(value_to_string).unwrap_or_default()
 }
 
+/// The name and SMILES the overview gives a structure: the name its library
+/// spectra agree on (src/names.rs), those to search and those set aside alike,
+/// and the SMILES of a spectrum with that name.
+fn structure_name(spectra: &Table, aside: &Table) -> (String, String) {
+    let rows: Vec<(&Table, usize)> = [spectra, aside].into_iter().flat_map(|t| (0..t.len()).map(move |r| (t, r))).collect();
+    let text = |t: &Table, r: usize, col: &str| t.cell(r, col).filter(|v| !v.is_null()).map(value_to_string);
+    let given: Vec<(Option<String>, Option<String>)> =
+        rows.iter().map(|&(t, r)| (text(t, r, "Compound_Name"), text(t, r, "GNPS_library_membership"))).collect();
+    let picked = crate::names::pick(given.iter().map(|(name, library)| (name.as_deref(), library.as_deref())));
+    let named = if spectra.is_empty() { aside } else { spectra };
+    let smiles = picked
+        .as_ref()
+        .and_then(|&(_, i)| text(rows[i].0, rows[i].1, "Smiles"))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| first_non_null_string(named, "Smiles"));
+    (picked.map(|(name, _)| name).unwrap_or_default(), smiles)
+}
+
 /// `pd.concat` + drop_duplicates on query_spectrum_id (or full rows).
 fn concat_dedup(a: &Table, b: &Table) -> Table {
     if a.is_empty() && a.columns.is_empty() {
@@ -552,10 +586,15 @@ pub async fn library_groups(
                 columns: ["inchikey_first_block", "Compound_Name", "Smiles", "Precursor_MZ", "query_spectrum_id", "USI"].iter().map(|s| s.to_string()).collect(),
                 rows: vec![vec![json!(ik), json!(name), json!(""), pmz, json!(q), json!(usi)]],
             };
+            let mut linked = with_spectrum_links(&st);
+            if typ == "mgf_spectrum" {
+                // an uploaded or pasted spectrum is in no library the viewer reads
+                linked.set_column("spectrum_link", vec![json!("")]);
+            }
             let g = groups.entry(name.clone()).or_default();
             let merged = match g.spectra.get(&ik) {
-                Some(prev) => concat_dedup(prev, &with_spectrum_links(&st)),
-                None => with_spectrum_links(&st),
+                Some(prev) => concat_dedup(prev, &linked),
+                None => linked,
             };
             g.spectra.insert(ik.clone(), merged);
             overviews.entry(name.clone()).or_default().push(Table {
@@ -636,8 +675,8 @@ pub async fn library_groups(
         for ik in iks.map(|v| value_to_string(&v)).filter(|ik| seen.insert(ik.clone())) {
             let sub = with_spectrum_links(&lib.filter_eq("inchikey_first_block", &ik));
             let sub_aside = with_spectrum_links(&aside.filter_eq("inchikey_first_block", &ik));
-            let named = if sub.is_empty() { &sub_aside } else { &sub };
-            ov.rows.push(vec![json!(first_non_null_string(named, "Compound_Name")), json!(ik), json!(first_non_null_string(named, "Smiles"))]);
+            let (compound, smiles) = structure_name(&sub, &sub_aside);
+            ov.rows.push(vec![json!(compound), json!(ik), json!(smiles)]);
             add_spectra(g, &ik, sub, sub_aside);
         }
         overviews.entry(name).or_default().push(ov);
@@ -1683,7 +1722,7 @@ pub async fn raw_results_for(
 ) -> Result<IndexMap<String, Table>> {
     p.check()?;
     if p.mode == "FASSTrecords" && has_direct_spectra(groups, mgf) {
-        bail!("FASSTrecords cannot run for USI, MGF or MassQL input (no library spectrum_id_int available). Use FASST.");
+        bail!("FASSTrecords cannot run for USI, MGF, pasted spectrum or MassQL input (no library spectrum_id_int available). Use FASST.");
     }
 
     let mut new_results: IndexMap<String, Table> = IndexMap::new();
@@ -2567,12 +2606,36 @@ fn structures_for_results(query_table: Option<&Table>, query_by_name: &IndexMap<
     out
 }
 
+/// The structures drawn on a map, of its molecules only: a molecule of this
+/// session's StructureMASST results has the one it has there, a molecule searched
+/// on the page its own. A class, USI, spectrum or MassQL query has none, so the
+/// structure searched on the StructureMASST page never stands in for it.
+fn map_structures(m: &StoredMatches, session_structures: &IndexMap<String, String>) -> IndexMap<String, String> {
+    let mut out = IndexMap::new();
+    for name in m.results.keys() {
+        let source = m.origins.get(name).and_then(|o| o.strip_prefix(FROM_SESSION));
+        if let Some(s) = source.and_then(|src| session_structures.get(src)) {
+            out.insert(name.clone(), s.clone());
+        }
+    }
+    let qt = &m.query_table;
+    for r in 0..qt.len() {
+        let get = |c: &str| qt.cell(r, c).filter(|v| !v.is_null()).map(value_to_string).unwrap_or_default();
+        let name = get("name");
+        if get("type") == "smiles" && m.results.contains_key(&name) {
+            let s = get("original_smiles");
+            out.insert(name, if s.is_empty() { get("query") } else { s });
+        }
+    }
+    out
+}
+
 pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: GeoParams, upload: Option<Upload>) -> Result<Value> {
     ensure_ready(&app, &ctx, "geomasst", false).await?;
     let session_dir = session.lock().await.dir.clone();
     // the molecules to add: a search from this page, or this session's results
     let (query_table, results, origin) = if p.source == "search" {
-        let search = p.search.as_ref().ok_or_else(|| anyhow!("Enter a name, SMILES/SMARTS, class, USI or MassQL query to search for."))?;
+        let search = p.search.as_ref().ok_or_else(|| anyhow!("Enter a name, SMILES/SMARTS, class, USI, spectrum or MassQL query to search for."))?;
         let store = session_dir.join(format!("geomasst_{SEARCH}"));
         let (query_table, results, key) = stored_shortcut_search(&app, &ctx, &search.input, upload, &search.raw, &session_dir, &store, Samples::Mappable).await?;
         if concat_results(&results).0.is_empty() {
@@ -2605,19 +2668,12 @@ pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: G
         *t = keep_samples(std::mem::take(t), Samples::Mappable);
     }
     write_matches(&store, &current)?;
-    let results = current.results;
-    let mut structures = {
+    let session_structures = {
         let s = session.lock().await;
         structures_for_results(s.data.query_table.as_ref(), &s.data.query_by_name)
     };
-    let qt = &current.query_table;
-    for r in 0..qt.len() {
-        let get = |c: &str| qt.cell(r, c).filter(|v| !v.is_null()).map(value_to_string).unwrap_or_default();
-        if get("type") == "smiles" {
-            let s = get("original_smiles");
-            structures.insert(get("name"), if s.is_empty() { get("query") } else { s });
-        }
-    }
+    let structures = map_structures(&current, &session_structures);
+    let results = current.results;
     let compound_name = if results.len() == 1 { results.keys().next().cloned().unwrap_or_default() } else { ALL_MOLECULES.to_string() };
     let total = concat_results(&results).0.len();
     if total == 0 {
@@ -2858,6 +2914,29 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
     }
 
     #[test]
+    fn a_map_draws_the_structures_of_its_own_molecules_only() {
+        let cols = ["name", "query", "type", "original_smiles"];
+        let m = |n: &str| t(&["USI", "Cosine", "query_name"], vec![vec![json!("u"), json!(0.9), json!(n)]]);
+        let one = |n: &str| IndexMap::from([(n.to_string(), m(n))]);
+        // surfactin searched on the StructureMASST page, a class on the GeoMASST page
+        let session = IndexMap::from([("Input_query".to_string(), "CC(C)CCCCC".to_string())]);
+        let class = t(&cols, vec![vec![json!("Glycerophospholipids"), json!("Glycerophospholipids"), json!("class_label"), json!("")]]);
+        let searched = new_matches(class.clone(), one("Glycerophospholipids"), "k1");
+        assert!(map_structures(&searched, &session).is_empty(), "the class has no structure, and gets none of the session's");
+        // the session's results, then the class added to them
+        let results = new_matches(t(&cols, vec![vec![json!("Input_query"), json!("CCCC"), json!("smiles"), json!("CC(C)CCCCC")]]), one("Input_query"), "structuremasst");
+        assert_eq!(map_structures(&results, &session), IndexMap::from([("Input_query".to_string(), "CC(C)CCCCC".to_string())]));
+        let both = add_matches(results, &class, &one("Glycerophospholipids"), "k1");
+        assert_eq!(map_structures(&both, &session).keys().collect::<Vec<_>>(), ["Input_query"]);
+        // a structure searched on the page under the session molecule's name is drawn as itself
+        let other = new_matches(t(&cols, vec![vec![json!("Input_query"), json!("NCCO"), json!("smiles"), json!("")]]), one("Input_query"), "k2");
+        assert_eq!(map_structures(&other, &session), IndexMap::from([("Input_query".to_string(), "NCCO".to_string())]));
+        // a molecule no longer on the map has no structure in it
+        let gone = StoredMatches { results: IndexMap::new(), ..other };
+        assert!(map_structures(&gone, &session).is_empty());
+    }
+
+    #[test]
     fn matches_from_the_session_are_kept_there_not_copied() {
         let qt = t(&["name", "query"], vec![vec![json!("caffeine"), json!("C")], vec![json!("nicotine"), json!("N")]]);
         let m = |n: &str, u: &str| t(&["USI", "Cosine", "query_name"], vec![vec![json!(u), json!(0.9), json!(n)]]);
@@ -2951,6 +3030,18 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
         assert!(!serde_json::to_string(&input).unwrap().contains("massql"));
         let input: SearchInput = serde_json::from_value(json!({"massql": MASSQL_Q})).unwrap();
         assert_eq!(input.massql, MASSQL_Q);
+    }
+
+    #[test]
+    fn searches_stored_before_pasted_spectra_keep_their_keys() {
+        let input: SearchInput = serde_json::from_value(json!({"smiles": "CCO"})).unwrap();
+        let stored = serde_json::to_string(&input).unwrap();
+        assert!(!stored.contains("spectrum") && !stored.contains("precursor_mz"), "{stored}");
+        let input: SearchInput = serde_json::from_value(json!({"spectrum": "138.0662 100", "precursor_mz": "195.0877"})).unwrap();
+        assert_eq!((input.spectrum.as_str(), input.precursor_mz.as_str()), ("138.0662 100", "195.0877"));
+        let raw = raw_params(json!({"mode": "FASST"}));
+        let other: SearchInput = serde_json::from_value(json!({"spectrum": "138.0662 100", "precursor_mz": "195.0878"})).unwrap();
+        assert_ne!(search_key(&input, &raw, None), search_key(&other, &raw, None), "another precursor m/z is another search");
     }
 
     #[test]
@@ -3416,5 +3507,22 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
         assert!(done.contains("Save PNG") && done.ends_with("</script>\n</body>\n</html>"));
         assert_eq!(std::fs::read_to_string(dir.join("geomasst.html")).unwrap(), page, "only DomainMASST's pages");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_structure_is_named_as_its_libraries_agree_with_that_spectrum_s_smiles() {
+        let cols = ["Compound_Name", "GNPS_library_membership", "Smiles"];
+        let spectra = t(&cols, vec![
+            vec![json!("Surfactin_C1;_Analysin;_Staphylococca;_S_27199_dereplictor_pv_3.44051e-30"), json!("DEREPLICATOR_IDENTIFIED_LIBRARY"), json!("CC(C)C")],
+            vec![json!("Surfactin"), json!("MSNLIB-POSITIVE"), json!("CCC")],
+            vec![json!("Surfactin"), json!("MSNLIB-NEGATIVE"), json!("CCC")],
+            vec![json!("Surfactin C"), json!("GNPS-LIBRARY"), Value::Null],
+        ]);
+        let aside = t(&cols, vec![vec![json!("Surfactin C"), json!("MASSBANK"), json!("CCCC")]]);
+        // the name from both; the SMILES of the first spectrum so named that has one
+        assert_eq!(structure_name(&spectra, &aside), ("Surfactin C".to_string(), "CC(C)C".to_string()));
+        let named = t(&cols, vec![vec![json!("Spectral Match to Caffeine from NIST14"), json!("GNPS-NIST14-MATCHES"), json!("Cn1cnc2c1c(=O)n(C)c(=O)n2C")]]);
+        assert_eq!(structure_name(&named, &Table::new(cols.iter().map(|c| c.to_string()).collect())).0, "Caffeine");
+        assert_eq!(structure_name(&Table::default(), &Table::default()), (String::new(), String::new()));
     }
 }

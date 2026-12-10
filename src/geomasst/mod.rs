@@ -230,10 +230,15 @@ static LATLON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*([+-]?\d+(?:\
 
 /// The latitude and longitude of a LatitudeandLongitude text ("48.2|16.4"),
 /// when they are a place on the globe.
+/// A sample's coordinates, rounded to 5 decimals (about a metre): samples of one
+/// place whose recorded digits differ only far past that (MSV000100240 has
+/// 52.0081111|7.651861111111112, …113, … up to …132) are one site with all their
+/// files, not a pile of sites drawn on top of each other.
 fn coordinates(lat_lon: &str) -> Option<(f64, f64)> {
     let m = LATLON.captures(lat_lon)?;
     let (lat, lon) = (m[1].parse::<f64>().ok()?, m[2].parse::<f64>().ok()?);
-    ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)).then_some((lat, lon))
+    let round = |v: f64| (v * 1e5).round() / 1e5;
+    ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)).then_some((round(lat), round(lon)))
 }
 
 /// Whether the map can draw a sample with this LatitudeandLongitude and
@@ -1755,7 +1760,8 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
         n_samp
     };
 
-    let single_struct = if struct_svg.len() == 1 { struct_svg.values().next().cloned().unwrap_or_default() } else { String::new() };
+    // a map of one molecule shows its structure, when it has one (never another's)
+    let own_struct = struct_svg.get(input.compound_name).cloned().unwrap_or_default();
     if multi_mol {
         let mut totals: BTreeMap<&String, i64> = BTreeMap::new();
         for s in &hits_by_mol.rows {
@@ -1798,13 +1804,12 @@ pub fn build(assets: &Assets, input: &MapInput) -> String {
         }
     } else if !analog {
         let name = if input.compound_name.is_empty() { "All matches" } else { input.compound_name };
-        let st = struct_svg.get(input.compound_name).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| single_struct.clone());
-        card(0, name, &hits, "single", None, None, &st, "");
+        card(0, name, &hits, "single", None, None, &own_struct, "");
     } else {
         let mut idx = 0;
         let parent = hits.subset(|s| s.facet == Some(0.0));
         if !parent.rows.is_empty() {
-            card(idx, &facet_label(0.0), &parent, "parent", Some(0.0), None, &single_struct, "");
+            card(idx, &facet_label(0.0), &parent, "parent", Some(0.0), None, &own_struct, "");
             idx += 1;
         }
         let analogues = hits.subset(|s| s.facet != Some(0.0));
@@ -2223,6 +2228,42 @@ mod tests {
         assert_eq!((of("caffeine")["n"].as_i64(), of("theobromine")["n"].as_i64()), (Some(2), Some(2)));
         assert_eq!(of("theobromine")["ds"], "MSV9");
         assert_eq!(of("caffeine")["dm"], "MSV1");
+    }
+
+    #[test]
+    fn samples_of_one_place_are_one_site_with_their_own_structure_only() {
+        // MSV000100240's samples, recorded with digits that differ only far past a metre
+        assert_eq!(coordinates("52.0081111|7.651861111111112"), Some((52.00811, 7.65186)));
+        assert_eq!(coordinates("52.0081111|7.651861111111112"), coordinates("52.0081111|7.651861111111132"));
+        assert_ne!(coordinates("52.00811|7.65186"), coordinates("52.00812|7.65186"), "places a metre apart stay apart");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("external/GeoMASST/geomasst");
+        if !dir.join("assets/map_template.html").exists() {
+            return; // GeoMASST is not checked out
+        }
+        let assets = Assets::load(&dir).unwrap();
+        let cols = ["USI", "mri", "Cosine", "query_name", "LatitudeandLongitude", "ENVOEnvironmentMaterial", "ATTRIBUTE_DatasetAccession"];
+        let rows = (0..3)
+            .map(|i| {
+                let f = format!("mzspec:MSV000100240:raw/{i}.mzML");
+                vec![json!(format!("{f}:scan:1")), json!(f), json!(0.9), json!("Glycerophospholipids"), json!(format!("52.0081111|7.65186111111111{}", 2 + i)), json!("waste water"), json!("MSV000100240")]
+            })
+            .collect();
+        let hits = Table { columns: cols.iter().map(|c| c.to_string()).collect(), rows };
+        let background = Table {
+            columns: vec!["mri".into(), "LatitudeandLongitude".into(), "ENVOEnvironmentMaterial".into()],
+            rows: (3..5).map(|i| vec![json!(format!("mzspec:MSV000100240:raw/{i}.mzML")), json!(format!("52.0081111|7.65186111111111{}", 2 + i)), json!("waste water")]).collect(),
+        };
+        // a structure of another molecule (the StructureMASST page's search)
+        let structures = IndexMap::from([("Input_query".to_string(), "<svg id=\"surfactin\"></svg>".to_string())]);
+        let molecules = ["Glycerophospholipids".to_string()];
+        let doc = build(&assets, &MapInput { hits: &hits, background: &background, compound_name: "Glycerophospholipids", redu_note: "", structures: &structures, molecules: &molecules });
+        let sites: Vec<&str> = regex::Regex::new(r#"<circle class="pt hit"[^>]*>"#).unwrap().find_iter(&doc).map(|m| m.as_str()).collect();
+        assert_eq!(sites.len(), 1, "one site, not three on top of each other: {sites:?}");
+        assert!(sites[0].contains("data-n=\"3\"") && sites[0].contains("data-nsite=\"5\""), "all its files, matched or not: {}", sites[0]);
+        assert!(!doc.contains("id=\"surfactin\""), "a class has no structure of its own, and gets no other");
+        let own = IndexMap::from([("Glycerophospholipids".to_string(), "<svg id=\"own\"></svg>".to_string())]);
+        let doc = build(&assets, &MapInput { hits: &hits, background: &background, compound_name: "Glycerophospholipids", redu_note: "", structures: &own, molecules: &molecules });
+        assert!(doc.contains("id=\"own\""), "a molecule's own structure is drawn");
     }
 
     #[test]

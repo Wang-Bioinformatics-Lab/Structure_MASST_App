@@ -353,12 +353,13 @@ impl Wikidata {
     }
 }
 
-/// `sanitize_column_name`: wd_<name> as the merge step and the tree viewer expect it.
+/// `sanitize_column_name`: the molecule's name in wd_<name>, as setup_files writes
+/// it in masstCosine_<name>: tabs and line breaks become spaces, the ends are
+/// trimmed, and spaces stay. The tree page and the plant maps find a molecule's
+/// Wikidata column by the name of its MASST columns.
 fn column_name(name: &str) -> String {
-    static TABS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\t\r\n]+").unwrap());
-    static SPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
-    let x = TABS.replace_all(name, " ").trim().to_string();
-    SPACE.replace_all(&x, "_").to_string()
+    static BREAKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\t\r\n]+").unwrap());
+    BREAKS.replace_all(name, " ").trim().to_string()
 }
 
 const DETAILS: [&str; 9] = ["compound", "inchikey", "smiles", "taxon", "taxon_name", "ncbi", "ott", "reference", "doi"];
@@ -739,6 +740,25 @@ mod tests {
         let s = summarize(&massql);
         assert_eq!(s["10090"], (0.0, 1, vec![]));
         assert!(strictness_range(&IndexMap::from([("q".to_string(), massql)])).is_none(), "no score, no sliders");
+    }
+
+    #[test]
+    fn a_molecule_s_wikidata_column_carries_the_name_of_its_masst_columns() {
+        // the tree page and the plant maps pair masstCosine_<name> with wd_<name>,
+        // also for a name with spaces ("Cholic acid_1" lost its Wikidata column)
+        let dir = std::env::temp_dir().join(format!("sm_lifemasst_names_{}", std::process::id()));
+        let queries = t(&["query", "name", "type", "searchtype"], vec![vec![json!("C"), json!(" Cholic acid_1 "), json!("smiles"), json!("exact")]]);
+        let matches = t(&["query_name", "NCBITaxonomy", "USI", "Cosine", "Matching Peaks"], vec![
+            vec![json!("Cholic acid_1"), json!("9606|Homo sapiens"), json!("f1:scan:1"), json!(0.9), json!(6)],
+        ]);
+        assert!(setup_files(&dir, &queries, &IndexMap::from([("Cholic acid_1".to_string(), matches)])).unwrap());
+        let summary = Frame::read_tsv(&dir.join("lifemasst_input_summary.tsv"), None).unwrap();
+        let molecules = Frame::read_tsv_text(&dir.join("structuremasst_input.tsv")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let wd = format!("wd_{}", column_name(&molecules.get(0, "name").py_str()));
+        assert_eq!(wd, "wd_Cholic acid_1");
+        assert!(summary.has(&wd.replacen("wd_", "masstCosine_", 1)), "{:?}", summary.columns);
+        assert_eq!(column_name("cholic\tacid\r\n"), "cholic acid");
     }
 
     #[test]
