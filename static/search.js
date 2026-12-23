@@ -1,10 +1,11 @@
-// The StructureMASST search controls, shared by the StructureMASST, LifeMASST
-// and GeoMASST pages (formerly structureMASST.py + bin/streamlit_search_ui.py).
-// Every control keeps its state under a page prefix, so pages do not collide.
+// The StructureMASST search controls and the library entries they find, shared
+// by the StructureMASST, DomainMASST, LifeMASST and GeoMASST pages (formerly
+// structureMASST.py + bin/streamlit_search_ui.py). Every control keeps its state
+// under a page prefix, so pages do not collide.
 "use strict";
 
 const SearchUI = (() => {
-  const { api, h, msg, spinner, runJob, jobProgress, jobOutcome, makeTable } = SMA;
+  const { api, h, md, msg, spinner, runJob, jobProgress, jobOutcome, makeTable, tabs } = SMA;
 
   function loadState(key, defaults) {
     let saved = {};
@@ -359,30 +360,19 @@ const SearchUI = (() => {
         h("p", { class: "small", style: "margin-top:0" }, "Download an example: ", examples, limitHelp),
         h("p", { class: "small muted" }, csvHelp),
         fileInput,
-        h("div", { class: "btn-row" }, h("button", { type: "button", onclick: () => { this.file = null; fileInput.value = ""; fileName.textContent = ""; } }, "Remove file")));
-      const batch = h("div", { style: this.opts.batchBelowName ? "margin-top:0.8rem" : "" },
+        h("div", { class: "btn-row" }, h("button", { type: "button", onclick: () => this.setFile(null) }, "Remove file")));
+      const batch = h("div", { style: "margin-top:0.8rem" }, // under the name box or under the row of boxes
         h("div", { class: "popover" }, h("button", { type: "button", onclick: () => pop.classList.toggle("hidden") }, "⬆ Add batch file"), pop),
         fileName);
       document.addEventListener("click", (e) => { if (!e.target.closest(".popover")) pop.classList.add("hidden"); });
-      fileInput.addEventListener("change", async () => {
-        const file = fileInput.files[0] || null;
-        const l = await limits();
-        if (file && file.size > l.batch_mb * 1024 * 1024) {
-          // refused here, before it is uploaded
-          this.file = null;
-          fileInput.value = "";
-          fileName.replaceChildren(msg("error", `${file.name} is ${(file.size / 1024 / 1024).toFixed(1)} MB; batch files can be at most ${l.batch_mb} MB.`));
-          return;
-        }
-        this.file = file;
-        fileName.replaceChildren(this.file ? `Batch file: ${this.file.name}` : "");
-        if (this.file) pop.classList.add("hidden"); // do not leave it covering the search button
-      });
+      fileInput.addEventListener("change", () => this.setFile(fileInput.files[0] || null));
+      this.fileParts = { fileInput, fileName, pop };
 
       const col = (...c) => h("div", {}, ...c);
       const or = () => h("div", { class: "or" }, "or");
+      const ai = typeof SearchAI === "object" ? SearchAI.box(this) : null;
       const help = (t) => h("span", { class: "help", title: t }, " ⓘ");
-      const row = h("div", { class: "input-row input-row-6" },
+      const row = h("div", { class: ai ? "input-row input-row-7" : "input-row input-row-6" },
         col(h("label", { class: "field", for: id("name") }, "Chemical name", help("Type a chemical name to search PubChem for its structure.")), nameInput, nameSuggest, nameStatus,
             this.opts.batchBelowName ? batch : ""),
         or(),
@@ -408,7 +398,8 @@ const SearchUI = (() => {
             "(the 6 most intense per 50 Da, none within 17 Da of the precursor) and finds every scan that matches, " +
             "so a broad query takes a few minutes. A first line '# name' names the query. " +
             "With queries joined by |||, the scans any of them matches are the results.")),
-          massqlBox));
+          massqlBox),
+        ai ? or() : null, ai);
       container.append(row);
       if (!this.opts.batchBelowName) container.append(batch);
       this.preview = h("div");
@@ -584,7 +575,36 @@ const SearchUI = (() => {
     // click is over (see released).
     redraw() {
       this.syncValues();
-      released().then(() => { this.syncLayout(); this.updatePreview(); });
+      this.settled = released().then(() => { this.syncLayout(); return this.updatePreview(); });
+    }
+
+    // A batch file as "Add batch file" takes it (null removes it): one over the
+    // size limit is refused here, before it is uploaded. `about`: what the line
+    // naming it adds (the AI's file says it made it).
+    async setFile(file, about) {
+      const { fileInput, fileName, pop } = this.fileParts;
+      const l = await limits();
+      if (!file) fileInput.value = "";
+      if (file && file.size > l.batch_mb * 1024 * 1024) {
+        this.file = null;
+        fileInput.value = "";
+        fileName.replaceChildren(msg("error", `${file.name} is ${(file.size / 1024 / 1024).toFixed(1)} MB; batch files can be at most ${l.batch_mb} MB.`));
+        this.emit();
+        return false;
+      }
+      this.file = file;
+      fileName.replaceChildren(...(file ? [`Batch file: ${file.name}`, about || ""] : []));
+      if (file) pop.classList.add("hidden"); // do not leave it covering the search button
+      this.emit();
+      return true;
+    }
+
+    // Every box emptied, as deleting each box's text does (a batch file stays).
+    clearBoxes() {
+      this.lookup = null;
+      Object.assign(this.st, { nameQuery: "", lastFetched: null, suggestions: [], nameChoice: null, nameWarning: null,
+        smiles: "", newSmiles: "", editorOpen: false, classLabel: "", usi: "", massql: "", spectrum: "", precursorMz: "" });
+      this.save(); this.redraw();
     }
 
     // Before a search: a name still being looked up (or a suggestion being
@@ -700,7 +720,7 @@ const SearchUI = (() => {
       const area = this.preview;
       const seq = (this.seq = (this.seq || 0) + 1);
       if (this.st.usi) { this.type = "usi"; area.replaceChildren(); this.emit(); return; }
-      if (this.st.spectrum) { this.type = "spectrum"; this.emit(); this.spectrumPreview(area, seq); return; }
+      if (this.st.spectrum) { this.type = "spectrum"; this.emit(); await this.spectrumPreview(area, seq); return; }
       if (this.st.massql) { this.type = "massql"; area.replaceChildren(); this.emit(); return; }
       if (!this.st.smiles) {
         if (this.st.classLabel) {
@@ -810,11 +830,20 @@ const SearchUI = (() => {
     spectra: `Set this molecule's spectra of ${SYNTHESIS_LIBRARIES} aside: they are neither listed nor searched. Untick to put them back.`,
   };
 
+  const SPLIT_HELP = "When the search finds several library molecules (a class, a substructure or a similarity search), " +
+    "each is searched on its own and shown as a molecule of its own, instead of all of them counting together as one molecule.";
+
+  const FIND_ANALOGUES_HELP = "Also find modified forms of the molecule (chemical analogues): a FASST modification search, " +
+    "which matches its library spectra to raw data spectra whose precursor m/z differs by up to the maximum modification mass. " +
+    "A modified form is reported only from raw files where the unmodified molecule was found too. " +
+    "While ticked, it sets FASST, Modification search and \"Unmodified found in same: Raw file\" below.";
+
   class LibraryOptions {
     constructor(container, prefix, input, opts = {}) {
       this.key = `sm_lib_${prefix}`;
-      // synthesis: "exclude" (the default) or "include" the spectra of synthesis libraries
-      const defaults = { searchtype: "exact", tanimoto: "0.8", formula: "", elements: "", synthesis: "exclude" };
+      // synthesis: "exclude" (the default) or "include" the spectra of synthesis libraries;
+      // split: each molecule found searched as a molecule of its own
+      const defaults = { searchtype: "exact", tanimoto: "0.8", formula: "", elements: "", synthesis: "exclude", split: false };
       this.st = loadState(this.key, defaults);
       this.input = input;
       const p = SMA.linkParams("lib");
@@ -823,13 +852,19 @@ const SearchUI = (() => {
           searchtype: SEARCH_OPTIONS.some((o) => o[0] === p.searchtype) ? p.searchtype : defaults.searchtype,
           tanimoto: p.tanimoto !== undefined && Number(p.tanimoto) >= 0 && Number(p.tanimoto) <= 1 ? p.tanimoto : defaults.tanimoto,
           formula: p.formula || "", elements: p.elements || "", synthesis: p.synthesis === "include" ? "include" : "exclude",
+          split: p.split === "1",
         });
         saveState(this.key, this.st);
       }
       this.label = opts.label || "Find available MS/MS spectra";
-      // the box "Exclude synthesis libraries"; without it (StructureMASST) their
+      // where the box "Exclude synthesis libraries" goes, on the pages that offer it
+      // (in their "Advanced search options"); without it (StructureMASST) their
       // spectra are set aside, and each molecule's spectra have the box
-      this.synthesisBox = !!opts.synthesisBox;
+      this.synthesisBox = opts.synthesisBox || null;
+      // where "Split each molecule into a separate search" goes, on the pages that offer it
+      this.splitBox = opts.splitBox || null;
+      // called with these options after each render (the search type may have changed)
+      this.onRender = opts.onRender || null;
       this.root = h("div");
       container.append(this.root);
       input.onChange(() => this.render());
@@ -850,43 +885,68 @@ const SearchUI = (() => {
     // Leave out the spectra of synthesis libraries, where there are library spectra.
     excludesSynthesis() { return this.findsLibrary() && (!this.synthesisBox || this.st.synthesis !== "include"); }
 
+    // Whether the search can find several molecules: a class, a substructure or a
+    // similarity search, or a batch file (whose rows may be any of them).
+    findsSeveral() {
+      return this.findsLibrary() && (this.input.type === "class_label" || this.current() !== "exact" || !!this.input.file);
+    }
+
+    // Whether "Exact structure match" is the search type chosen (not one the input
+    // fixes: a class, a SMARTS pattern, a USI, a spectrum or a MassQL query).
+    exactStructure() { return !FIXED_SEARCH[this.input.type] && this.st.searchtype === "exact"; }
+
+    // Search each molecule found on its own, where the page offers it and it can find several.
+    splits() { return !!this.splitBox && this.findsSeveral() && !!this.st.split; }
+
     urlParams() {
       if (!this.input.hasInput()) return {}; // nothing entered yet: keep the address short
       const { tanimoto, formula, elements } = this.st;
       const t = this.current();
       return { searchtype: t, tanimoto: t === "tanimoto" ? tanimoto : "",
         formula: t === "substructure" ? formula : "", elements: t === "substructure" ? elements : "",
-        synthesis: this.synthesisBox && !this.excludesSynthesis() ? "include" : "" }; // the default needs no word
+        synthesis: this.synthesisBox && !this.excludesSynthesis() ? "include" : "", // the default needs no word
+        split: this.splits() ? "1" : "" };
     }
 
     render() {
       const fixed = FIXED_SEARCH[this.input.type];
       const t = this.current();
       const set = (k) => (e) => { this.st[k] = e.target.value; saveState(this.key, this.st); };
-      const text = (label, k, helpText) => h("div", { class: "col" },
+      const text = (label, k, helpText, ai) => h("div", { class: "col" },
         h("label", { class: "field", title: helpText || "" }, label),
-        h("input", { type: "text", value: this.st[k], onchange: set(k) }));
+        h("input", Object.assign({ type: "text", value: this.st[k], onchange: set(k) }, ai)));
       const row = h("div", { class: "row" },
         h("div", { class: "col", style: "flex:2" },
           h("label", { class: "field" }, this.label),
           h("div", { class: "radio-group" }, fixed ? h("span", {}, fixed[1]) : SEARCH_OPTIONS.map(([v, label]) => h("label", {},
-            h("input", { type: "radio", name: `${this.key}_st`, value: v, checked: v === t,
-              onchange: () => { this.st.searchtype = v; saveState(this.key, this.st); this.render(); } }), label))),
-          this.synthesisBox && this.findsLibrary() ? h("label", { class: "check synthesis", title: SYNTHESIS_HELP.search },
-            h("input", { type: "checkbox", checked: this.st.synthesis !== "include",
-              onchange: (e) => { this.st.synthesis = e.target.checked ? "exclude" : "include"; saveState(this.key, this.st); } }),
-            "Exclude synthesis libraries") : null));
+            h("input", { type: "radio", name: `${this.key}_st`, value: v, checked: v === t, "data-ai": "search_type",
+              onchange: () => { this.st.searchtype = v; saveState(this.key, this.st); this.render(); } }), label)))));
       // the formula and element filters are applied by substructure searches only
       if (t === "substructure") {
-        row.append(text("Fixed molecular formula (optional)", "formula", "Specify a fixed molecular formula that must be matched by returned molecules."));
+        row.append(text("Fixed molecular formula (optional)", "formula", "Specify a fixed molecular formula that must be matched by returned molecules.",
+          { "data-ai": "fixed_formula" }));
       }
-      if (t === "tanimoto") row.append(text("Tanimoto threshold", "tanimoto"));
+      if (t === "tanimoto") row.append(text("Tanimoto threshold", "tanimoto", "", { "data-ai": "tanimoto_threshold", "data-ai-min": "0", "data-ai-max": "1" }));
       if (t === "substructure") {
         row.append(text("Allowed element difference (optional)", "elements",
-          "Specify what elements can differ between input structure (if specied as SMILES) and library structures (e.g. 'NO' allows for difference in nitrogen and oxygen content)"));
+          "Specify what elements can differ between input structure (if specied as SMILES) and library structures (e.g. 'NO' allows for difference in nitrogen and oxygen content)",
+          { "data-ai": "allowed_element_difference" }));
       }
       row.append(h("div", { class: "col", style: "flex:2" }));
       this.root.replaceChildren(row);
+      if (this.synthesisBox) {
+        this.synthesisBox.replaceChildren(this.findsLibrary() ? h("label", { class: "check synthesis", title: SYNTHESIS_HELP.search },
+          h("input", { type: "checkbox", checked: this.st.synthesis !== "include", "data-ai": "exclude_synthesis_libraries",
+            onchange: (e) => { this.st.synthesis = e.target.checked ? "exclude" : "include"; saveState(this.key, this.st); } }),
+          "Exclude synthesis libraries") : "");
+      }
+      if (this.splitBox) {
+        this.splitBox.replaceChildren(this.findsSeveral() ? h("label", { class: "check", title: SPLIT_HELP },
+          h("input", { type: "checkbox", checked: !!this.st.split, "data-ai": "split_molecules",
+            onchange: (e) => { this.st.split = e.target.checked; saveState(this.key, this.st); } }),
+          "Split each molecule into a separate search") : "");
+      }
+      if (this.onRender) this.onRender(this);
       SMA.syncUrl(); // the search type may have been narrowed to fit the input
     }
 
@@ -896,7 +956,7 @@ const SearchUI = (() => {
       const t = this.current();
       return { searchtype: t, tanimoto: this.st.tanimoto,
         allowed_formula: t === "substructure" ? this.st.formula : "", allowed_elements: t === "substructure" ? this.st.elements : "",
-        exclude_synthesis: this.excludesSynthesis() };
+        exclude_synthesis: this.excludesSynthesis(), split: this.splits() };
     }
   }
 
@@ -920,39 +980,81 @@ const SearchUI = (() => {
   // among the library spectra matching that scan (annotation_rank; 1 is the best
   // match, 0 keeps every rank)
   const DEFAULT_RANK = 1;
+  // the precursor m/z tolerance in ppm where none is given, in either mode
+  const DEFAULT_PPM = 30;
+  // the largest mass shift (Da) a modification search looks for where none is given
+  const DEFAULT_MAX_MOD = 100;
+  // what "Find chemical analogues" sets while it applies: FASST, a modification
+  // search, and modified molecules reported only from raw files where the
+  // unmodified one was found too
+  const FIND_SETS = { mode: "FASST", modSearch: true, subsetMod: true, modCondition: "Raw file" };
+  const MAX_MOD_HELP = "Instead of a modification formula or mass: the largest mass difference a modified match may have " +
+    "from the library spectrum, as an addition or an elimination.";
+  const PPM_HELP = {
+    FASSTrecords: "A match is kept when its raw data scan's precursor m/z is within this many ppm of the library spectrum's: " +
+      "30 ppm is 0.0054 Da at m/z 181 and 0.03 Da at m/z 1,000. FASST found FASSTrecords' matches within 0.02 Da, " +
+      "which is 110 ppm at m/z 181, 40 ppm at m/z 500 and 20 ppm at m/z 1,000, so a larger number keeps almost every match there. " +
+      "Reading the scans' precursor m/z adds about a second to a molecule's search, and about 5 s for one as common as phenylalanine.",
+    FASST: "Each query is searched for raw data spectra whose precursor m/z is within this many ppm of its own: " +
+      "30 ppm is 0.0054 Da at m/z 181 and 0.03 Da at m/z 1,000. FASST reports mass differences to 0.01 Da, " +
+      "so a modification search matches a mass shift to within this window plus 0.005 Da.",
+  };
 
   class RawOptions {
     constructor(container, prefix, opts = {}) {
       // "raw2": the annotation rank's default is 1 since 2026-12-09 (it was 0), which
       // the settings a tab kept from before would otherwise hold on to
       this.key = `sm_raw2_${prefix}`;
-      this.opts = Object.assign({ cards: false, analogues: false, forceFasst: false }, opts);
+      // findBox: where "Find chemical analogues" goes, on the page that offers it (GeoMASST)
+      this.opts = Object.assign({ cards: false, forceFasst: false, findBox: null }, opts);
       const defaults = {
-        mode: "FASSTrecords", minCos: 0.7, minPeaks: 5, minRank: DEFAULT_RANK, precTol: "0.02", fragTol: "0.02",
-        modSearch: false, elimination: true, addition: true, analoguesSameDataset: false,
-        modFormula: "", modMass: "", subsetMod: false, modCondition: "Raw file",
-        score: "cosine", reverse: "index",
+        mode: "FASSTrecords", minCos: 0.7, minPeaks: 5, minRank: DEFAULT_RANK, precPpm: String(DEFAULT_PPM), fasstPpm: String(DEFAULT_PPM), fragTol: "0.02",
+        modSearch: false, elimination: true, addition: true,
+        modFormula: "", modMass: "", maxMod: String(DEFAULT_MAX_MOD), subsetMod: false, modCondition: "Raw file",
+        score: "cosine", reverse: "index", findAnalogues: false,
       };
       this.st = loadState(this.key, defaults);
+      // "Only analogues found in a dataset that also contains the unmodified
+      // compound" (analoguesSameDataset; analogues=1 in a link) is the condition
+      // "Unmodified found in same: ATTRIBUTE_DatasetAccession"
+      if (this.st.analoguesSameDataset) {
+        if (!this.st.subsetMod) Object.assign(this.st, { subsetMod: true, modCondition: "ATTRIBUTE_DatasetAccession" });
+        delete this.st.analoguesSameDataset;
+      }
       const p = SMA.linkParams("raw");
       if (p && !sameSettings(p, this.urlParams())) {
         // numbers are checked here and clamped to the allowed range in render()
         const num = (k, d) => (p[k] !== undefined && p[k] !== "" && Number.isFinite(Number(p[k])) ? Number(p[k]) : d);
         const flag = (k, d) => (p[k] === undefined ? d : p[k] === "1" || p[k] === "true");
+        const mode = ["FASSTrecords", "FASST"].includes(p.mode) ? p.mode : defaults.mode;
+        // the link's ppm is its mode's (the default where it has none)
+        const ppm = num("ppm", 0) > 0 ? String(num("ppm", 0)) : "";
         this.st = Object.assign({}, defaults, {
-          mode: ["FASSTrecords", "FASST"].includes(p.mode) ? p.mode : defaults.mode,
+          mode,
           minCos: num("cosine", defaults.minCos), minPeaks: Math.round(num("peaks", defaults.minPeaks)),
           minRank: Math.min(10, Math.max(0, Math.round(num("rank", DEFAULT_RANK)))),
-          precTol: p.prectol || defaults.precTol, fragTol: p.fragtol || defaults.fragTol,
+          precPpm: mode === "FASSTrecords" && ppm ? ppm : defaults.precPpm, fasstPpm: mode === "FASST" && ppm ? ppm : defaults.fasstPpm,
+          fragTol: p.fragtol || defaults.fragTol,
           modSearch: flag("modsearch", false), elimination: flag("elimination", true), addition: flag("addition", true),
-          analoguesSameDataset: flag("analogues", false), modFormula: p.modformula || "", modMass: p.modmass || "",
-          subsetMod: MOD_CONDITIONS.includes(p.modcondition),
-          modCondition: MOD_CONDITIONS.includes(p.modcondition) ? p.modcondition : defaults.modCondition,
+          modFormula: p.modformula || "", modMass: p.modmass || "",
+          // the maximum only where the link names no shift: they are alternatives
+          maxMod: p.modformula || p.modmass ? "" : num("maxmod", 0) > 0 ? String(num("maxmod", 0)) : defaults.maxMod,
+          findAnalogues: flag("findanalogues", false),
+          subsetMod: MOD_CONDITIONS.includes(p.modcondition) || flag("analogues", false),
+          modCondition: MOD_CONDITIONS.includes(p.modcondition) ? p.modcondition
+            : flag("analogues", false) ? "ATTRIBUTE_DatasetAccession" : defaults.modCondition,
           score: SCORES[p.score] ? p.score : defaults.score,
           reverse: REVERSE_SIDES[p.reverse] ? p.reverse : defaults.reverse,
         });
+        // a link made while "Find chemical analogues" applied holds what it set:
+        // unticked, the defaults come back in their place
+        if (this.opts.findBox && this.st.findAnalogues && Object.entries(FIND_SETS).every(([k, v]) => this.st[k] === v)) {
+          this.st.beforeFind = Object.fromEntries(Object.keys(FIND_SETS).map((k) => [k, defaults[k]]));
+        }
         saveState(this.key, this.st);
       }
+      // "Find chemical analogues" is offered for an exact structure search (offerFindAnalogues)
+      this.findOffered = false;
       this.root = h("div");
       container.append(this.root);
       this.render();
@@ -969,14 +1071,17 @@ const SearchUI = (() => {
       }
       Object.assign(out, { cosine: s.minCos, peaks: s.minPeaks });
       if (mode === "FASSTrecords") out.rank = this.minRank(); // 0 too: a link without it means the default
+      out.ppm = this.ppm();
       if (mode === "FASST") {
-        Object.assign(out, { prectol: s.precTol, fragtol: s.fragTol });
+        out.fragtol = s.fragTol;
         if (s.modSearch) {
           Object.assign(out, { modsearch: "1", elimination: s.elimination ? "1" : "0", addition: s.addition ? "1" : "0",
-            analogues: this.opts.analogues && s.analoguesSameDataset ? "1" : "",
-            modformula: s.modFormula, modmass: s.modMass, modcondition: s.subsetMod ? s.modCondition : "" });
+            modformula: s.modFormula, modmass: s.modMass, maxmod: this.shiftGiven() ? "" : String(this.maxMod()),
+            modcondition: this.modCondition() || "" });
         }
       }
+      // ticked, also while not offered: a reload or a link brings it back
+      if (this.opts.findBox && s.findAnalogues) out.findanalogues = "1";
       return out;
     }
 
@@ -985,19 +1090,76 @@ const SearchUI = (() => {
     // below: they are left out when all are.
     setForceFasst(v, massql = null) { this.opts.forceFasst = v; this.massql = v ? massql : null; this.render(); SMA.syncUrl(); }
     mode() { return this.opts.forceFasst ? "FASST" : this.st.mode; }
+
+    // Offer "Find chemical analogues" in its box (on the page that has one): for an
+    // exact structure search only. Ticked, it applies while offered.
+    offerFindAnalogues(v) {
+      if (!this.opts.findBox) return;
+      const was = this.findOffered;
+      this.findOffered = v;
+      const changed = this.applyFind(this.findsAnalogues());
+      if (changed) saveState(this.key, this.st);
+      if (changed || was !== v) {
+        this.render();
+        SMA.syncUrl();
+      }
+    }
+    // "Find chemical analogues" ticked where it is offered (FIND_SETS)
+    findsAnalogues() { return !!(this.findOffered && this.st.findAnalogues && !this.opts.forceFasst); }
+    // Put what "Find chemical analogues" sets in place (`on`), keeping the options it
+    // replaces (beforeFind), or put those back. Whether anything changed.
+    applyFind(on) {
+      const s = this.st;
+      const before = JSON.stringify(s);
+      if (on) {
+        if (!s.beforeFind) s.beforeFind = Object.fromEntries(Object.keys(FIND_SETS).map((k) => [k, s[k]]));
+        Object.assign(s, FIND_SETS);
+      } else if (s.beforeFind) {
+        Object.assign(s, s.beforeFind);
+        delete s.beforeFind;
+      }
+      return JSON.stringify(s) !== before;
+    }
+    modSearch() { return !!this.st.modSearch; }
+    // where the unmodified molecule must be found for a modified one to be reported, or null
+    modCondition() { return this.st.subsetMod ? this.st.modCondition : null; }
+    // A modification formula or mass, which the maximum modification mass is the alternative to.
+    shiftGiven() { return String(this.st.modFormula || "").trim() !== "" || String(this.st.modMass || "").trim() !== ""; }
+    // the largest mass shift as a search takes it: above 0, the default where the box is empty
+    maxMod() {
+      const v = parseFloat(this.st.maxMod);
+      return Number.isFinite(v) && v > 0 ? v : DEFAULT_MAX_MOD;
+    }
     // the rank as a search takes it: 0 to 10, the default where the box is empty
     minRank() {
       const r = parseInt(this.st.minRank, 10);
       return Number.isFinite(r) ? Math.min(10, Math.max(0, r)) : DEFAULT_RANK;
     }
+    // the precursor m/z tolerance in ppm as a search takes it, each mode its own:
+    // above 0, the default where the box is empty (or holds no number)
+    ppm() {
+      const v = parseFloat(this.mode() === "FASST" ? this.st.fasstPpm : this.st.precPpm);
+      return Number.isFinite(v) && v > 0 ? v : DEFAULT_PPM;
+    }
 
     render() {
+      const find = this.findsAnalogues();
+      if (this.opts.findBox) {
+        this.opts.findBox.replaceChildren(this.findOffered ? h("label", { class: "check", title: FIND_ANALOGUES_HELP },
+          h("input", { type: "checkbox", checked: !!this.st.findAnalogues, "data-ai": "find_chemical_analogues",
+            onchange: (e) => { this.st.findAnalogues = e.target.checked; this.applyFind(this.findsAnalogues()); saveState(this.key, this.st); this.render(); } }),
+          "Find chemical analogues") : "");
+      }
       const mode = this.mode();
       const [minCosAllowed, minPeaksAllowed] = mode === "FASST" ? [0.3, 1] : [0.7, 3];
       this.st.minCos = Math.min(1, Math.max(minCosAllowed, Number(this.st.minCos) || 0.7));
       this.st.minPeaks = Math.max(minPeaksAllowed, parseInt(this.st.minPeaks, 10) || 5);
       if (!SCORES[this.st.score]) this.st.score = "cosine";
       if (!REVERSE_SIDES[this.st.reverse]) this.st.reverse = "index";
+      for (const k of ["precPpm", "fasstPpm"]) if (!(parseFloat(this.st[k]) > 0)) this.st[k] = String(DEFAULT_PPM);
+      // the maximum shows the default when neither a formula nor a mass is given, and nothing beside one
+      if (this.shiftGiven()) this.st.maxMod = "";
+      else if (!(parseFloat(this.st.maxMod) > 0)) this.st.maxMod = String(DEFAULT_MAX_MOD);
       const score = mode === "FASST" ? this.st.score : "cosine";
       const save = () => saveState(this.key, this.st);
       const set = (k) => (e) => { this.st[k] = e.target.type === "checkbox" ? e.target.checked : e.target.value; save(); };
@@ -1006,7 +1168,9 @@ const SearchUI = (() => {
 
       root.append(h("div", {}, h("label", { class: "field" }, "Mode"),
         h("div", { class: "radio-group" }, ["FASSTrecords", "FASST"].map((m) => h("label", {},
-          h("input", { type: "radio", name: `${this.key}_mode`, value: m, checked: mode === m, disabled: this.opts.forceFasst, onchange: rerender("mode") }), m)))));
+          h("input", { type: "radio", name: `${this.key}_mode`, value: m, checked: mode === m, disabled: this.opts.forceFasst || find, onchange: rerender("mode"),
+            "data-ai": "mode" }), m)))));
+      if (find) root.append(h("div", { class: "small muted" }, "Set by \u201cFind chemical analogues\u201d: FASST, Modification search and \u201cUnmodified found in same: Raw file\u201d. Untick it to change them."));
       if (this.opts.forceFasst) root.append(h("div", { class: "small muted" }, "USIs, pasted or MGF spectra and MassQL queries have no library spectrum ids, so only FASST can search them."));
       const massqlNote = this.massql === "all"
         ? "A MassQL query is run by FASST2 as written: its own conditions decide what matches, so it takes no score, peak, tolerance or modification settings."
@@ -1030,73 +1194,227 @@ const SearchUI = (() => {
       const num = (label, key, attrs) => h("div", { class: "col" }, h("label", { class: "field" }, label),
         h("input", Object.assign({ type: "number", value: this.st[key], onchange: set(key) }, attrs)));
       const help = (t) => h("span", { class: "help", title: t }, " ⓘ");
-      const pick = (label, key, options, helpText) => h("div", {},
+      const pick = (label, key, options, helpText, ai) => h("div", {},
         h("label", { class: "field" }, label, help(helpText)),
-        h("select", { onchange: rerender(key) },
+        h("select", { onchange: rerender(key), "data-ai": ai },
           Object.entries(options).map(([v, text]) => h("option", { value: v, selected: this.st[key] === v }, text))));
       let scoreCol = h("div", { class: "col" });
       if (mode === "FASST") {
         scoreCol = h("div", { class: "col" }, pick("Score", "score",
-          Object.fromEntries(Object.entries(SCORES).map(([v, s]) => [v, s.label])), SCORES[score].help));
+          Object.fromEntries(Object.entries(SCORES).map(([v, s]) => [v, s.label])), SCORES[score].help, "score"));
         if (score === "reverse_cosine") {
           scoreCol.append(h("div", { style: "margin-top:0.5rem" }, pick("Ignore unmatched peaks of", "reverse",
-            Object.fromEntries(Object.entries(REVERSE_SIDES).map(([v, [text]]) => [v, text])), REVERSE_SIDES[this.st.reverse][1])));
+            Object.fromEntries(Object.entries(REVERSE_SIDES).map(([v, [text]]) => [v, text])), REVERSE_SIDES[this.st.reverse][1], "ignore_unmatched_peaks_of")));
         }
       }
       const minimums = [
-        num(`Minimum ${SCORES[score].column}`, "minCos", { min: minCosAllowed, max: 1, step: 0.01 }),
-        num("Minimum Matching Peaks", "minPeaks", { min: minPeaksAllowed, step: 1 }),
+        num(`Minimum ${SCORES[score].column}`, "minCos", { min: minCosAllowed, max: 1, step: 0.01, "data-ai": "min_score" }),
+        num("Minimum Matching Peaks", "minPeaks", { min: minPeaksAllowed, step: 1, "data-ai": "min_matching_peaks" }),
       ];
-      // the annotation rank is FASSTrecords' own (annotation_rank of its matches);
-      // FASST has none. The row keeps four columns, as the one under it.
+      // the precursor m/z tolerance in ppm, each mode its own: FASSTrecords' narrows
+      // the 0.02 Da its matches were found within; FASST's is its precursor
+      // tolerance. A box left empty shows the default again, which a search takes.
+      const ppmField = (key) => [h("label", { class: "field" }, "Precursor m/z Tolerance (ppm)", help(PPM_HELP[mode])),
+        h("input", { type: "number", min: 0, max: 1000, step: "any", value: this.st[key], "data-ai": "precursor_ppm",
+          onchange: (e) => { if (!(parseFloat(e.target.value) > 0)) e.target.value = String(DEFAULT_PPM); set(key)(e); } })];
+      // the annotation rank is FASSTrecords' own. The row keeps four columns, as
+      // the one under it; its boxes line up when a label takes two lines.
       if (mode === "FASST") root.append(h("div", { class: "row" }, scoreCol, ...minimums, h("div", { class: "col" })));
-      else root.append(h("div", { class: "row" }, ...minimums, num("Minimum Annotation Rank (0 disables)", "minRank", { min: 0, max: 10, step: 1 }), scoreCol));
+      else root.append(h("div", { class: "row align-end" }, ...minimums, num("Minimum Annotation Rank (0 disables)", "minRank", { min: 0, max: 10, step: 1, "data-ai": "min_annotation_rank" }),
+        h("div", { class: "col" }, ...ppmField("precPpm"))));
 
       if (mode === "FASST") {
-        const text = (label, key, ph) => h("div", {}, h("label", { class: "field" }, label),
-          h("input", { type: "text", value: this.st[key], placeholder: ph || "", onchange: set(key) }));
-        const check = (label, key, onchange, title) => h("label", { class: "check", title: title || "" },
-          h("input", { type: "checkbox", checked: this.st[key], onchange: onchange || set(key) }), label);
-        const left = h("div", { class: "col" }, text("Fragment Tolerance (Da)", "fragTol"));
-        const right = h("div", { class: "col" }, text("Precursor Tolerance (Da)", "precTol"),
-          h("div", { style: "margin-top:0.5rem" }, check("Modification search", "modSearch", rerender("modSearch"))));
-        if (this.st.modSearch) {
-          left.append(h("div", { class: "row", style: "margin-top:0.5rem" },
-            h("div", { class: "col" }, check("Elimination search", "elimination")),
-            h("div", { class: "col" }, check("Addition search", "addition"))));
-          if (this.opts.analogues) {
-            left.append(h("div", { style: "margin-top:0.5rem" }, check("Only analogues found in a dataset that also contains the unmodified compound",
-              "analoguesSameDataset", null, "A modification is more credible when the parent compound is present in the same study. Unmodified matches are always kept.")));
+        const text = (label, key, ph, ai, attrs) => h("div", {}, h("label", { class: "field" }, label),
+          h("input", Object.assign({ type: "text", value: this.st[key], placeholder: ph || "", onchange: set(key), "data-ai": ai }, attrs || {})));
+        // `locked`: ticked, and kept so, by "Find chemical analogues"
+        const check = (label, key, onchange, title, locked, ai) => h("label", { class: "check", title: title || "" },
+          h("input", { type: "checkbox", checked: !!(locked || this.st[key]), disabled: !!locked, onchange: onchange || set(key), "data-ai": ai }), label);
+        const blank = () => h("div", { class: "col" });
+        root.append(h("div", { class: "row", style: "margin-top:0.5rem" },
+          h("div", { class: "col" }, text("Fragment Tolerance (Da)", "fragTol", "", "fragment_tolerance_da", { "data-ai-min": "0", "data-ai-max": "10" })),
+          h("div", { class: "col" }, ...ppmField("fasstPpm"),
+            h("div", { style: "margin-top:0.5rem" }, check("Modification search", "modSearch", rerender("modSearch"), "", find, "modification_search"))),
+          blank(), blank()));
+        if (this.modSearch()) {
+          // the shifts searched for: which way, and which ones: a formula, or a mass,
+          // or any up to a maximum. Typing in one clears the others; with neither a
+          // formula nor a mass, the maximum shows its default again.
+          const shift = {};
+          const typed = (key) => (e) => {
+            if (e.target.value !== "") {
+              for (const [k, el] of Object.entries(shift)) {
+                if (k !== key && el.value !== "") { el.value = ""; this.st[k] = ""; }
+              }
+            }
+            this.st[key] = e.target.value;
+            save();
+          };
+          const settled = () => {
+            if (!this.shiftGiven() && !(parseFloat(this.st.maxMod) > 0)) {
+              this.st.maxMod = String(DEFAULT_MAX_MOD);
+              shift.maxMod.value = this.st.maxMod;
+              save();
+            }
+          };
+          const box = (label, key, attrs, helpText) => {
+            shift[key] = h("input", Object.assign({ value: this.st[key], oninput: typed(key), onchange: settled }, attrs));
+            return h("div", {}, h("label", { class: "field" }, label, helpText ? help(helpText) : ""), shift[key]);
+          };
+          root.append(h("div", { class: "row", style: "margin-top:0.75rem" },
+            h("div", { class: "col" }, check("Elimination search", "elimination", null, "", false, "elimination_search"),
+              h("div", { style: "margin-top:0.5rem" }, check("Addition search", "addition", null, "", false, "addition_search"))),
+            h("div", { class: "col", style: "flex:3" }, h("div", { style: "display:grid;grid-template-columns:1fr auto 1fr auto 1fr;gap:0.5rem" },
+              box("Modification formula", "modFormula", { type: "text", placeholder: "O for hydroxylation", "data-ai": "modification_formula" }), h("div", { class: "or" }, "or"),
+              box("Modification mass (Da)", "modMass", { type: "text", placeholder: "15.9949 for O", "data-ai": "modification_mass_da", "data-ai-number": "" }), h("div", { class: "or" }, "or"),
+              box("Maximum modification mass (Da)", "maxMod", { type: "number", min: 0, step: "any", "data-ai": "max_modification_mass_da" }, MAX_MOD_HELP)))));
+          // which modified molecules are reported
+          const which = h("div", { class: "col" });
+          which.append(check("Only report modified molecules if <condition>", "subsetMod", rerender("subsetMod"), "", find, "only_report_modified_if_unmodified_found"));
+          const where = h("div", { class: "col" });
+          const cond = this.modCondition();
+          if (cond) {
+            where.append(h("label", { class: "field" }, "Unmodified found in same"),
+              h("select", { onchange: set("modCondition"), disabled: find, "data-ai": "unmodified_found_in_same" },
+                MOD_CONDITIONS.map((o) => h("option", { value: o, selected: cond === o }, o))));
           }
-          left.append(h("div", { style: "display:grid;grid-template-columns:2fr 0.5fr 2fr;gap:0.5rem" },
-            text("Modification formula", "modFormula", "O for hydroxylation"), h("div", { class: "or" }, "or"),
-            text("Modification mass (Da)", "modMass", "15.9949 for O")));
-          left.append(h("div", { style: "margin-top:0.5rem" }, check("Only report modified molecules if <condition>", "subsetMod", rerender("subsetMod"))));
-          if (this.st.subsetMod) {
-            left.append(h("div", { style: "margin-top:0.5rem" }, h("label", { class: "field" }, "Unmodified found in same"),
-              h("select", { onchange: set("modCondition") },
-                MOD_CONDITIONS.map((o) => h("option", { value: o, selected: this.st.modCondition === o }, o)))));
-          }
+          root.append(h("div", { class: "row", style: "margin-top:0.75rem" }, which, where, blank(), blank()));
         }
-        root.append(h("div", { class: "row", style: "margin-top:0.5rem" }, left, right, h("div", { class: "col" }), h("div", { class: "col" })));
       }
       this.root.replaceChildren(root);
     }
 
     params() {
       const mode = this.mode();
-      const mod = mode === "FASST" && this.st.modSearch;
+      const mod = mode === "FASST" && this.modSearch();
       return {
         mode, min_cosine: Number(this.st.minCos), min_peaks: parseInt(this.st.minPeaks, 10),
         min_rank: mode === "FASSTrecords" ? this.minRank() : 0,
+        prec_ppm: this.ppm(),
         score: mode === "FASST" ? this.st.score : "cosine", reverse: this.st.reverse,
-        prec_tol: this.st.precTol, frag_tol: this.st.fragTol,
+        frag_tol: this.st.fragTol,
         modification_search: mod, elimination: this.st.elimination, addition: this.st.addition,
         modification_formula: this.st.modFormula, modification_mass: this.st.modMass,
-        modification_condition: mod && this.st.subsetMod ? this.st.modCondition : null,
-        analogues_same_dataset: mod && this.opts.analogues && this.st.analoguesSameDataset,
+        modification_condition: mod ? this.modCondition() : null,
+        // the alternative to a formula or a mass: sent only without one
+        max_modification_mass: mod && !this.shiftGiven() ? this.maxMod() : null,
       };
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Available library entries: one query's tab
+  // -------------------------------------------------------------------------
+  // A MassQL query's entries hold the query (overview column "MassQL"), not spectra.
+  const massqlOf = (g) => {
+    const c = g.overview.columns.indexOf("MassQL");
+    return c >= 0 && g.overview.rows.length ? g.overview.rows[0][c] : null;
+  };
+
+  // A query's library entries: how many spectra it found, their library Sankey,
+  // its molecules and, collapsed, their spectra by InChIKey. With `edit` (the
+  // StructureMASST page, before its raw data search) they can be changed: the
+  // Sankey's bars filter the spectra (`edit.sankey` draws it), and buttons remove
+  // or keep molecules (`edit.molecules`) and spectra (`edit.spectra`) or set a
+  // molecule's synthesis spectra aside (`edit.synthesis`). Without it (the pages
+  // that search raw data at once) they are shown as the search found them.
+  // `openIks` keeps the queries whose "Molecules by InChIKey" is open.
+  function libraryTab(tab, g, edit, openIks) {
+    if (massqlOf(g) !== null) {
+      tab.append(h("h5", { html: md(`MassQL query **${g.name}**`) }));
+      tab.append(h("div", { class: "small" }, edit
+        ? "FASST2 runs this query over all public raw data it indexes when you search raw data below. A query has no library spectra: it finds the scans that meet its conditions."
+        : "FASST2 ran this query over all public raw data it indexes. A query has no library spectra: it finds the scans that meet its conditions."));
+      tab.append(h("pre", { class: "massql" }, massqlOf(g)));
+      if (edit) {
+        const status = h("div");
+        tab.append(h("div", { class: "btn-row" }, h("button", { onclick: () => edit.molecules(g, "remove", [0], status) }, "Remove this query")), status);
+      }
+      return;
+    }
+    // spectra set aside: of synthesis libraries and by the diagram's filters
+    const aside = g.synthesis_aside || 0;
+    const filteredOut = g.filtered || 0;
+    const out = [aside ? `${aside} of synthesis libraries` : "", filteredOut ? `${filteredOut} by the filters of the diagram below` : ""].filter(Boolean);
+    const leftOut = out.length ? `, leaving out ${out.join(" and ")}` : "";
+    tab.append(h("h5", { html: md(`Retrieved **${g.total_spectra}** spectra for molecule (${g.name})${leftOut}.`) }));
+    tab.append(h("div", { class: "small" }, edit
+      ? "Below you see the public MS/MS spectra available for your search. The higher the spectral diversity, the less blind-spots you will have in public metabolomics raw data."
+      : "Below you see the public MS/MS spectra the search found and searched raw data with. The higher the spectral diversity, the less blind-spots you will have in public metabolomics raw data."));
+    if (g.total_spectra === 0 && !aside && !filteredOut) { tab.append(msg("info", "No spectra available for this structure.")); return; }
+    if (g.total_spectra === 0 && !filteredOut) {
+      tab.append(msg("info", "All spectra found are in synthesis libraries. Untick \"Exclude synthesis libraries\" under a molecule's spectra (Molecules by InChIKey) to search them."));
+    }
+    if (edit) {
+      if (g.sankey || (g.filters || []).length) edit.sankey(tab, g);
+    } else if (g.sankey) {
+      const el = h("div", { class: "plot" });
+      tab.append(el);
+      SMA.plot(el, g.sankey, `sankey_${g.name}_library_spectra`);
+    }
+
+    // molecule overview: Compound_Name, Molecular_Formula, structure, others
+    const ov = g.overview;
+    const si = ov.columns.indexOf("Smiles");
+    const front = ["Compound_Name", "Molecular_Formula"].filter((c) => ov.columns.includes(c));
+    const rest = ov.columns.filter((c) => !front.includes(c));
+    const cols = [...front, "structure", ...rest];
+    const rows = ov.rows.map((r) => {
+      const smi = si >= 0 ? r[si] : "";
+      const img = smi ? `/api/render?smiles=${encodeURIComponent(smi)}&size=500` : null;
+      return [...front.map((c) => r[ov.columns.indexOf(c)]), img, ...rest.map((c) => r[ov.columns.indexOf(c)])];
+    });
+    const molTable = makeTable(tab, { columns: cols, rows }, {
+      selectable: !!edit, images: { structure: { width: 240, height: 240 } }, rowHeight: 250,
+      height: rows.length > 2 ? 620 : false, name: `${g.name}_molecules`,
+    });
+    if (edit) {
+      const status = h("div");
+      const act = (action) => edit.molecules(g, action, molTable.selected(), status);
+      const btns = h("div", { class: "btn-row" },
+        h("button", { onclick: () => act("remove") }, "Remove selected molecule(s)"),
+        h("button", { onclick: () => act("keep") }, "Keep only selected molecule(s)"));
+      if (ov.rows.length > 1) btns.append(h("button", { style: "margin-left:auto", onclick: () => act("split") }, "Split each molecule into separate query"));
+      tab.append(btns, status);
+    }
+
+    // the server sends the spectra of the first 100 InChIKeys (ik_total: all of them)
+    const spectra = g.spectra;
+    const nIk = g.ik_total || spectra.length;
+    // collapsed until opened, and its spectra tables built then; opened, it
+    // stays open when the page is drawn again after a change (openIks)
+    const ikBody = h("div", { class: "body" });
+    const ikSection = h("details", { class: "expander" }, h("summary", {}, `Molecules by InChIKey (${nIk})`), ikBody);
+    tab.append(ikSection);
+    let ikBuilt = false;
+    const buildInchikeys = () => {
+      if (ikBuilt) return;
+      ikBuilt = true;
+      if (nIk > spectra.length) ikBody.append(msg("warning", `⚠️ Too many InChIKeys (${nIk}). Showing only the first ${spectra.length}.`));
+      tabs(ikBody, `ik_${g.name}`, spectra.map((sp) => ({
+        key: sp.ik, label: sp.ik,
+        render: (ikTab) => {
+          const t = makeTable(ikTab, sp.table, {
+            selectable: !!edit, links: { spectrum_link: "Open Spectrum" }, titles: { spectrum_link: "USI Viewer" }, name: `${g.name}_${sp.ik}`,
+          });
+          if (!edit) return;
+          const st = h("div");
+          const act = (action) => edit.spectra(g, sp.ik, action, t.selected(), st);
+          // where the molecule has spectra of synthesis libraries: set aside (ticked) or listed and searched
+          const syn = sp.synthesis;
+          const synthesis = syn && h("label", { class: "check synthesis", title: SYNTHESIS_HELP.spectra },
+            h("input", { type: "checkbox", checked: syn.excluded, onchange: (e) => edit.synthesis(g, sp.ik, e.target.checked, st) }),
+            `Exclude synthesis libraries (${syn.spectra} ${syn.spectra === 1 ? "spectrum" : "spectra"})`);
+          ikTab.append(h("div", { class: "btn-row" },
+            h("button", { onclick: () => act("remove") }, "Remove selected spectra"),
+            h("button", { onclick: () => act("keep") }, "Keep only selected spectra"),
+            synthesis || null), st);
+        },
+      })));
+    };
+    ikSection.addEventListener("toggle", () => {
+      if (ikSection.open) { openIks.add(g.name); buildInchikeys(); } else openIks.delete(g.name);
+    });
+    if (openIks.has(g.name)) { ikSection.open = true; buildInchikeys(); }
   }
 
   // -------------------------------------------------------------------------
@@ -1122,38 +1440,5 @@ const SearchUI = (() => {
     }
   }
 
-  // -------------------------------------------------------------------------
-  // Reference data panel (bin/dependency_prep.py)
-  // -------------------------------------------------------------------------
-  // opts.log: false shows the current step instead of the preparation's output,
-  // and that output only when it failed
-  async function prepPanel(container, tool, opts = {}) {
-    const withLog = opts.log !== false;
-    const box = h("div");
-    container.append(box);
-    let st;
-    try { st = await api(`/api/prep/${tool}`); } catch (e) { box.append(msg("error", e.message)); return; }
-    const body = h("div", { class: "body" });
-    box.append(h("details", { class: "expander" }, h("summary", {}, `${st.ready ? "✅" : "⚠️"} ${st.label} reference data`), body));
-    if (st.note) body.append(h("p", { class: "small muted" }, st.note));
-    makeTable(body, { columns: ["Data", "Status", "Delivered by", "Size (MB)"], rows: st.entries.map((e) => [e.Data, e.Status, e["Delivered by"], e["Size (MB)"]]) }, { name: `${tool}_reference_data` });
-    if (st.download_mb) body.append(h("p", { class: "small muted" }, `About ${Math.round(st.download_mb)} MB will be fetched the first time you run ${st.label}.`));
-    const status = h("div");
-    const btn = h("button", {
-      type: "button",
-      onclick: async () => {
-        btn.disabled = true;
-        try {
-          const label = `Preparing ${st.label} reference data…`;
-          const v = await runJob(`/api/prep/${tool}`, {}, withLog ? logProgress(status, label) : jobProgress(status, label));
-          jobOutcome(status, v, v.status === "done" ? `${st.label} data is ready.` : null);
-          if (withLog || v.status === "error") showLog(status, v);
-        } catch (e) { status.replaceChildren(msg("error", e.message)); }
-        btn.disabled = false;
-      },
-    }, `Prepare ${st.label} data now`);
-    body.append(h("div", { class: "btn-row" }, btn), status);
-  }
-
-  return { StructureInput, LibraryOptions, RawOptions, logProgress, showLog, prepPanel, SYNTHESIS_HELP };
+  return { StructureInput, LibraryOptions, RawOptions, logProgress, showLog, SYNTHESIS_HELP, libraryTab, massqlOf };
 })();

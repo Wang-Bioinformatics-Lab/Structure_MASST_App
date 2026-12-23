@@ -74,7 +74,12 @@ fn py_json_dumps_pairs(pairs: &[(&str, String)]) -> String {
     format!("{{{}}}", body.join(", "))
 }
 
-/// Port of `build_dashboard_eic_url(usi, xic_mz, xic_tolerance=0.05)`.
+/// Port of `build_dashboard_eic_url(usi, xic_mz, xic_tolerance=0.05)`: the
+/// GNPS2 dashboard with the file of `usi`, its scan's MS/MS chosen, and the XIC
+/// of `xic_mz`; the LC-MS heatmap shows xic_mz ± 3 over the whole run. The run
+/// stays whole: the dashboard shows the heatmap and the XIC over the retention
+/// times the zoom gives, and marks the scan's MS/MS on them (a zoom to 0-1 min,
+/// as the link had, left a scan of minute 7 out of both).
 pub fn dashboard_eic_url(usi: &str, xic_mz: &Value, xic_tolerance: f64) -> String {
     let ms2_identifier = SCAN_RE
         .captures(usi)
@@ -125,8 +130,6 @@ pub fn dashboard_eic_url(usi: &str, xic_mz: &Value, xic_tolerance: f64) -> Strin
     ];
     if let Some(x) = xmz {
         let zoom = py_json_dumps_pairs(&[
-            ("xaxis.range[0]", "0".into()),
-            ("xaxis.range[1]", "1".into()),
             ("yaxis.range[0]", format_float(x - 3.0)),
             ("yaxis.range[1]", format_float(x + 3.0)),
         ]);

@@ -448,7 +448,7 @@ LIFEMASST_TREES: dict = {
         "default_match_level": "NCBISpecies",
     },
     "plant": {
-        "rel_path": "trees/plants_prepared/1kp_astral_alltaxa_FAA",
+        "rel_path": "trees/plants_prepared/1kp_concatenation_alltaxa_FAA",
         "tax_id": "Native_tree_label",
         "tax_id_prefix": "",
         "label": "Plant Tree (molecular tree)",

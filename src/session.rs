@@ -29,6 +29,24 @@ pub struct Group {
     /// molecule; `workflows::synthesis_action`)
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub synthesis: IndexMap<String, Table>,
+    /// The filters of the query's library Sankey (its bars clicked on the page;
+    /// `workflows::library_filters`), naming the diagram's columns and boxes
+    /// (`plots::library_labels`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<crate::paging::RowFilter>,
+    /// Spectra those filters leave out, per 2D InChIKey: neither shown with
+    /// `spectra` nor searched, until the filters let them back in
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub filtered: IndexMap<String, Aside>,
+}
+
+/// A molecule's spectra its query's library Sankey filters leave out, and where
+/// they were among its spectra (`at`, ascending: places in all of them as they
+/// were then), to come back there.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Aside {
+    pub at: Vec<usize>,
+    pub spectra: Table,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -48,9 +66,6 @@ pub struct SessionData {
     /// peaks of uploaded MGF spectra by spectrum id (the former `mgf_spectra_store`)
     #[serde(default)]
     pub mgf_store: IndexMap<String, MgfSpectrum>,
-    /// "structuremasst" when LifeMASST input was set up from the results page
-    #[serde(default)]
-    pub lifemasst_prepared_source: Option<String>,
     /// the raw data matches of every result set in one table, made when first
     /// asked for (`all_results`) and not saved
     #[serde(skip)]

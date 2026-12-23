@@ -109,9 +109,9 @@ const SMA = (() => {
   // settings (trackUrl); a link's settings are handed to it once (linkParams).
   const LINK_KEYS = {
     input: ["name", "smiles", "class", "usi", "spectrum", "pmz", "massql"],
-    lib: ["searchtype", "tanimoto", "formula", "elements", "synthesis"],
-    raw: ["mode", "score", "reverse", "cosine", "peaks", "rank", "prectol", "fragtol", "modsearch", "elimination", "addition",
-          "analogues", "modformula", "modmass", "modcondition"],
+    lib: ["searchtype", "tanimoto", "formula", "elements", "synthesis", "split"],
+    raw: ["mode", "score", "reverse", "cosine", "peaks", "rank", "ppm", "fragtol", "modsearch", "elimination", "addition",
+          "analogues", "modformula", "modmass", "maxmod", "modcondition", "findanalogues"],
     page: ["source"], // GeoMASST: map this session's results or search from there
   };
   const linkHasSearch = Object.values(LINK_KEYS).flat().some((k) => linkQuery.has(k));
@@ -146,7 +146,9 @@ const SMA = (() => {
     const s = q.toString();
     const url = location.pathname + (s ? `?${s}` : "") + location.hash;
     if (url !== location.pathname + location.search + location.hash) {
-      try { history.replaceState(history.state, "", url); } catch (e) { /* ignore */ }
+      // the browser's own replaceState: the analytics scripts wrap history's and
+      // count each change of address as a page view, which this is not
+      try { History.prototype.replaceState.call(history, history.state, "", url); } catch (e) { /* ignore */ }
     }
     // the menu links keep the session too, so a page opened in a new tab shares it
     if (sid) {
@@ -325,7 +327,7 @@ const SMA = (() => {
   // ---------- page shell (sidebar like the Streamlit app) ----------
   const PAGES = [
     ["/", "StructureMASST"],
-    ["/domainmasst", "domainMASST (under construction)"],
+    ["/domainmasst", "domainMASST"],
     ["/geomasst", "geoMASST (under construction)"],
     ["/lifemasst", "lifeMASST"],
   ];
@@ -340,18 +342,64 @@ const SMA = (() => {
       h("button", { type: "button", class: "download-results", onclick: downloadResults,
         title: "Every result of this session (tables, trees, maps) in one compressed ZIP file." }, "⬇ Download results"),
       h("div", { class: "download-note small muted", id: "download-note" }),
-      h("div", { class: "contributors", html: "<strong>Contributors</strong><br>Yasin El Abiead (BOKU University)<br>Wilhan Nunes (UCSD)<br>Mingxun Wang (UCR)<br>" }),
+      h("div", { class: "contributors", id: "contributors" }, contributorLines([])),
       h("div", { class: "cite" },
         h("strong", {}, "Cite:"), h("br"),
         "If you use StructureMASST in your research and want its development to continue, please cite:", h("br"),
         h("a", { href: "https://www.nature.com/articles/s41587-026-03082-8", target: "_blank", rel: "noopener" },
           "Structure-centric searching enables global mapping of the public metabolome"),
-        ". Nature Biotechnology (2026)."),
+        ". Nature Biotechnology (2026).",
+        h("div", { class: "cite-also", id: "cite-also" })),
     );
     const toggle = h("button", { class: "sidebar-toggle", onclick: () => sidebar.classList.toggle("open") }, "☰ Menu");
     const wrapper = h("div", { class: "shell" }, sidebar, h("div", { class: "main-col", style: "flex:1;min-width:0" }, toggle, main));
     main.classList.add("main");
     document.body.prepend(wrapper);
+  }
+
+  // A file name made of what a plot shows (letters, digits, . _ - only).
+  const fileStem = (s) => String(s).replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 120) || "plot";
+
+  // A Plotly figure, with buttons under it that save it as SVG or PNG under
+  // `stem`. (The toolbar's camera saves the SVG too; its select tools are left
+  // out, they do nothing on these diagrams.)
+  function plot(el, fig, stem) {
+    el.dataset.stem = fileStem(stem);
+    Plotly.newPlot(el, fig.data, fig.layout, {
+      responsive: true, displaylogo: false, modeBarButtonsToRemove: ["select2d", "lasso2d"],
+      toImageButtonOptions: { format: "svg", filename: el.dataset.stem },
+    });
+    if (el.nextElementSibling && el.nextElementSibling.classList.contains("plot-tools")) return;
+    const save = (format) => () => {
+      if (!el.data || !el.data.length) return; // nothing drawn
+      Plotly.downloadImage(el, { format, filename: el.dataset.stem, scale: format === "png" ? 3 : 1 });
+    };
+    el.after(h("div", { class: "plot-tools" },
+      h("button", { type: "button", onclick: save("svg"), title: "The diagram as an SVG drawing (for editing; sharp at any size)" }, "⬇ SVG"),
+      h("button", { type: "button", onclick: save("png"), title: "The diagram as a PNG image, three times its size on screen" }, "⬇ PNG")));
+  }
+
+  // StructureMASST's contributors, and after the first those of what the page
+  // shows (the DomainMASST tree chosen): [name, affiliation] pairs.
+  const CONTRIBUTORS = [["Yasin El Abiead", "BOKU University"], ["Wilhan Nunes", "UCSD"], ["Mingxun Wang", "UCR"]];
+  function contributorLines(also) {
+    return [h("strong", {}, "Contributors"), h("br"),
+      ...[CONTRIBUTORS[0], ...also, ...CONTRIBUTORS.slice(1)].flatMap(([name, place]) => [`${name} (${place})`, h("br")])];
+  }
+  function contributorsAlso(people) {
+    const box = document.getElementById("contributors");
+    if (box) box.replaceChildren(...contributorLines(people || []));
+  }
+
+  // A second paper to cite under StructureMASST's, for what the page shows (the
+  // DomainMASST tree chosen): {tool, title, url, venue}, or null for none.
+  function citeAlso(paper) {
+    const box = document.getElementById("cite-also");
+    if (!box) return;
+    box.replaceChildren();
+    if (!paper) return;
+    box.append(`If you use the ${paper.tool} tree, please also cite:`, h("br"),
+      h("a", { href: paper.url, target: "_blank", rel: "noopener" }, paper.title), `. ${paper.venue}.`);
   }
 
   // ---------- dropdowns you can type in (like Streamlit's selectbox/multiselect) ----------
@@ -1080,5 +1128,5 @@ const SMA = (() => {
   }
 
   return { ensureSession, api, runJob, fileUrl, h, md, msg, spinner, jobProgress, jobOutcome, shell, makeTable, emptyColumns, datasetPage, tabs,
-           linkParams, linkHas, trackUrl, syncUrl, searchable, refreshSelect, get sid() { return sid; } };
+           linkParams, linkHas, trackUrl, syncUrl, searchable, refreshSelect, citeAlso, contributorsAlso, plot, get sid() { return sid; } };
 })();

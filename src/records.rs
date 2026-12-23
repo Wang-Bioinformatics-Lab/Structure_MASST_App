@@ -12,9 +12,20 @@
 //! The release stores scores as whole percents (`cosine_pct`; FASST reports two
 //! decimals, so nothing is lost). Hits only the entropy search reported have no
 //! cosine and are not FASSTrecords matches here.
+//!
+//! FASST searched each library spectrum with a precursor tolerance of 0.02 Da
+//! (`fasst_search_log`). A tolerance in ppm keeps the matches whose raw data
+//! scan has a precursor m/z within that many ppm of the library spectrum that
+//! stands for the cluster in the results, the one FASST mode searches: the
+//! representative's own m/z can be a poorer reference (a suspect spectrum's m/z
+//! has three decimals: Neoflavans' homopterocarpin matches lie 1.5 ppm from
+//! homopterocarpin's and 4.6 ppm from their representative's). The scans'
+//! precursor m/z are in `scan_table` (618 million rows, sorted by file): read for
+//! the files the matches are in, or, when they are in very many files, for the
+//! scans whose precursor m/z is near enough (`scans_near`).
 
 use anyhow::{Context, Result};
-use duckdb::arrow::array::{Array, Int64Array};
+use duckdb::arrow::array::{Array, Float64Array, Int64Array};
 use duckdb::arrow::compute::cast;
 use duckdb::arrow::datatypes::DataType;
 use serde_json::{json, Value};
@@ -33,6 +44,10 @@ pub struct Thresholds {
     pub min_peaks: i64,
     /// 0: any; 1: the best library match of its raw data scan; N: among the N best
     pub min_rank: i64,
+    /// The most a match's raw data scan may differ from its library spectrum in
+    /// precursor m/z, in ppm of the library spectrum's; None: any within the 0.02
+    /// Da FASST searched with.
+    pub max_ppm: Option<f64>,
 }
 
 /// One match row of hits_by_spectrum.
@@ -66,19 +81,91 @@ fn min_cosine_pct(min_cosine: f64) -> i64 {
     (min_cosine * 100.0 - 1e-6).ceil().max(0.0) as i64
 }
 
-/// The hits query of some library spectra (ids sorted): the range lets DuckDB
-/// read only the blocks of those spectra (the table is sorted by spectrum).
-fn hits_sql(ids: &[i64], t: Thresholds) -> String {
-    let list = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
-    let (lo, hi) = (ids.iter().min().copied().unwrap_or(0), ids.iter().max().copied().unwrap_or(0));
+/// `values` as an SQL list, with their range first: `col BETWEEN lo AND hi AND
+/// col IN (...)`. The range lets DuckDB read only the blocks that can hold them
+/// (hits_by_spectrum is sorted by spectrum, scan_table by file).
+fn in_list(col: &str, values: &[i64]) -> String {
+    let list = values.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let (lo, hi) = (values.iter().min().copied().unwrap_or(0), values.iter().max().copied().unwrap_or(0));
+    format!("{col} BETWEEN {lo} AND {hi} AND {col} IN ({list})")
+}
+
+/// The condition the matches of some library spectra meet.
+fn hits_where(ids: &[i64], t: Thresholds) -> String {
     format!(
-        "SELECT cosine_pct, matching_peaks, spectrum_id_int, mri_id_int, scan_id FROM hits_by_spectrum \
-         WHERE spectrum_id_int BETWEEN {lo} AND {hi} AND spectrum_id_int IN ({list}) \
-         AND cosine_pct >= {} AND matching_peaks >= {}{}",
+        "{} AND cosine_pct >= {} AND matching_peaks >= {}{}",
+        in_list("spectrum_id_int", ids),
         min_cosine_pct(t.min_cosine),
         t.min_peaks,
         rank_condition(t.min_rank)
     )
+}
+
+/// The hits query of some library spectra (ids sorted).
+fn hits_sql(ids: &[i64], t: Thresholds) -> String {
+    format!(
+        "SELECT cosine_pct, matching_peaks, spectrum_id_int, mri_id_int, scan_id FROM hits_by_spectrum WHERE {}",
+        hits_where(ids, t)
+    )
+}
+
+/// The files the matches of some library spectra are in.
+fn hit_files_sql(ids: &[i64], t: Thresholds) -> String {
+    format!("SELECT DISTINCT mri_id_int FROM hits_by_spectrum WHERE {} ORDER BY 1", hits_where(ids, t))
+}
+
+/// The hits query with the precursor m/z of each match's scan (a sixth column),
+/// read from the scans of the scan table that meet `scans` (`in_list` of the
+/// files the matches are in, or `scans_near`). Joined with the whole table,
+/// DuckDB reads every scan (2.5 s instead of 0.4 s for the 18,000 matches of
+/// aspirin in 3,476 files).
+fn hits_with_precursor_sql(ids: &[i64], t: Thresholds, scans: &str) -> String {
+    format!(
+        "SELECT h.cosine_pct, h.matching_peaks, h.spectrum_id_int, h.mri_id_int, h.scan_id, s.precursor_mz FROM ({}) h \
+         JOIN (SELECT mri_id_int, scan_id, precursor_mz FROM scan_table WHERE {scans}) s \
+         ON s.mri_id_int = h.mri_id_int AND s.scan_id = h.scan_id",
+        hits_sql(ids, t)
+    )
+}
+
+/// Above this many files, the scans of matches are found by their precursor m/z
+/// (`scans_near`) rather than by file: listing them costs more the more there
+/// are (caffeine's 26,550 files 2.0 s; phenylalanine's 273,815 20 s), finding
+/// them by m/z is one pass over the table whatever the molecule (phenylalanine's
+/// 1.4 million matches: 5.5 s in all).
+const MAX_FILES_LISTED: usize = 50_000;
+
+/// The scans whose precursor m/z can be within `ppm` of one of `precursors`, as
+/// a condition DuckDB checks in one pass over the table (2 s): the 0.01 Da bins
+/// the windows touch, and a bin more on either side, for the rounding of
+/// floor(). The windows themselves, OR'd, take 10 s for 8 and minutes for 200.
+/// None without any precursor m/z.
+fn scans_near(precursors: impl IntoIterator<Item = f64>, ppm: f64) -> Option<String> {
+    let mut bins = std::collections::BTreeSet::new();
+    let (mut lowest, mut highest) = (f64::INFINITY, f64::NEG_INFINITY);
+    for m in precursors.into_iter().filter(|m| m.is_finite() && *m > 0.0) {
+        let (lo, hi) = (m - m * ppm * 1e-6, m + m * ppm * 1e-6);
+        (lowest, highest) = (lowest.min(lo), highest.max(hi));
+        bins.extend(((lo * 100.0).floor() as i64 - 1)..=((hi * 100.0).floor() as i64 + 1));
+    }
+    if bins.is_empty() {
+        return None;
+    }
+    let list = bins.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+    Some(format!(
+        "precursor_mz BETWEEN CAST({} AS DOUBLE) AND CAST({} AS DOUBLE) AND CAST(floor(precursor_mz * 100.0) AS BIGINT) IN ({list})",
+        lowest - 0.01,
+        highest + 0.01
+    ))
+}
+
+/// Is a scan's precursor m/z within `ppm` of the library spectrum's (`library`)?
+/// A match whose library spectrum has no precursor m/z cannot be checked: no.
+fn within_ppm(scan: f64, library: Option<f64>, ppm: f64) -> bool {
+    match library {
+        Some(l) if l > 0.0 && scan.is_finite() => (scan - l).abs() <= l * ppm * 1e-6 + 1e-9,
+        _ => false,
+    }
 }
 
 /// A column of a result batch as 64-bit integers (the release stores small ones).
@@ -87,41 +174,96 @@ fn int_column(batch: &duckdb::arrow::record_batch::RecordBatch, i: usize) -> Res
     Ok(a.as_any().downcast_ref::<Int64Array>().context("not an integer column")?.clone())
 }
 
-/// The matches of these library spectra above the thresholds.
-async fn hits(db: &Arc<Db>, spectra: &[i64], t: Thresholds) -> Result<Vec<Hit>> {
+/// A column of a result batch as 64-bit floats.
+fn float_column(batch: &duckdb::arrow::record_batch::RecordBatch, i: usize) -> Result<Float64Array> {
+    let a = cast(batch.column(i), &DataType::Float64)?;
+    Ok(a.as_any().downcast_ref::<Float64Array>().context("not a number column")?.clone())
+}
+
+/// The matches a hits query returns, each with the precursor m/z of its scan when
+/// the query has it (`precursor`: hits_with_precursor_sql), else NaN.
+fn read_hits(conn: &duckdb::Connection, sql: &str, precursor: bool) -> Result<Vec<(Hit, f64)>> {
+    let mut st = conn.prepare(sql)?;
+    let mut v = Vec::new();
+    for batch in st.query_arrow([])? {
+        let cols = (0..5).map(|i| int_column(&batch, i)).collect::<Result<Vec<_>>>()?;
+        let mz = if precursor { Some(float_column(&batch, 5)?) } else { None };
+        for r in 0..batch.num_rows() {
+            if cols.iter().any(|c| c.is_null(r)) {
+                continue; // a hit without its file or scan (none in release 1.1)
+            }
+            let hit = Hit {
+                cosine: cols[0].value(r) as f64 / 100.0,
+                peaks: cols[1].value(r),
+                spectrum: cols[2].value(r),
+                mri: cols[3].value(r),
+                scan: cols[4].value(r),
+            };
+            let scan_mz = match &mz {
+                Some(m) if m.is_null(r) => f64::NAN,
+                Some(m) => m.value(r),
+                None => f64::NAN,
+            };
+            v.push((hit, scan_mz));
+        }
+    }
+    Ok(v)
+}
+
+/// The matches of some library spectra above the thresholds (one query's share
+/// of a search); with a tolerance in ppm, those within it of their library
+/// spectrum's precursor m/z (`precursors`, by spectrum).
+fn hits_of(conn: &duckdb::Connection, ids: &[i64], t: Thresholds, precursors: &HashMap<i64, f64>) -> Result<Vec<Hit>> {
+    let Some(ppm) = t.max_ppm else {
+        return Ok(read_hits(conn, &hits_sql(ids, t), false)?.into_iter().map(|(h, _)| h).collect());
+    };
+    let mut files = Vec::new();
+    for batch in conn.prepare(&hit_files_sql(ids, t))?.query_arrow([])? {
+        let c = int_column(&batch, 0)?;
+        files.extend((0..batch.num_rows()).filter(|&r| !c.is_null(r)).map(|r| c.value(r)));
+    }
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scans = if files.len() <= MAX_FILES_LISTED {
+        in_list("mri_id_int", &files)
+    } else {
+        match scans_near(ids.iter().filter_map(|i| precursors.get(i).copied()), ppm) {
+            Some(c) => c,
+            None => return Ok(Vec::new()), // nothing to measure from
+        }
+    };
+    let rows = read_hits(conn, &hits_with_precursor_sql(ids, t, &scans), true)?;
+    Ok(rows
+        .into_iter()
+        .filter(|(h, mz)| within_ppm(*mz, precursors.get(&h.spectrum).copied(), ppm))
+        .map(|(h, _)| h)
+        .collect())
+}
+
+/// The matches of these library spectra above the thresholds; `precursors`: the
+/// precursor m/z of each, which a tolerance in ppm is measured from.
+async fn hits(db: &Arc<Db>, spectra: &[i64], t: Thresholds, precursors: Arc<HashMap<i64, f64>>) -> Result<Vec<Hit>> {
     let mut out = Vec::new();
     let mut spectra = spectra.to_vec();
     spectra.sort_unstable();
-    let per_query = spectra.len().div_ceil(PARALLEL_QUERIES).clamp(1, IDS_PER_QUERY);
+    // With a tolerance in ppm a query also reads the scans of the files its matches
+    // are in. A molecule's spectra mostly match the same files, so one query takes
+    // all of them (up to IDS_PER_QUERY), lest several read the same scans: caffeine's
+    // 210,000 matches take 1.5 s in one query and 4.2 s in four.
+    let per_query = if t.max_ppm.is_some() {
+        IDS_PER_QUERY
+    } else {
+        spectra.len().div_ceil(PARALLEL_QUERIES).clamp(1, IDS_PER_QUERY)
+    };
     let chunks: Vec<Vec<i64>> = spectra.chunks(per_query).map(|c| c.to_vec()).collect();
     for group in chunks.chunks(PARALLEL_QUERIES) {
         let mut tasks = Vec::new();
         for ids in group {
             let ids = ids.clone();
             let db = db.clone();
-            tasks.push(tokio::spawn(async move {
-                db.run(move |conn| {
-                    let mut st = conn.prepare(&hits_sql(&ids, t))?;
-                    let mut v = Vec::new();
-                    for batch in st.query_arrow([])? {
-                        let cols = (0..5).map(|i| int_column(&batch, i)).collect::<Result<Vec<_>>>()?;
-                        for r in 0..batch.num_rows() {
-                            if cols.iter().any(|c| c.is_null(r)) {
-                                continue; // a hit without its file or scan (none in release 1.1)
-                            }
-                            v.push(Hit {
-                                cosine: cols[0].value(r) as f64 / 100.0,
-                                peaks: cols[1].value(r),
-                                spectrum: cols[2].value(r),
-                                mri: cols[3].value(r),
-                                scan: cols[4].value(r),
-                            });
-                        }
-                    }
-                    Ok(v)
-                })
-                .await
-            }));
+            let precursors = precursors.clone();
+            tasks.push(tokio::spawn(async move { db.run(move |conn| hits_of(conn, &ids, t, &precursors)).await }));
         }
         for t in tasks {
             out.extend(t.await??);
@@ -181,10 +323,21 @@ pub async fn search(db: &Arc<Db>, redu: &Redu, lib: &Table, t: Thresholds, sampl
     if spectra.is_empty() {
         return Ok(Table::default());
     }
+    // the precursor m/z a tolerance in ppm is measured from: that of the library
+    // spectrum standing for each cluster (its row; see the top of this file)
+    let mut precursors: HashMap<i64, f64> = HashMap::new();
+    if t.max_ppm.is_some() {
+        for (&id, &r) in &lib_row {
+            if let Some(mz) = lib.cell(r, "Precursor_MZ").and_then(crate::table::value_as_f64).filter(|m| m.is_finite()) {
+                precursors.insert(id, mz);
+            }
+        }
+    }
     tracing::info!("FASSTrecords: matches of {} library spectra", spectra.len());
     let started = std::time::Instant::now();
-    let hits = hits(db, &spectra, t).await?;
-    tracing::info!("FASSTrecords: {} matches in {:.2}s", hits.len(), started.elapsed().as_secs_f64());
+    let hits = hits(db, &spectra, t, Arc::new(precursors)).await?;
+    let within = t.max_ppm.map(|p| format!(" within {p} ppm")).unwrap_or_default();
+    tracing::info!("FASSTrecords: {} matches{within} in {:.2}s", hits.len(), started.elapsed().as_secs_f64());
     if hits.is_empty() {
         return Ok(Table::default());
     }
@@ -309,9 +462,32 @@ mod tests {
         assert_eq!(min_cosine_pct(0.75), 75);
         assert_eq!(min_cosine_pct(0.725), 73);
         assert_eq!(min_cosine_pct(1.0), 100);
-        let sql = hits_sql(&[5, 9, 7], Thresholds { min_cosine: 0.8, min_peaks: 6, min_rank: 1 });
+        let sql = hits_sql(&[5, 9, 7], Thresholds { min_cosine: 0.8, min_peaks: 6, min_rank: 1, max_ppm: None });
         assert!(sql.contains("BETWEEN 5 AND 9 AND spectrum_id_int IN (5,9,7)"), "{sql}");
         assert!(sql.contains("cosine_pct >= 80 AND matching_peaks >= 6 AND annotation_rank = 1"), "{sql}");
+    }
+
+    #[test]
+    fn a_tolerance_in_ppm_reads_the_scans_of_the_files_matched_only() {
+        let t = Thresholds { min_cosine: 0.7, min_peaks: 5, min_rank: 1, max_ppm: Some(5.0) };
+        let sql = hits_with_precursor_sql(&[5, 9], t, &in_list("mri_id_int", &[40, 12, 33]));
+        assert!(sql.contains(&hits_sql(&[5, 9], t)), "the matches as without the tolerance: {sql}");
+        assert!(sql.contains("FROM scan_table WHERE mri_id_int BETWEEN 12 AND 40 AND mri_id_int IN (40,12,33)"), "{sql}");
+        // in very many files: the scans near the precursor m/z (5 ppm of 181.0495 is 181.0486 to 181.0504)
+        let near = scans_near([181.0495, 181.0495, f64::NAN], 5.0).unwrap();
+        assert!(near.ends_with("CAST(floor(precursor_mz * 100.0) AS BIGINT) IN (18103,18104,18105,18106)"), "{near}");
+        assert!(near.starts_with("precursor_mz BETWEEN CAST(181.038"), "{near}");
+        let two = scans_near([181.0495, 500.0], 10.0).unwrap();
+        assert!(two.contains("IN (18103,18104,18105,18106,49998,49999,50000,50001)"), "{two}");
+        assert!(scans_near([f64::NAN], 5.0).is_none());
+        assert!(hit_files_sql(&[5, 9], t).starts_with("SELECT DISTINCT mri_id_int FROM hits_by_spectrum WHERE spectrum_id_int BETWEEN 5 AND 9"));
+        // aspirin's [M+H]+, 181.0495: 5 ppm is 0.000905 Da
+        assert!(within_ppm(181.0495 + 0.0009, Some(181.0495), 5.0));
+        assert!(within_ppm(181.0495 - 0.0009, Some(181.0495), 5.0));
+        assert!(!within_ppm(181.0495 + 0.0010, Some(181.0495), 5.0));
+        assert!(within_ppm(181.0505, Some(181.0495), 10.0), "0.001 Da is 5.5 ppm");
+        assert!(!within_ppm(181.05, None, 100.0), "a library spectrum without a precursor m/z");
+        assert!(!within_ppm(f64::NAN, Some(181.0495), 100.0), "a scan without one");
     }
 
     #[test]

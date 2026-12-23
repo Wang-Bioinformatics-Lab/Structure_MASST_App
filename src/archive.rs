@@ -13,7 +13,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::session::SessionData;
+use crate::session::{Group, SessionData};
 use crate::table::{value_to_string, Table};
 use crate::workflows::{self, safe_name, StoredMatches};
 
@@ -186,33 +186,30 @@ const LIFE_TABLES: [(&str, &str); 4] = [
 pub fn session_archive(dir: &Path, data: &SessionData, facts: &Facts) -> Result<Option<Vec<u8>>> {
     let life = workflows::read_matches(&dir.join("lifemasst").join(workflows::MATCHES));
     let geo = workflows::read_matches(&dir.join(workflows::GEO_MATCHES));
+    let domain_library = workflows::page_library(dir, "domainmasst");
     let mut items: Vec<(String, Source)> = Vec::new();
 
     // StructureMASST: what was searched, the library entries, the raw data matches
     if let Some(q) = data.query_table.as_ref().filter(|t| !t.is_empty()) {
         items.push(("structuremasst/queries.csv".into(), Source::Tables(vec![q])));
     }
-    for (name, g) in &data.groups {
-        if !g.overview.is_empty() {
-            items.push((format!("structuremasst/library_molecules/{}.csv", safe_name(name)), Source::Tables(vec![&g.overview])));
-        }
-        let spectra: Vec<&Table> = g.spectra.values().filter(|t| !t.is_empty()).collect();
-        if !spectra.is_empty() {
-            items.push((format!("structuremasst/library_spectra/{}.csv", safe_name(name)), Source::Tables(spectra)));
-        }
-    }
+    library_items(&mut items, "structuremasst", &data.groups);
     for (name, t) in data.raw_results.iter().flatten() {
         if !t.is_empty() {
             items.push((format!("structuremasst/raw_data_matches/{}.csv", safe_name(name)), Source::Tables(vec![t])));
         }
     }
 
-    // DomainMASST: its trees, as pages and as data, and their tables (topic_masst_<query>_…)
-    for name in files_in(dir) {
-        if let Some(rest) = name.strip_prefix("topic_masst_").filter(|_| [".html", ".json", ".tsv"].iter().any(|e| name.ends_with(e))) {
-            items.push((format!("domainmasst/{}", safe_name(rest.trim_start_matches('_'))), Source::File(dir.join(&name))));
+    // DomainMASST: its trees, as pages and as data, and their tables (topic_masst_<query>_…),
+    // of the StructureMASST results and of molecules searched on its page
+    for (from, to) in [(dir.to_path_buf(), "domainmasst"), (dir.join(crate::workflows::DOMAIN_DIR), "domainmasst/searched_here")] {
+        for name in files_in(&from) {
+            if let Some(rest) = name.strip_prefix("topic_masst_").filter(|_| [".html", ".json", ".tsv"].iter().any(|e| name.ends_with(e))) {
+                items.push((format!("{to}/{}", safe_name(rest.trim_start_matches('_'))), Source::File(from.join(&name))));
+            }
         }
     }
+    library_items(&mut items, "domainmasst/searched_here", &domain_library);
 
     // LifeMASST: the tree viewer (and plant maps), its tables, molecules searched there
     let life_dir = dir.join("lifemasst");
@@ -292,6 +289,21 @@ fn searched_here<'a>(items: &mut Vec<(String, Source<'a>)>, tool: &str, m: &'a S
     for (name, t) in own {
         if !t.is_empty() {
             items.push((format!("{tool}/searched_here/raw_data_matches/{}.csv", safe_name(name)), Source::Tables(vec![t])));
+        }
+    }
+    library_items(items, &format!("{tool}/searched_here"), m.library.iter().filter(|(n, _)| names.contains(n.as_str())));
+}
+
+/// Library entries in `folder`: per query, its molecules (library_molecules/) and
+/// their spectra (library_spectra/).
+fn library_items<'a>(items: &mut Vec<(String, Source<'a>)>, folder: &str, library: impl IntoIterator<Item = (&'a String, &'a Group)>) {
+    for (name, g) in library {
+        if !g.overview.is_empty() {
+            items.push((format!("{folder}/library_molecules/{}.csv", safe_name(name)), Source::Tables(vec![&g.overview])));
+        }
+        let spectra: Vec<&Table> = g.spectra.values().filter(|t| !t.is_empty()).collect();
+        if !spectra.is_empty() {
+            items.push((format!("{folder}/library_spectra/{}.csv", safe_name(name)), Source::Tables(spectra)));
         }
     }
 }
@@ -403,6 +415,11 @@ fn readme(facts: &Facts, data: &SessionData, items: &[(String, Source)], now: Sy
         s += "  <query>_<tree>.json          the same trees as data: each node with its samples and matches\n";
         s += "  <query>_counts_<tree>.tsv    matches per node of a tree\n";
         s += "  <query>_matches.tsv          the matches the trees were drawn from\n";
+        if has("domainmasst/searched_here/") {
+            s += "  searched_here/               the same for molecules searched on the DomainMASST page,\n";
+            s += "                               and their library entries (library_molecules/,\n";
+            s += "                               library_spectra/, as in structuremasst/)\n";
+        }
     }
     if has("lifemasst/") {
         s += "\nlifemasst/\n";
@@ -427,8 +444,9 @@ fn readme(facts: &Facts, data: &SessionData, items: &[(String, Source)], now: Sy
         }
         if has(&format!("{tool}/searched_here/")) {
             s += &format!("  searched_here/               molecules searched on the {page} page (the others are\n");
-            s += "                               in structuremasst/): queries.csv, and their matches in\n";
-            s += "                               raw_data_matches/\n";
+            s += "                               in structuremasst/): queries.csv, their library entries\n";
+            s += "                               (library_molecules/, library_spectra/) and their matches\n";
+            s += "                               in raw_data_matches/\n";
         }
     }
     s
@@ -503,6 +521,7 @@ mod tests {
     fn a_session_archive_has_every_tool_s_results_and_none_of_its_own_files() {
         let dir = std::env::temp_dir().join(format!("sm_archive_{}", crate::session::new_sid()));
         std::fs::create_dir_all(dir.join("lifemasst")).unwrap();
+        std::fs::create_dir_all(dir.join(workflows::DOMAIN_DIR)).unwrap();
         let page = "<html><body><div></div>\n<script type=\"application/json\" id=\"ctxData\">{}</script>\n<script>draw()</script></body></html>";
         for (f, body) in [
             ("state.json.zst", "x"),
@@ -510,6 +529,9 @@ mod tests {
             ("topic_masst__caffeine_food.json", "{}"),
             ("topic_masst__caffeine_counts_food.tsv", "a\tb\n"),
             ("topicMasst_input_caffeine.tsv", "USI\n"),
+            ("domainmasst/topic_masst__nicotine_microbe.html", "<html>microbe</html>"),
+            ("domainmasst/topicMasst_input_nicotine.tsv", "USI\n"),
+            ("domainmasst/search.json.zst", "x"),
             ("lifemasst/tree_heatmap.html", "<html>tree</html>"),
             ("lifemasst/merged_metadata.tsv", "x\n"),
             ("lifemasst/tree_strictness.json", "{}"),
@@ -528,6 +550,8 @@ mod tests {
             results: IndexMap::from([("caffeine".to_string(), usis(3)), ("nicotine".to_string(), usis(2))]),
             origins: IndexMap::from([("caffeine".to_string(), "structuremasst:caffeine".to_string()), ("nicotine".to_string(), "abc:nicotine".to_string())]),
             from_session: Vec::new(),
+            // the library entries of the molecule searched there
+            library: IndexMap::from([("nicotine".to_string(), Group { overview: usis(1), spectra: IndexMap::from([("SNIC".to_string(), usis(2))]), ..Default::default() })]),
         };
         workflows::write_matches(&dir.join(workflows::GEO_MATCHES), &geo).unwrap();
         // LifeMASST's input from before origins were stored: a copy of the session's
@@ -537,8 +561,12 @@ mod tests {
             results: IndexMap::from([("caffeine".to_string(), usis(3))]),
             origins: IndexMap::new(),
             from_session: Vec::new(),
+            library: IndexMap::new(),
         };
         workflows::write_matches(&dir.join("lifemasst").join(workflows::MATCHES), &old).unwrap();
+        // DomainMASST's library entries of the molecule searched there
+        let domain_library = IndexMap::from([("nicotine".to_string(), Group { overview: usis(1), spectra: IndexMap::from([("SNIC".to_string(), usis(1))]), ..Default::default() })]);
+        crate::store::write_json(&dir.join(workflows::DOMAIN_DIR).join(workflows::LIBRARY), &domain_library).unwrap();
         let data = SessionData {
             query_table: Some(Table { columns: vec!["name".into()], rows: vec![vec![json!("caffeine")]] }),
             groups: IndexMap::from([("caffeine".to_string(), Group { overview: usis(1), spectra: IndexMap::from([("RYYV".to_string(), usis(2)), ("XXXX".to_string(), usis(1))]), ..Default::default() })]),
@@ -560,11 +588,16 @@ mod tests {
                 "domainmasst/caffeine_counts_food.tsv",
                 "domainmasst/caffeine_food.html",
                 "domainmasst/caffeine_food.json",
+                "domainmasst/searched_here/nicotine_microbe.html",
+                "domainmasst/searched_here/library_molecules/nicotine.csv",
+                "domainmasst/searched_here/library_spectra/nicotine.csv",
                 "lifemasst/merged_metadata.tsv",
                 "lifemasst/tree_heatmap.html",
                 "geomasst/geomasst_map.html",
                 "geomasst/searched_here/queries.csv",
                 "geomasst/searched_here/raw_data_matches/nicotine.csv",
+                "geomasst/searched_here/library_molecules/nicotine.csv",
+                "geomasst/searched_here/library_spectra/nicotine.csv",
             ]
         );
         let get = |n: &str| entries.iter().find(|e| e.0 == n).unwrap().1.clone();
@@ -575,6 +608,9 @@ mod tests {
         let readme = get("README.txt");
         assert!(readme.contains("Session  abc") && readme.contains("(FASSTrecords)") && readme.contains("the tree viewer"), "{readme}");
         assert!(readme.contains("molecules searched on the GeoMASST page") && !readme.contains("LifeMASST page"), "{readme}");
+        assert!(readme.contains("their library entries (library_molecules/,"), "{readme}");
+        assert_eq!(get("geomasst/searched_here/library_spectra/nicotine.csv").lines().count(), 3);
+        assert!(readme.contains("molecules searched on the DomainMASST page"), "{readme}");
 
         // a session without results has nothing to download
         let empty = std::env::temp_dir().join(format!("sm_archive_{}", crate::session::new_sid()));

@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Result};
 use indexmap::IndexMap;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::session::SessionData;
@@ -151,11 +151,13 @@ pub struct PageReq {
     pub filters: Vec<RowFilter>,
 }
 
-/// A filter the page puts on a table's rows, a bar of a results Sankey clicked:
-/// the rows whose `column` holds one of `values` (written as the diagram writes
-/// them); with `exclude`, those whose `column` holds none of them or nothing
-/// (the diagram's "others", beyond the values it shows).
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+/// A filter on a table's rows, a bar of a Sankey clicked: the rows whose
+/// `column` holds one of `values` (written as the diagram writes them); with
+/// `exclude`, those whose `column` holds none of them or nothing (the diagram's
+/// "others", beyond the values it shows). The page puts those of a results
+/// Sankey on the rows it shows; a molecule keeps those of its library Sankey
+/// (`Group::filters`).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct RowFilter {
     pub column: String,
     #[serde(default)]
@@ -191,6 +193,11 @@ pub fn kept(t: &Table, filters: &[RowFilter]) -> Result<Vec<usize>> {
 /// `=` or `≠` it; of more (a diagram's "others" bar), one of or none of them,
 /// the first three named.
 pub fn filters_note(filters: &[RowFilter], kept: usize, total: usize) -> Vec<String> {
+    filters_note_of(filters, kept, total, "rows")
+}
+
+/// `filters_note` of the table's `rows` by another name ("spectra").
+pub fn filters_note_of(filters: &[RowFilter], kept: usize, total: usize, rows: &str) -> Vec<String> {
     let said: Vec<String> = filters
         .iter()
         .map(|f| {
@@ -206,7 +213,7 @@ pub fn filters_note(filters: &[RowFilter], kept: usize, total: usize) -> Vec<Str
         })
         .collect();
     let head = format!(
-        "Filtered to {} of {} rows:",
+        "Filtered to {} of {} {rows}:",
         crate::pyfmt::thousands(kept as i64),
         crate::pyfmt::thousands(total as i64)
     );

@@ -1,8 +1,8 @@
 // StructureMASST main page.
 "use strict";
 
-const { api, runJob, h, msg, md, spinner, jobProgress, jobOutcome, makeTable, tabs } = SMA;
-const { StructureInput, LibraryOptions, RawOptions, SYNTHESIS_HELP } = SearchUI;
+const { api, runJob, h, msg, md, spinner, jobProgress, jobOutcome, makeTable, tabs, plot } = SMA;
+const { StructureInput, LibraryOptions, RawOptions, libraryTab, massqlOf } = SearchUI;
 
 // UI-only state kept per tab (Sankey choices and the like)
 const UI_KEY = "structuremasst_ui";
@@ -21,28 +21,6 @@ const openInchikeys = new Set();
 let libraryOpen = null;
 const $ = (id) => document.getElementById(id);
 
-// A file name made of what a plot shows (letters, digits, . _ - only).
-const fileStem = (s) => String(s).replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 120) || "plot";
-
-// A Plotly figure, with buttons under it that save it as SVG or PNG under
-// `stem`. (The toolbar's camera saves the SVG too; its select tools are left
-// out, they do nothing on these diagrams.)
-function plot(el, fig, stem) {
-  el.dataset.stem = fileStem(stem);
-  Plotly.newPlot(el, fig.data, fig.layout, {
-    responsive: true, displaylogo: false, modeBarButtonsToRemove: ["select2d", "lasso2d"],
-    toImageButtonOptions: { format: "svg", filename: el.dataset.stem },
-  });
-  if (el.nextElementSibling && el.nextElementSibling.classList.contains("plot-tools")) return;
-  const save = (format) => () => {
-    if (!el.data || !el.data.length) return; // nothing drawn
-    Plotly.downloadImage(el, { format, filename: el.dataset.stem, scale: format === "png" ? 3 : 1 });
-  };
-  el.after(h("div", { class: "plot-tools" },
-    h("button", { type: "button", onclick: save("svg"), title: "The diagram as an SVG drawing (for editing; sharp at any size)" }, "⬇ SVG"),
-    h("button", { type: "button", onclick: save("png"), title: "The diagram as a PNG image, three times its size on screen" }, "⬇ PNG")));
-}
-
 // ---------------------------------------------------------------------------
 // Library search ("Get Available Spectra")
 // ---------------------------------------------------------------------------
@@ -51,7 +29,7 @@ function renderAppendToggle() {
   box.replaceChildren();
   if (state && state.groups.length) {
     box.append(h("label", { class: "check", title: "Molecule will be added to previous ones as additional query, rather than replacing previously requested molecules." },
-      h("input", { type: "checkbox", checked: ui.appendMode, onchange: (e) => { ui.appendMode = e.target.checked; saveUi(); } }), "Add to existing"));
+      h("input", { type: "checkbox", checked: ui.appendMode, "data-ai": "add_to_existing", onchange: (e) => { ui.appendMode = e.target.checked; saveUi(); } }), "Add to existing"));
   }
 }
 
@@ -98,20 +76,48 @@ async function tableAction(path, body, statusBox) {
 // Rows of a table: a big one comes without them (its `total`; the page asks for them a page at a time).
 const nRows = (t) => (t.paged ? t.total : t.rows.length);
 
-// A MassQL query's result set holds the query (overview column "MassQL"), not spectra.
-const massqlOf = (g) => {
-  const c = g.overview.columns.indexOf("MassQL");
-  return c >= 0 && g.overview.rows.length ? g.overview.rows[0][c] : null;
-};
-
-function renderMassqlQuery(tab, g) {
-  tab.append(h("h5", { html: md(`MassQL query **${g.name}**`) }));
-  tab.append(h("div", { class: "small" }, "FASST2 runs this query over all public raw data it indexes when you search raw data below. A query has no library spectra: it finds the scans that meet its conditions."));
-  tab.append(h("pre", { class: "massql" }, massqlOf(g)));
+// A query's library Sankey, whose bars choose the spectra the raw data search
+// takes: a bar clicked keeps only its spectra, double-clicked leaves them out.
+// The server keeps the filters with the query (`g.filters`, POST
+// /api/library/filters) and sets the spectra they leave out aside (`g.filtered`
+// of them), neither listed nor searched, until a filter's × lets them back in.
+// The diagram shows the spectra kept.
+function librarySankey(tab, g) {
+  const filters = g.filters || [];
   const status = h("div");
-  tab.append(h("div", { class: "btn-row" },
-    h("button", { onclick: () => tableAction("/api/library/molecules", { name: g.name, action: "remove", rows: [0] }, status) }, "Remove this query")), status);
+  const set = (list) => tableAction("/api/library/filters", { name: g.name, filters: list }, status);
+  const bar = h("div", { class: "row-filters" });
+  if (!filters.length) {
+    bar.append(h("span", { class: "small muted" }, "Click a bar of the diagram to search only its spectra, double-click it to leave them out."));
+  } else {
+    const n = (k) => k.toLocaleString("en-US");
+    bar.append(...filters.map((f, i) => filterChip(f, () => set(filters.filter((x, k) => k !== i)))),
+      h("span", { class: "small muted" }, `${n(g.total_spectra)} of ${n(g.total_spectra + (g.filtered || 0))} spectra searched`));
+    if (filters.length > 1) bar.append(h("button", { type: "button", class: "row-filters-clear", onclick: () => set([]) }, "Remove all"));
+  }
+  tab.append(bar, status);
+  if (!g.sankey) {
+    tab.append(msg("info", "No spectra pass these filters."));
+    return;
+  }
+  const el = h("div", { class: "plot" });
+  tab.append(el);
+  clickableBars(el);
+  plot(el, g.sankey, `sankey_${g.name}_library_spectra${filters.length ? "_filtered" : ""}`);
+  const drawn = { cols: g.sankey_columns, node: g.sankey.data[0].node };
+  el.on("plotly_click", barClicks(el, `lib:${g.name}`, () => drawn, (f) => {
+    const list = withFilter(filters, f);
+    if (list !== filters) set(list);
+  }));
 }
+
+// What changes a query's library entries on this page (SearchUI.libraryTab).
+const libraryEdits = {
+  sankey: librarySankey,
+  molecules: (g, action, rows, status) => tableAction("/api/library/molecules", { name: g.name, action, rows }, status),
+  spectra: (g, ik, action, rows, status) => tableAction("/api/library/spectra", { name: g.name, ik, action, rows }, status),
+  synthesis: (g, ik, exclude, status) => tableAction("/api/library/synthesis", { name: g.name, ik, exclude }, status),
+};
 
 function renderLibrary() {
   const sec = $("library-section");
@@ -127,86 +133,7 @@ function renderLibrary() {
     if (built) return;
     built = true;
     tabs(body, "library", state.groups.map((g) => ({
-      key: g.name, label: g.name,
-      render: (tab) => {
-        if (massqlOf(g) !== null) { renderMassqlQuery(tab, g); return; }
-        // spectra of synthesis libraries set aside ("Exclude synthesis libraries" under each molecule's spectra)
-        const aside = g.synthesis_aside || 0;
-        const leftOut = aside ? `, leaving out ${aside} of synthesis libraries` : "";
-        tab.append(h("h5", { html: md(`Retrieved **${g.total_spectra}** spectra for molecule (${g.name})${leftOut}.`) }));
-        tab.append(h("div", { class: "small" }, "Below you see the public MS/MS spectra available for your search. The higher the spectral diversity, the less blind-spots you will have in public metabolomics raw data."));
-        if (g.total_spectra === 0 && !aside) { tab.append(msg("info", "No spectra available for this structure.")); return; }
-        if (g.total_spectra === 0) {
-          tab.append(msg("info", "All spectra found are in synthesis libraries. Untick \"Exclude synthesis libraries\" under a molecule's spectra (Molecules by InChIKey) to search them."));
-        }
-        if (g.sankey) {
-          const el = h("div", { class: "plot" });
-          tab.append(el);
-          plot(el, g.sankey, `sankey_${g.name}_library_spectra`);
-        }
-
-        // molecule overview: Compound_Name, Molecular_Formula, structure, others
-        const ov = g.overview;
-        const si = ov.columns.indexOf("Smiles");
-        const front = ["Compound_Name", "Molecular_Formula"].filter((c) => ov.columns.includes(c));
-        const rest = ov.columns.filter((c) => !front.includes(c));
-        const cols = [...front, "structure", ...rest];
-        const rows = ov.rows.map((r) => {
-          const smi = si >= 0 ? r[si] : "";
-          const img = smi ? `/api/render?smiles=${encodeURIComponent(smi)}&size=500` : null;
-          return [...front.map((c) => r[ov.columns.indexOf(c)]), img, ...rest.map((c) => r[ov.columns.indexOf(c)])];
-        });
-        const status = h("div");
-        const molTable = makeTable(tab, { columns: cols, rows }, {
-          selectable: true, images: { structure: { width: 240, height: 240 } }, rowHeight: 250,
-          height: rows.length > 2 ? 620 : false, name: `${g.name}_molecules`,
-        });
-        const molAction = (action) => tableAction("/api/library/molecules", { name: g.name, action, rows: molTable.selected() }, status);
-        const btns = h("div", { class: "btn-row" },
-          h("button", { onclick: () => molAction("remove") }, "Remove selected molecule(s)"),
-          h("button", { onclick: () => molAction("keep") }, "Keep only selected molecule(s)"));
-        if (ov.rows.length > 1) btns.append(h("button", { style: "margin-left:auto", onclick: () => molAction("split") }, "Split each molecule into separate query"));
-        tab.append(btns, status);
-
-        // the server sends the spectra of the first 100 InChIKeys (ik_total: all of them)
-        const spectra = g.spectra;
-        const nIk = g.ik_total || spectra.length;
-        // collapsed until opened, and its spectra tables built then; opened, it
-        // stays open when the page is drawn again after a change (openInchikeys)
-        const ikBody = h("div", { class: "body" });
-        const ikSection = h("details", { class: "expander" }, h("summary", {}, `Molecules by InChIKey (${nIk})`), ikBody);
-        tab.append(ikSection);
-        let ikBuilt = false;
-        const buildInchikeys = () => {
-          if (ikBuilt) return;
-          ikBuilt = true;
-          if (nIk > spectra.length) ikBody.append(msg("warning", `⚠️ Too many InChIKeys (${nIk}). Showing only the first ${spectra.length}.`));
-          tabs(ikBody, `ik_${g.name}`, spectra.map((sp) => ({
-            key: sp.ik, label: sp.ik,
-            render: (ikTab) => {
-              const st = h("div");
-              const t = makeTable(ikTab, sp.table, {
-                selectable: true, links: { spectrum_link: "Open Spectrum" }, titles: { spectrum_link: "USI Viewer" }, name: `${g.name}_${sp.ik}`,
-              });
-              const act = (action) => tableAction("/api/library/spectra", { name: g.name, ik: sp.ik, action, rows: t.selected() }, st);
-              // where the molecule has spectra of synthesis libraries: set aside (ticked) or listed and searched
-              const syn = sp.synthesis;
-              const synthesis = syn && h("label", { class: "check synthesis", title: SYNTHESIS_HELP.spectra },
-                h("input", { type: "checkbox", checked: syn.excluded,
-                  onchange: (e) => tableAction("/api/library/synthesis", { name: g.name, ik: sp.ik, exclude: e.target.checked }, st) }),
-                `Exclude synthesis libraries (${syn.spectra} ${syn.spectra === 1 ? "spectrum" : "spectra"})`);
-              ikTab.append(h("div", { class: "btn-row" },
-                h("button", { onclick: () => act("remove") }, "Remove selected spectra"),
-                h("button", { onclick: () => act("keep") }, "Keep only selected spectra"),
-                synthesis || null), st);
-            },
-          })));
-        };
-        ikSection.addEventListener("toggle", () => {
-          if (ikSection.open) { openInchikeys.add(g.name); buildInchikeys(); } else openInchikeys.delete(g.name);
-        });
-        if (openInchikeys.has(g.name)) { ikSection.open = true; buildInchikeys(); }
-      },
+      key: g.name, label: g.name, render: (tab) => libraryTab(tab, g, libraryEdits, openInchikeys),
     })));
   };
   section.addEventListener("toggle", () => {
@@ -231,7 +158,7 @@ function renderRawPanel() {
   const molecules = state.groups.filter((g) => massqlOf(g) === null);
   const nQueries = state.groups.length - molecules.length;
   const nSpectra = molecules.reduce((a, g) => a + g.total_spectra, 0);
-  if (!rawOpts) rawOpts = new RawOptions(rawPanel, "main", { cards: true, analogues: true });
+  if (!rawOpts) rawOpts = new RawOptions(rawPanel, "main", { cards: true });
   rawOpts.setForceFasst(!!state.direct_spectra, state.massql || null);
   const btn = h("button", { type: "button", disabled: rawRunning, onclick: () => searchRaw() }, "🔍 Search Raw Data");
   const what = [
@@ -296,44 +223,10 @@ const ALL_PRESETS = [
   ...PRESETS,
 ];
 
-function downstreamButton(label, path, body, opts = {}) {
-  const status = h("div");
-  const btn = h("button", {
-    type: "button", disabled: opts.disabled,
-    onclick: async () => {
-      btn.disabled = true;
-      status.replaceChildren(spinner(opts.spin || "Running…"));
-      try {
-        const v = await runJob(path, body, jobProgress(status, opts.spin));
-        if (jobOutcome(status, v) && opts.link) status.append(h("p", {}, h("a", { href: opts.link[0] }, opts.link[1])));
-      } catch (e) {
-        status.replaceChildren(msg("error", e.message));
-      } finally {
-        btn.disabled = false;
-      }
-    },
-  }, label);
-  return h("div", { style: "max-width:520px" }, h("div", { class: "btn-row" }, btn), status);
-}
-
-function renderResultTab(tab, name, table, multi) {
-  const n = nRows(table);
-  tab.append(h("p", { html: md(`Retrieved **${n}** matching samples with ReDU metadata for **${name}**.`) }));
-  if (!(table.columns.includes("mri_id_int") || table.columns.includes("mri")) || n === 0) {
-    tab.append(msg("warning", "No ReDU metadata matches found."));
-    return;
-  }
-
-  if (!ui.defaultSankeyVals) ui.defaultSankeyVals = PRESETS[0][0];
-  const views = sankeyViews(tab, name, { name }, table, PRESETS, ui.defaultSankeyVals);
-
-  const t = makeTable(tab, table, {
-    selectable: true, name: `${name}_raw_matches`,
-    links: { best_spectral_match: "View MS/MS match", modification_site: "View Modification Site", "Check LC peak": "View LC peak" },
-    hideEmpty: ["missing value"],
-  });
-  views.attach(t);
-
+// "Remove selected rows" and "Keep only selected rows" of a molecule's results
+// (`t`, its table), with the rows chosen in the table or by column value(s), for
+// this molecule or all of them: when several molecules were searched.
+function rowActions(tab, name, table, t) {
   // selection by column value(s); the values come from the server so they match its rules
   // (columns the table hides for having no values are not offered)
   const colSel = h("select", {}, ["None", ...table.columns.filter((c) => !t.hidden.includes(c))].map((c) => h("option", { value: c }, c)));
@@ -372,23 +265,34 @@ function renderResultTab(tab, name, table, multi) {
       column: byValue ? colSel.value : null, values: byValue ? vals : [], apply_all: byValue && applyAll.checked,
     }, st);
   };
-  const actions = h("div", { class: "btn-row" },
+  tab.append(h("div", { class: "btn-row" },
     h("button", { onclick: () => act("remove") }, "Remove selected rows"),
-    h("button", { onclick: () => act("keep") }, "Keep only selected rows"));
-  // with a single molecule there is nothing else to apply the filter to
-  if (multi) {
-    actions.append(h("label", { class: "check", title: "Applies the column/value filter above to every molecule, not just this one. Only available when a column + value(s) are selected." },
-      applyAll, "Apply to all molecules"));
-  }
-  tab.append(actions, st);
+    h("button", { onclick: () => act("keep") }, "Keep only selected rows"),
+    h("label", { class: "check", title: "Applies the column/value filter above to every molecule, not just this one. Only available when a column + value(s) are selected." },
+      applyAll, "Apply to all molecules")), st);
+}
 
-  tab.append(h("h5", { html: md(`Downstream tooling for **${name}**`) }));
-  tab.append(downstreamButton(`Populate DomainMASST for ${name}`, "/api/domainmasst", { name }, {
-    disabled: n === 0, spin: "Running DomainMASSTs…", link: ["/domainmasst", "➡️ Click for DomainMASST Results"],
-  }));
-  tab.append(downstreamButton("Setup LifeMASST", "/api/lifemasst/setup", { name }, {
-    spin: "Setting up LifeMASSTs…", link: ["/lifemasst", "➡️ Click for LifeMASST Workspace"],
-  }));
+function renderResultTab(tab, name, table, multi) {
+  const n = nRows(table);
+  tab.append(h("p", { html: md(`Retrieved **${n}** matching samples with ReDU metadata for **${name}**.`) }));
+  if (!(table.columns.includes("mri_id_int") || table.columns.includes("mri")) || n === 0) {
+    tab.append(msg("warning", "No ReDU metadata matches found."));
+    return;
+  }
+
+  if (!ui.defaultSankeyVals) ui.defaultSankeyVals = PRESETS[0][0];
+  const views = sankeyViews(tab, name, { name }, table, PRESETS, ui.defaultSankeyVals);
+
+  const t = makeTable(tab, table, {
+    selectable: multi, name: `${name}_raw_matches`,
+    links: { best_spectral_match: "View MS/MS match", modification_site: "View Modification Site", "Check LC peak": "View LC peak" },
+    hideEmpty: ["missing value"],
+  });
+  views.attach(t);
+
+  // with several molecules: rows removed or kept for good, for all of them at once
+  // too (with one, the diagram's filters above choose the rows shown)
+  if (multi) rowActions(tab, name, table, t);
 }
 
 // The Sankey of the results tab shown being drawn (it waits for the server).
@@ -496,6 +400,62 @@ function clickableBars(plotEl) {
   }, true);
 }
 
+// The clicks on a Sankey's bars (its plot `plotEl`, made clickable by
+// clickableBars) as filters: a bar clicked keeps only its rows ("others": those
+// of none of the other bars of its column), double-clicked leaves them out. A
+// click waits DOUBLE_MS for a second one; a second one coming later (the diagram
+// drawn again by then) turns the filter of the first into its opposite.
+// `drawn()`: the plot's columns and bars ({cols, node}), or null; `add(f)`: a
+// filter made. The clicks under way are kept by `key`, so that a diagram drawn
+// anew in another element (the library's, after each filter) goes on with them.
+// Returns the handler of the plot's plotly_click.
+const DOUBLE_MS = 300;
+const barClickState = {};
+function barClicks(plotEl, key, drawn, add) {
+  // pending: the first click of a double click maybe, {f, timer}; kept: the
+  // filter a click made last, and when
+  const st = barClickState[key] || (barClickState[key] = { pending: null, kept: null });
+  let clicks = 0; // the count of the click under way (its event's detail)
+  plotEl.addEventListener("click", (e) => {
+    clicks = e.detail;
+    if (e.detail !== 2) return;
+    if (st.pending) {
+      clearTimeout(st.pending.timer);
+      const f = st.pending.f;
+      st.pending = null;
+      add(negated(f));
+    } else if (st.kept && Date.now() - st.kept.at < 1500) {
+      const f = st.kept.f;
+      st.kept = null;
+      add(negated(f)); // in its place
+    }
+  }, true);
+  return (ev) => {
+    const pt = ev && ev.points && ev.points[0];
+    const d = drawn();
+    if (!d || !pt || pt.sourceLinks === undefined || clicks > 1) return; // a flow, or a double click's second click
+    const { cols, node } = d;
+    const c = node.customdata[pt.pointNumber];
+    const label = node.label[pt.pointNumber];
+    if (cols[c] === undefined || label === undefined) return;
+    const f = label === "others"
+      ? { column: cols[c], values: node.label.filter((l, j) => node.customdata[j] === c && l !== "others"), exclude: true, others: true }
+      : { column: cols[c], values: [label], exclude: false };
+    if (st.pending) { // another bar clicked before: its click counts
+      clearTimeout(st.pending.timer);
+      add(st.pending.f);
+    }
+    st.pending = {
+      f,
+      timer: setTimeout(() => {
+        st.pending = null;
+        st.kept = { f, at: Date.now() };
+        add(f);
+      }, DOUBLE_MS),
+    };
+  };
+}
+
 // A filter as a chip: its column and the label of the bar clicked ("not" before
 // it where the bar's rows are left out, the chip red), and an × that removes it.
 function filterChip(f, remove) {
@@ -583,55 +543,11 @@ function sankeyViews(tab, key, req, table, presets, defaults) {
       plotEl.on("plotly_click", barClicked);
     } catch (e) { if (ask === drawing) plotMsg.append(msg("error", e.message)); }
   };
-  // A bar clicked: only its rows ("others": those of none of the other bars of
-  // its column). Double-clicked: all rows but its. A click waits DOUBLE_MS for a
-  // second one; a second one coming later (the diagram drawn again by then)
-  // turns the filter of the first into its opposite.
-  const DOUBLE_MS = 300;
-  let pending = null; // the first click of a double click maybe: {f, timer}
-  let kept = null;    // the filter a click made last, and when
-  let clicks = 0;     // the count of the click under way (its event's detail)
   const add = (f) => {
     const list = withFilter(rowFiltersOf(key), f);
     if (list !== rowFiltersOf(key)) setFilters(list);
   };
-  plotEl.addEventListener("click", (e) => {
-    clicks = e.detail;
-    if (e.detail !== 2) return;
-    if (pending) {
-      clearTimeout(pending.timer);
-      const f = pending.f;
-      pending = null;
-      add(negated(f));
-    } else if (kept && Date.now() - kept.at < 1500) {
-      const f = kept.f;
-      kept = null;
-      add(negated(f)); // in its place
-    }
-  }, true);
-  const barClicked = (ev) => {
-    const pt = ev && ev.points && ev.points[0];
-    if (!drawn || !pt || pt.sourceLinks === undefined || clicks > 1) return; // a flow, or a double click's second click
-    const { cols, node } = drawn;
-    const c = node.customdata[pt.pointNumber];
-    const label = node.label[pt.pointNumber];
-    if (cols[c] === undefined || label === undefined) return;
-    const f = label === "others"
-      ? { column: cols[c], values: node.label.filter((l, j) => node.customdata[j] === c && l !== "others"), exclude: true, others: true }
-      : { column: cols[c], values: [label], exclude: false };
-    if (pending) { // another bar clicked before: its click counts
-      clearTimeout(pending.timer);
-      add(pending.f);
-    }
-    pending = {
-      f,
-      timer: setTimeout(() => {
-        pending = null;
-        kept = { f, at: Date.now() };
-        add(f);
-      }, DOUBLE_MS),
-    };
-  };
+  const barClicked = barClicks(plotEl, `raw:${key}`, () => drawn, add);
   const setFilters = (list) => {
     setRowFilters(key, list);
     showFilters();
@@ -757,18 +673,6 @@ function renderResults() {
     items.unshift({ key: ALL_TAB, label: "Consensus", render: (tab) => renderAllTab(tab, state.all_results, withRows) });
   }
   tabs(body, "results", items);
-
-  if (results.length > 1 && results.some((r) => nRows(r.table) > 1)) {
-    body.append(h("h5", {}, "Downstream tooling for all molecules"));
-    if (results.every((r) => nRows(r.table) > 1)) {
-      body.append(downstreamButton("Populate DomainMASST with Molecule Co-occurrence", "/api/domainmasst", {}, {
-        spin: "Running DomainMASSTs…", link: ["/domainmasst", "➡️ Click for DomainMASST Results"],
-      }));
-    }
-    body.append(downstreamButton("Setup LifeMASST", "/api/lifemasst/setup", {}, {
-      spin: "Setting up LifeMASSTs…", link: ["/lifemasst", "➡️ Click for LifeMASST Workspace"],
-    }));
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -793,6 +697,115 @@ async function loadState() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// The "AI" box (static/ai.js): what it may do here, which is what the visitor
+// can: the settings marked data-ai, and these two buttons
+// ---------------------------------------------------------------------------
+function aiSurface() {
+  return {
+    page: "StructureMASST",
+    about: "A matching sample is a raw data file, with its ReDU metadata, in which a spectrum matched. This page searches in two steps, each with its button. \"Get Available Spectra\" finds the library spectra of the input and shows them " +
+      "(Available Library Entries); then \"Search Raw Data\" appears, with the raw data settings, and finds those spectra in public raw data: " +
+      "the matching samples of each molecule, in Sankey diagrams and tables. What the input boxes hold is listed as Input_query, a batch " +
+      "file's rows by their names. The LifeMASST, GeoMASST and DomainMASST pages (in the menu) " +
+      "show this session's results on trees of life, on a map and on DomainMASST trees; they have AI boxes of their own.",
+    examples: [
+      "Where has caffeine been found? Use a tolerance of 10 ppm.",
+      "Search the class Tropane alkaloids, with a minimum cosine of 0.8.",
+      "Find modified forms of diclofenac: a FASST modification search for shifts up to 50 Da.",
+    ],
+    keys: ["search_type", "tanimoto_threshold", "fixed_formula", "allowed_element_difference", "add_to_existing",
+      "mode", "min_score", "min_matching_peaks", "min_annotation_rank", "precursor_ppm", "score", "ignore_unmatched_peaks_of",
+      "fragment_tolerance_da", "modification_search", "elimination_search", "addition_search", "modification_formula",
+      "modification_mass_da", "max_modification_mass_da", "only_report_modified_if_unmodified_found", "unmodified_found_in_same"],
+    batchDefault: "exact structure searches",
+    notShown: "The raw data settings (mode and those after it) are shown once \"Get Available Spectra\" has found library spectra; " +
+      "FASST's settings once mode is FASST; the modification search's once modification_search is on; tanimoto_threshold with search_type " +
+      "tanimoto, fixed_formula and allowed_element_difference with substructure.",
+    runners: {
+      library: {
+        label: "Get Available Spectra",
+        doc: "the library search: finds the library spectra of what the input boxes or the batch file hold (it replaces the page's molecules " +
+          "unless add_to_existing is on). The raw data settings appear after it.",
+        button: () => $("get-spectra"), status: () => $("library-status"), run: getSpectra,
+      },
+      raw: {
+        label: "Search Raw Data",
+        doc: "the raw data search: finds the spectra of the page's molecules in public raw data, with the raw data settings " +
+          "(mode, minimum score and peaks, tolerance, modification search). It is shown once the library search has found spectra.",
+        when: "it appears once the library search has found spectra",
+        button: () => document.querySelector("#raw-section > .btn-row button"), status: () => rawStatus, run: searchRaw,
+      },
+    },
+    summary: aiSummary,
+  };
+}
+
+// Where a raw data result's matches are from, by a few metadata columns: the bars
+// of its Sankey diagram (each column's most frequent values, "others" and
+// "missing value", as /api/results/sankey draws them) with their samples, the 5
+// largest of each, and its number of datasets. Asked once per result shown (or
+// for all of them together: r null).
+const AI_COLUMNS = [["SampleType", "NCBITaxonomy", "UBERONBodyPartName", "DOIDCommonName"],
+  ["Country", "ENVOEnvironmentMaterial", "HealthStatus", "BiologicalSex"]];
+const aiWhere = new WeakMap();
+function aiBreakdown(r) {
+  const key = r ? r.table : state.raw_results;
+  if (!aiWhere.has(key)) {
+    aiWhere.set(key, (async () => {
+      const out = {};
+      for (const cols of AI_COLUMNS) {
+        const fig = await api("/api/results/sankey", { body: r ? { name: r.name, cols } : { all: true, cols } });
+        const n = fig.data[0].node, l = fig.data[0].link;
+        const into = n.label.map(() => 0), from = n.label.map(() => 0);
+        l.source.forEach((src, i) => { from[src] += l.value[i]; into[l.target[i]] += l.value[i]; });
+        cols.forEach((c, k) => {
+          const bars = n.label.map((label, i) => [label, Math.max(into[i], from[i]), n.customdata[i]])
+            .filter((b) => b[2] === k && b[1] > 0).sort((a, b) => b[1] - a[1]);
+          const top = bars.slice(0, 5).map(([label, count]) => [label, count]);
+          const rest = bars.slice(5).reduce((sum, b) => sum + b[1], 0);
+          out[c] = rest ? top.concat([["(the other bars)", rest]]) : top;
+        });
+      }
+      if (r) {
+        try {
+          const v = await api(`/api/results/values?name=${encodeURIComponent(r.name)}&col=ATTRIBUTE_DatasetAccession`);
+          out.datasets = v.values.filter((x) => x && x !== "missing value").length;
+        } catch (e) { /* left out */ }
+      }
+      return out;
+    })().catch(() => null));
+  }
+  return aiWhere.get(key);
+}
+
+// The page's results, short, as the AI is told them: the library entries and the
+// raw data search's matching samples, with where they are from.
+async function aiSummary() {
+  if (!state || !state.groups.length) return { library_entries: "none yet" };
+  const short = (list) => (list.length > 40 ? list.slice(0, 40).concat([`… and ${list.length - 40} more`]) : list);
+  const out = {
+    library_entries: short(state.groups.map((g) => (massqlOf(g) !== null ? { name: g.name, massql_query: true }
+      : Object.assign({ name: g.name, library_spectra: g.total_spectra, molecules: g.overview.rows.length },
+        g.synthesis_aside ? { synthesis_spectra_set_aside: g.synthesis_aside } : {},
+        g.filtered ? { spectra_left_out_by_diagram_filters: g.filtered } : {})))),
+  };
+  if (state.raw_results) {
+    out.raw_data_search = {
+      mode: state.raw_mode,
+      matching_samples: short(state.raw_results.map((r) => ({ name: r.name, samples: nRows(r.table) }))),
+    };
+    if (state.unmatched_molecules) out.raw_data_search.molecules_without_matches = state.unmatched_molecules;
+    const found = state.raw_results.filter((r) => nRows(r.table) > 0);
+    if (found.length && found.length <= 3) {
+      out.raw_data_search.where_the_samples_are_from = await Promise.all(found.map(async (r) => Object.assign({ name: r.name }, await aiBreakdown(r))));
+    } else if (found.length) {
+      out.raw_data_search.where_the_samples_of_all_together_are_from = await aiBreakdown(null);
+    }
+  }
+  return out;
+}
+
 (async function init() {
   SMA.shell("/");
   await SMA.ensureSession();
@@ -800,5 +813,6 @@ async function loadState() {
   input = new StructureInput($("search-input"), "main", { mgf: true, batchBelowName: true });
   libOpts = new LibraryOptions($("search-options"), "main", input);
   $("get-spectra").addEventListener("click", getSpectra);
+  if (typeof SearchAI === "object") SearchAI.attach(aiSurface());
   try { await loadState(); } catch (e) { $("library-status").replaceChildren(msg("error", e.message)); }
 })();

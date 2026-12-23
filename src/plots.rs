@@ -593,30 +593,50 @@ fn palette(label: &str, i: usize, alpha: Option<f64>) -> String {
     }
 }
 
-/// Sankey of the available library spectra: analyzer → ion mode → adduct → collision energy.
-/// Returns None when one of the required columns is missing (as the Streamlit page did).
-pub fn library_sankey(df: &Table) -> Option<Value> {
-    let stages = ["msMassAnalyzer", "Ion_Mode", "Adduct", "collision_energy"];
-    if stages.iter().any(|s| !df.has(s)) {
-        return None;
-    }
-    // stage values as strings, "unknown" when missing or "nan"
-    let cols: Vec<Vec<String>> = stages
+/// The library Sankey's columns: the spectra's column, and its title in the diagram.
+pub const LIBRARY_STAGES: [(&str, &str); 4] =
+    [("msMassAnalyzer", "Mass Analyzer"), ("Ion_Mode", "Ion Mode"), ("Adduct", "Adduct"), ("collision_energy", "Collision Energy")];
+
+/// Each stage's box of each spectrum: its value as a string, "unknown" when it is
+/// missing or "nan" (or the spectra lack the column), ion modes in lower case
+/// ("positive" and "Positive": one box).
+fn library_boxes(df: &Table) -> Vec<Vec<String>> {
+    LIBRARY_STAGES
         .iter()
-        .map(|s_name| {
-            df.column_values(s_name)
+        .map(|(col, _)| {
+            if !df.has(col) {
+                return vec!["unknown".to_string(); df.len()];
+            }
+            df.column_values(col)
                 .iter()
                 .map(|v| {
                     let s = value_to_string(v);
-                    // ion modes come as "positive" and "Positive": one box
-                    let s = if *s_name == "Ion_Mode" { s.to_lowercase() } else { s };
+                    let s = if *col == "Ion_Mode" { s.to_lowercase() } else { s };
                     if v.is_null() || s == "nan" || s.trim().is_empty() { "unknown".to_string() } else { s }
                 })
                 .collect()
         })
-        .collect();
-    let flows = Flows::new(&cols);
-    Some(flows.figure(&["Mass Analyzer", "Ion Mode", "Adduct", "Collision Energy"], |l, i| palette(l, i, Some(0.3))))
+        .collect()
+}
+
+/// The library spectra's boxes in the library Sankey, a column per stage named by
+/// its title: what the diagram's filters name (`Group::filters`).
+pub fn library_labels(df: &Table) -> Table {
+    let boxes = library_boxes(df);
+    Table {
+        columns: LIBRARY_STAGES.iter().map(|(_, title)| title.to_string()).collect(),
+        rows: (0..df.len()).map(|r| boxes.iter().map(|b| json!(b[r])).collect()).collect(),
+    }
+}
+
+/// Sankey of the available library spectra: analyzer → ion mode → adduct → collision energy.
+/// Returns None when one of the required columns is missing (as the Streamlit page did).
+pub fn library_sankey(df: &Table) -> Option<Value> {
+    if LIBRARY_STAGES.iter().any(|(col, _)| !df.has(col)) {
+        return None;
+    }
+    let titles: Vec<&str> = LIBRARY_STAGES.iter().map(|(_, title)| *title).collect();
+    Some(Flows::new(&library_boxes(df)).figure(&titles, |l, i| palette(l, i, Some(0.3))))
 }
 
 /// Port of `raw_data_sankey(df, col1, col2, col3, col4)`: each column's top 10

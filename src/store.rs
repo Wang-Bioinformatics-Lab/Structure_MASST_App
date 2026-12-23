@@ -62,6 +62,15 @@ pub fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 
+/// Remove what write_json (or an older plain write) left at `path`.
+pub fn remove_json(path: &Path) {
+    for p in [zst_path(path), path.to_path_buf()] {
+        if p.exists() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 /// A small plain JSON file (written whole, then renamed).
 pub fn write_plain<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
     let mut tmp = path.as_os_str().to_owned();

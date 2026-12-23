@@ -261,10 +261,17 @@ pub struct Params {
     pub analog: bool,
     pub precursor_mz_tol: f64,
     pub fragment_mz_tol: f64,
+    /// The precursor tolerance in ppm of each query's precursor m/z, in place of
+    /// `precursor_mz_tol` (FASST2 takes Da: each query gets its own).
+    pub precursor_ppm: Option<f64>,
     /// the minimum of the chosen score
     pub min_score: f64,
     pub matching_peaks: i64,
     pub modimass: Option<f64>,
+    /// The largest mass shift (Da) a modification search keeps, either way: FASST
+    /// is asked for shifts this large (`delta_window`), and the hits are held to
+    /// it as far as their reported Delta Mass shows it.
+    pub max_delta: f64,
     pub elimination: bool,
     pub addition: bool,
     pub modification_condition: Option<String>,
@@ -276,11 +283,41 @@ pub struct Params {
     pub output_folder: Option<PathBuf>,
 }
 
+impl Params {
+    /// The precursor m/z tolerance (Da) a query is searched with: the tolerance in
+    /// ppm of the query's precursor m/z (`mz`), or, without one, the search's in
+    /// Da. FASST2 centres the window on its own reading of the query's precursor
+    /// m/z: `mz` only sets the width. An error with a tolerance in ppm but no `mz`.
+    pub fn precursor_window(&self, mz: Option<f64>) -> Result<f64, &'static str> {
+        match (self.precursor_ppm, mz.filter(|m| m.is_finite() && *m > 0.0)) {
+            (None, _) => Ok(self.precursor_mz_tol),
+            (Some(ppm), Some(mz)) => Ok(mz * ppm * 1e-6),
+            (Some(_), None) => Err("its precursor m/z, which the tolerance in ppm is measured from, is not known"),
+        }
+    }
+
+    /// The mass-shift window FASST is asked for below and above a query's
+    /// precursor m/z, in whole daltons (FASST2 truncates): wide enough for every
+    /// shift `filter_hits` keeps in this precursor window (`tol`), a reported
+    /// Delta Mass being up to 0.005 Da off the shift FASST compares.
+    pub fn delta_window(&self, tol: f64) -> i64 {
+        (self.max_delta + tol + 2.0 * DELTA_MASS_ROUNDING).ceil() as i64
+    }
+}
+
 /// What FASST searches for: a USI it resolves itself, or peaks.
 #[derive(Clone, Debug)]
 pub enum Query {
     Usi(String),
     Spectrum { precursor_mz: Value, peaks: Value },
+}
+
+/// One FASST search: the query's id, what FASST searches for, and the precursor
+/// m/z tolerance (Da) it is searched with (`Params::precursor_window`).
+struct Search {
+    id: String,
+    query: Query,
+    pm_tol: f64,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -419,7 +456,7 @@ impl Fasst {
 
     // ---- the compatible API (cosine) ----------------------------------------
 
-    async fn compat_submit(&self, query: &Query, p: &Params, lower_upper_delta: i64) -> Result<String> {
+    async fn compat_submit(&self, query: &Query, p: &Params, pm_tol: f64, lower_upper_delta: i64) -> Result<String> {
         let mut body = Map::new();
         body.insert("library".into(), json!(p.database));
         match query {
@@ -436,7 +473,7 @@ impl Fasst {
         body.insert("cache".into(), json!("No"));
         body.insert("lower_delta".into(), json!(lower_upper_delta));
         body.insert("upper_delta".into(), json!(lower_upper_delta));
-        body.insert("pm_tolerance".into(), json!(p.precursor_mz_tol));
+        body.insert("pm_tolerance".into(), json!(pm_tol));
         body.insert("fragment_tolerance".into(), json!(p.fragment_mz_tol));
         body.insert("cosine_threshold".into(), json!(p.min_score));
         let r = self.http.post(format!("{}/search", self.host)).json(&Value::Object(body)).timeout(Duration::from_secs(5)).send().await?;
@@ -498,7 +535,7 @@ impl Fasst {
         }
     }
 
-    async fn compat_search(&self, queries: &[(String, Query)], p: &Params, failures: &mut Vec<Failure>) -> Vec<(String, Vec<Value>)> {
+    async fn compat_search(&self, queries: &[Search], p: &Params, failures: &mut Vec<Failure>) -> Vec<(String, Vec<Value>)> {
         let mut out = Vec::new();
         let mut to_request: VecDeque<usize> = (0..queries.len()).collect();
         let mut done: HashSet<usize> = HashSet::new();
@@ -520,24 +557,24 @@ impl Fasst {
                     }
                 };
                 to_request.pop_front();
-                let (qid, query) = &queries[i];
-                match self.submit(|| self.compat_submit(query, p, 170)).await {
+                let s = &queries[i];
+                match self.submit(|| self.compat_submit(&s.query, p, s.pm_tol, p.delta_window(s.pm_tol))).await {
                     Ok(token) => in_flight.push((i, token, Instant::now(), permit)),
                     Err(e) => {
-                        failures.push(Failure { spectrum: qid.clone(), error: format!("{e:#}") });
+                        failures.push(Failure { spectrum: s.id.clone(), error: format!("{e:#}") });
                         done.insert(i);
                     }
                 }
             }
             for (i, token, at, _permit) in in_flight {
-                let qid = &queries[i].0;
+                let qid = &queries[i].id;
                 if at.elapsed() >= COMPAT_TTL {
                     to_request.push_front(i); // its token went stale before its turn
                     continue;
                 }
                 match self.compat_collect(&token, qid, p.output_folder.as_deref()).await {
                     Ok(rows) => {
-                        let hits = filter_hits(rows, qid, p);
+                        let hits = filter_hits(rows, qid, p, queries[i].pm_tol);
                         tracing::info!("FASST: {} hits for {qid}", hits.len());
                         if !hits.is_empty() {
                             out.push((qid.clone(), hits));
@@ -659,12 +696,11 @@ impl Fasst {
         Ok(rows)
     }
 
-    async fn v2_search(&self, queries: &[(String, Query)], p: &Params, failures: &mut Vec<Failure>) -> Result<Vec<(String, Vec<Value>)>> {
+    async fn v2_search(&self, queries: &[Search], p: &Params, failures: &mut Vec<Failure>) -> Result<Vec<(String, Vec<Value>)>> {
         let mut body = json!({
             "library": p.database, "analog": p.analog, "score": p.score,
             "pm_tolerance": p.precursor_mz_tol, "fragment_tolerance": p.fragment_mz_tol,
-            "cosine_threshold": p.min_score, "min_matched_peaks": p.matching_peaks,
-            "lower_delta": 170, "upper_delta": 170, "async": true,
+            "cosine_threshold": p.min_score, "min_matched_peaks": p.matching_peaks, "async": true,
         });
         if p.score == "reverse_cosine" {
             body["reverse"] = json!(p.reverse);
@@ -682,8 +718,8 @@ impl Fasst {
         let mut downloads: HashMap<usize, u32> = HashMap::new();
         let mut out = Vec::new();
         let fail = |failures: &mut Vec<Failure>, i: usize, msg: String| {
-            tracing::info!("FASST v2: {}: {msg}", queries[i].0);
-            failures.push(Failure { spectrum: queries[i].0.clone(), error: msg });
+            tracing::info!("FASST v2: {}: {msg}", queries[i].id);
+            failures.push(Failure { spectrum: queries[i].id.clone(), error: msg });
         };
         while !waiting.is_empty() || !running.is_empty() {
             while let Some(&i) = waiting.front() {
@@ -697,7 +733,11 @@ impl Fasst {
                 };
                 waiting.pop_front();
                 let mut b = body.clone();
-                match &queries[i].1 {
+                b["pm_tolerance"] = json!(queries[i].pm_tol);
+                let window = p.delta_window(queries[i].pm_tol);
+                b["lower_delta"] = json!(window);
+                b["upper_delta"] = json!(window);
+                match &queries[i].query {
                     Query::Usi(u) => b["usi"] = json!(u),
                     Query::Spectrum { precursor_mz, peaks } => b["spectrum"] = json!({"precursor_mz": precursor_mz, "peaks": peaks}),
                 }
@@ -719,10 +759,11 @@ impl Fasst {
                     };
                     match rows {
                         Ok(rows) => {
-                            let hits = filter_hits(rows, &queries[run.i].0, p);
-                            tracing::info!("FASST v2: {} hits for {}", hits.len(), queries[run.i].0);
+                            let q = &queries[run.i];
+                            let hits = filter_hits(rows, &q.id, p, q.pm_tol);
+                            tracing::info!("FASST v2: {} hits for {}", hits.len(), q.id);
                             if !hits.is_empty() {
-                                out.push((queries[run.i].0.clone(), hits));
+                                out.push((q.id.clone(), hits));
                             }
                             continue;
                         }
@@ -768,7 +809,7 @@ impl Fasst {
 
     /// FASST's hit rows per query, filtered as StructureMASST keeps them, plus the
     /// queries FASST could not search.
-    async fn search_all(&self, queries: &[(String, Query)], p: &Params) -> Result<(Vec<(String, Vec<Value>)>, Vec<Failure>)> {
+    async fn search_all(&self, queries: &[Search], p: &Params) -> Result<(Vec<(String, Vec<Value>)>, Vec<Failure>)> {
         let mut failures = Vec::new();
         let hits = if p.score == "cosine" {
             self.compat_search(queries, p, &mut failures).await
@@ -791,9 +832,11 @@ impl Fasst {
             analog: false,
             precursor_mz_tol: 0.05,
             fragment_mz_tol: 0.05,
+            precursor_ppm: None,
             min_score: 0.7,
             matching_peaks: 0,
             modimass: None,
+            max_delta: 100.0,
             elimination: false,
             addition: false,
             modification_condition: None,
@@ -803,7 +846,7 @@ impl Fasst {
         };
         let check = async {
             let q = Query::Usi("mzspec:GNPS:GNPS-LIBRARY:accession:CCMSLIB00005435899".into());
-            let token = self.submit(|| self.compat_submit(&q, &p, 100)).await?;
+            let token = self.submit(|| self.compat_submit(&q, &p, p.precursor_mz_tol, 100)).await?;
             let deadline = Instant::now() + Duration::from_secs(120);
             let mut not_found = 0;
             loop {
@@ -871,6 +914,14 @@ impl Fasst {
     }
 
     /// What FASST is asked for a library spectrum id: MassBank spectra by their peaks, others by USI.
+    /// A USI's precursor m/z, as metabolomics-usi (which FASST2 reads USIs from)
+    /// gives it.
+    async fn usi_precursor(&self, usi: &str) -> Result<f64> {
+        let r = self.http.get("https://metabolomics-usi.gnps2.org/json/").query(&[("usi1", usi)]).timeout(Duration::from_secs(30)).send().await?;
+        let v: Value = r.error_for_status()?.json().await?;
+        value_as_f64(&v["precursor_mz"]).filter(|m| m.is_finite() && *m > 0.0).ok_or_else(|| anyhow!("metabolomics-usi gave no precursor m/z"))
+    }
+
     async fn library_query(&self, id: &str) -> Query {
         if let Some((mz, peaks)) = self.massbank_spectrum(id).await {
             return Query::Spectrum { precursor_mz: json!(mz), peaks: json!(peaks) };
@@ -890,12 +941,39 @@ impl Fasst {
                 ids.push(s);
             }
         }
-        let mut queries = Vec::with_capacity(ids.len());
-        for id in ids {
-            let q = self.library_query(&id).await;
-            queries.push((id, q));
+        // each query's precursor m/z, which a tolerance in ppm is measured from: its
+        // library row's, the MassBank record's, or, for a USI typed in, metabolomics-usi's
+        let mut precursor: HashMap<String, f64> = HashMap::new();
+        for r in 0..library.len() {
+            if let Some(mz) = library.cell(r, "Precursor_MZ").and_then(value_as_f64) {
+                precursor.entry(library.cell(r, "query_spectrum_id").map(value_to_string).unwrap_or_default()).or_insert(mz);
+            }
         }
-        let (hits, failures) = self.search_all(&queries, p).await?;
+        let mut queries = Vec::with_capacity(ids.len());
+        let mut failures = Vec::new();
+        for id in ids {
+            let query = self.library_query(&id).await;
+            let mut mz = match &query {
+                Query::Spectrum { precursor_mz, .. } => value_as_f64(precursor_mz),
+                Query::Usi(_) => precursor.get(&id).copied(),
+            };
+            if let (Some(_), None, Query::Usi(u)) = (p.precursor_ppm, mz.filter(|m| m.is_finite() && *m > 0.0), &query) {
+                match self.usi_precursor(u).await {
+                    Ok(m) => mz = Some(m),
+                    Err(e) => {
+                        let error = format!("its precursor m/z, which the tolerance in ppm is measured from, could not be read: {e:#}");
+                        failures.push(Failure { spectrum: id, error });
+                        continue;
+                    }
+                }
+            }
+            match p.precursor_window(mz) {
+                Ok(pm_tol) => queries.push(Search { id, query, pm_tol }),
+                Err(e) => failures.push(Failure { spectrum: id, error: e.into() }),
+            }
+        }
+        let (hits, more) = self.search_all(&queries, p).await?;
+        failures.extend(more);
         if hits.is_empty() {
             return Ok((Table::default(), failures));
         }
@@ -911,11 +989,16 @@ impl Fasst {
 
     /// FASST matches of uploaded spectra, searched by their peaks (retrieve_raw_data_matches_from_peaks).
     pub async fn peak_matches(&self, redu: &Redu, spectra: &[(String, Value, Value)], p: &Params) -> Result<(Table, Vec<Failure>)> {
-        let queries: Vec<(String, Query)> = spectra
-            .iter()
-            .map(|(id, mz, peaks)| (id.clone(), Query::Spectrum { precursor_mz: mz.clone(), peaks: peaks.clone() }))
-            .collect();
-        let (hits, failures) = self.search_all(&queries, p).await?;
+        let mut queries = Vec::with_capacity(spectra.len());
+        let mut failures = Vec::new();
+        for (id, mz, peaks) in spectra {
+            match p.precursor_window(value_as_f64(mz)) {
+                Ok(pm_tol) => queries.push(Search { id: id.clone(), query: Query::Spectrum { precursor_mz: mz.clone(), peaks: peaks.clone() }, pm_tol }),
+                Err(e) => failures.push(Failure { spectrum: id.clone(), error: e.into() }),
+            }
+        }
+        let (hits, more) = self.search_all(&queries, p).await?;
+        failures.extend(more);
         if hits.is_empty() {
             return Ok((Table::default(), failures));
         }
@@ -1642,10 +1725,21 @@ fn num(v: Option<&Value>) -> Option<f64> {
     v.and_then(value_as_f64).filter(|f| !f.is_nan())
 }
 
+/// FASST2 reports a hit's Delta Mass rounded to 0.01 Da (both APIs). It holds an
+/// exact search's hits to the window itself (by the unrounded precursor m/z, and
+/// again by the rounded Delta Mass), but not a modification search's. A hit is
+/// held to its window widened by the 0.005 Da the rounding can hide: narrower, an
+/// unmodified hit or a mass shift within the window could be dropped (an
+/// unmodified hit 0.006 Da off, reported as 0.01, in a 0.009 Da window).
+const DELTA_MASS_ROUNDING: f64 = 0.005 + 1e-9;
+
 /// The hits of one FASST search StructureMASST keeps (filter_hits), labelled
-/// with the query (`query_spectrum_id`). Rows stay JSON objects in FASST's
-/// column order; the columns added here go to the end.
-pub fn filter_hits(rows: Vec<Value>, qid: &str, p: &Params) -> Vec<Value> {
+/// with the query (`query_spectrum_id`); `tol`: the precursor m/z tolerance the
+/// query was searched with (`Params::precursor_window`), held to as far as the
+/// reported Delta Mass shows it (`DELTA_MASS_ROUNDING`). Rows stay JSON objects
+/// in FASST's column order; the columns added here go to the end.
+pub fn filter_hits(rows: Vec<Value>, qid: &str, p: &Params, tol: f64) -> Vec<Value> {
+    let tol = tol + DELTA_MASS_ROUNDING;
     let mut rows: Vec<Map<String, Value>> = rows.into_iter().filter_map(|r| match r {
         Value::Object(o) => Some(o),
         _ => None,
@@ -1653,7 +1747,6 @@ pub fn filter_hits(rows: Vec<Value>, qid: &str, p: &Params) -> Vec<Value> {
     if rows.is_empty() {
         return Vec::new();
     }
-    let tol = p.precursor_mz_tol;
     if rows.iter().any(|r| r.contains_key("Charge")) {
         for r in rows.iter_mut() {
             let c = num(r.get("Charge")).map(|f| f.trunc() as i64).unwrap_or(0);
@@ -1680,9 +1773,13 @@ pub fn filter_hits(rows: Vec<Value>, qid: &str, p: &Params) -> Vec<Value> {
             if !(d.abs() >= 0.5 || d.abs() <= tol) {
                 continue;
             }
+            // beyond the largest shift asked for (FASST searched up to the next whole Da)
+            if d.abs() > p.max_delta + tol {
+                continue;
+            }
             let modified = if d.abs() <= tol {
                 "no"
-            } else if d > tol {
+            } else if d > 0.0 {
                 "addition"
             } else {
                 "elimination"
@@ -2089,9 +2186,11 @@ mod tests {
             analog,
             precursor_mz_tol: 0.05,
             fragment_mz_tol: 0.05,
+            precursor_ppm: None,
             min_score: 0.7,
             matching_peaks: 5,
             modimass: None,
+            max_delta: 100.0,
             elimination: false,
             addition: false,
             modification_condition: None,
@@ -2113,11 +2212,42 @@ mod tests {
             hit("mzspec:MSV1:a.mzML:scan:3", 0.0, 0.9, 4, 1),   // too few peaks
             hit("mzspec:MSV1:a.mzML:scan:4", 0.0, 0.9, 6, 2),   // charge 2
         ];
-        let kept = filter_hits(rows, "CCMSLIB1", &params(false));
+        let kept = filter_hits(rows, "CCMSLIB1", &params(false), 0.05);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0]["query_spectrum_id"], "CCMSLIB1");
         let keys: Vec<&String> = kept[0].as_object().unwrap().keys().collect();
         assert_eq!(keys.last().unwrap().as_str(), "query_spectrum_id");
+    }
+
+    #[test]
+    fn a_tolerance_in_ppm_sets_each_query_s_window() {
+        let mut p = params(false);
+        assert_eq!(p.precursor_window(None), Ok(0.05), "no ppm: the search's tolerance in Da");
+        p.precursor_ppm = Some(5.0);
+        let w = p.precursor_window(Some(181.0495)).unwrap();
+        assert!((w - 0.000905).abs() < 1e-6, "5 ppm of aspirin's [M+H]+: {w}");
+        let wide = p.precursor_window(Some(20000.0)).unwrap();
+        assert!((wide - 0.1).abs() < 1e-9, "in place of the 0.05 Da, also where wider: {wide}");
+        assert!(p.precursor_window(None).is_err() && p.precursor_window(Some(f64::NAN)).is_err());
+        // the hits are held to the query's window as far as FASST2's Delta Mass,
+        // rounded to 0.01 Da, shows it: in a 0.0009 Da window 0.01 is out...
+        let usi = |n: u32| format!("mzspec:MSV1:a.mzML:scan:{n}");
+        let kept = filter_hits(vec![hit(&usi(1), 0.0, 0.9, 6, 1), hit(&usi(2), -0.01, 0.9, 6, 1)], "q", &p, w);
+        assert_eq!(kept.iter().map(|r| r["USI"].as_str().unwrap()).collect::<Vec<_>>(), [usi(1)]);
+        // ...while in a 0.009 Da window (30 ppm at m/z 300) it is a hit FASST2
+        // found 0.005 to 0.009 Da off, and stays; 0.02 is out
+        p.precursor_ppm = Some(30.0);
+        let w300 = p.precursor_window(Some(300.0)).unwrap();
+        let kept = filter_hits(vec![hit(&usi(1), 0.01, 0.9, 6, 1), hit(&usi(2), -0.02, 0.9, 6, 1)], "q", &p, w300);
+        assert_eq!(kept.iter().map(|r| r["USI"].as_str().unwrap()).collect::<Vec<_>>(), [usi(1)]);
+        // an analogue's shift too: 16.00 and 15.99 can be within 0.0009 Da of
+        // 15.9949, 16.01 cannot; 0.01 is neither unmodified nor a modification
+        let mut m = params(true);
+        m.modimass = Some(15.9949);
+        let rows = [(3, -16.0), (4, -15.99), (5, -16.01), (6, 0.0), (7, 0.01)].map(|(n, d)| hit(&usi(n), d, 0.9, 6, 1)).to_vec();
+        let kept = filter_hits(rows, "q", &m, w);
+        let got: Vec<(&str, &str)> = kept.iter().map(|r| (r["USI"].as_str().unwrap(), r["Modified"].as_str().unwrap())).collect();
+        assert_eq!(got, [(usi(3).as_str(), "addition"), (usi(4).as_str(), "addition"), (usi(6).as_str(), "no")]);
     }
 
     #[test]
@@ -2128,15 +2258,33 @@ mod tests {
             hit("mzspec:MSV1:a.mzML:scan:3", 0.01, 0.9, 6, 1),
             hit("mzspec:MSV1:a.mzML:scan:4", 2.5, 0.9, 6, 1),     // -2.5: rounds half to even
         ];
-        let kept = filter_hits(rows, "q", &params(true));
+        let kept = filter_hits(rows, "q", &params(true), 0.05);
         assert_eq!(kept.len(), 3);
         assert_eq!((kept[0]["Delta Mass"].as_f64(), kept[0]["Unit Delta Mass"].as_i64(), kept[0]["Modified"].as_str()), (Some(18.0106), Some(18), Some("addition")));
         assert_eq!((kept[1]["Delta Mass"].as_f64(), kept[1]["Modified"].as_str()), (Some(0.0), Some("no")));
         assert_eq!((kept[2]["Unit Delta Mass"].as_i64(), kept[2]["Modified"].as_str()), (Some(-2), Some("elimination")));
         let mut only_additions = params(true);
         only_additions.addition = true;
-        let kept = filter_hits(vec![hit("mzspec:MSV1:a.mzML:scan:4", 2.5, 0.9, 6, 1)], "q", &only_additions);
+        let kept = filter_hits(vec![hit("mzspec:MSV1:a.mzML:scan:4", 2.5, 0.9, 6, 1)], "q", &only_additions, 0.05);
         assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn a_modification_search_keeps_shifts_up_to_its_maximum() {
+        let usi = |n: u32| format!("mzspec:MSV1:a.mzML:scan:{n}");
+        let p = params(true); // at most 100 Da
+        // FASST's sign: -100.0 is an addition of 100 Da; 100.06 is past 100 Da and
+        // the 0.055 the 0.05 Da window and the rounding allow
+        let rows = [(1, -100.0), (2, 100.04), (3, -100.06), (4, 150.0), (5, 0.0)].map(|(n, d)| hit(&usi(n), d, 0.9, 6, 1)).to_vec();
+        let kept = filter_hits(rows, "q", &p, 0.05);
+        let got: Vec<(&str, f64)> = kept.iter().map(|r| (r["USI"].as_str().unwrap(), r["Delta Mass"].as_f64().unwrap())).collect();
+        assert_eq!(got, [(usi(1).as_str(), 100.0), (usi(2).as_str(), -100.04), (usi(5).as_str(), 0.0)]);
+        // FASST is asked for the whole daltons above all of them
+        assert_eq!(p.delta_window(0.05), 101);
+        assert_eq!(p.delta_window(0.0), 101, "a shift reported as 100.00 can be 100.005 Da");
+        let mut q = p.clone();
+        q.max_delta = 42.5;
+        assert_eq!(q.delta_window(0.0009), 43);
     }
 
     #[test]

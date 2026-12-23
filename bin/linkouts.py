@@ -67,12 +67,12 @@ def build_dashboard_eic_url(usi: str, xic_mz, xic_tolerance, xic_rt_window=None)
         "plot_theme": "plotly_white",
     }
 
-    # Only set m/z zoom if xic_mz is numeric
+    # Only set m/z zoom if xic_mz is numeric. The retention time is left whole: the
+    # dashboard shows the heatmap and the XIC over the range the zoom gives, and
+    # marks the scan's MS/MS on them.
     if xmz is not None:
         y_min, y_max = xmz - 3.0, xmz + 3.0
         map_zoom = {
-            "xaxis.range[0]": 0,
-            "xaxis.range[1]": 1,
             "yaxis.range[0]": y_min,
             "yaxis.range[1]": y_max,
         }

@@ -97,7 +97,9 @@ the page gets whole; see "Big tables" below),
 `WORLDCOVER_CACHE_MB` (2048, GeoMASST's 10 m land cover images on disk),
 `WIKIDATA_REFRESH_DAYS` (30, see below; 0 keeps the copy as it is),
 `LIFEMASST_PLANT_MAPS` (off; 1 makes LifeMASST's maps of plant distributions
-again), plus `FASSTRECORDS_DB` and `LIFEMASST_SCRATCH` below.
+again), `GNPS2_AI_BASE` (`https://ai.gnps2.org`, the AI service of the pages' AI
+box; `off` turns the box off, see "The AI box" below), plus `FASSTRECORDS_DB` and
+`LIFEMASST_SCRATCH` below.
 
 The server keeps copies of the compact ReDU table and of the library index in
 `STRUCTUREMASST_CACHE_DIR`: the first start after the database file changes
@@ -208,10 +210,6 @@ python bin/dependency_prep.py lifemasst
 python bin/dependency_prep.py geomasst
 ```
 
-The LifeMASST page also has a "reference data" panel below its results, showing
-the same thing, with a button to build it without starting a search. GeoMASST,
-which downloads nothing, has no such panel.
-
 Two environment variables matter for a local (non-docker) checkout:
 
 | variable | what for |
@@ -249,11 +247,30 @@ long as the tables keep these columns:
 |---|---|
 | `library_table` | `spectrum_id`, `spectrum_id_int`, `representative_spectrum_int` (one spectrum per cluster is searched), `InChIKey_smiles_firstBlock` (exact search), `classyfire_superclass/_class/_subclass/_direct_parent` (class search and list), `Smiles`, `Compound_Name`, `Adduct`, `Precursor_MZ`, `ExactMass`, `ppmBetweenExpAndThMass` (signed: 20 ppm either way is kept), `msMassAnalyzer`, `Ion_Mode`, `collision_energy`, `GNPS_library_membership`; `fp_pattern`, `fp_morgan`, `fp_morgan_popcnt` (RDKit fingerprints, substructure and similarity search); `representative_searched` where the release has it (whether FASSTrecords searched the cluster's representative). Its other columns are shown as they are, except `cluster_medoid` (the build's). |
 | `hits_by_spectrum` | `spectrum_id_int`, `mri_id_int`, `scan_id`, `cosine_pct` (the cosine in whole percents), `matching_peaks`, `annotation_rank`; ordered by spectrum |
+| `scan_table` | `mri_id_int`, `scan_id`, `precursor_mz`, only for a precursor tolerance in ppm; ordered by file |
 | `mri_table` | `mri_id_int`, `mri` (the path FASST indexed a file under: the scan links point there) |
 | `redu_table` | `USI`, `mri_id_int`, the ReDU columns: a row per indexed file (copies of one acquisition share ReDU's `USI`) |
 | `redu_unlinked` | `USI`, the ReDU columns: ReDU's files FASSTrecords has not indexed |
 | `fasst_search_log` | `spectrum_id_int`, `retrieve_error`: the representatives FASSTrecords searched (a row without `retrieve_error`), for releases without `representative_searched` |
 | `version_table` | `type`, `value`: `version`, `date`, `redu_last_modified` |
+
+FASST searched each representative with a precursor tolerance of 0.02 Da. A
+FASSTrecords search with a precursor tolerance in ppm keeps the matches whose raw
+data scan has a precursor m/z within that many ppm of the `Precursor_MZ` of the
+library spectrum in the result row: the one that stands for the cluster, which is
+also the one FASST mode searches. The pages search with 30 ppm (**Precursor m/z
+Tolerance (ppm)**, as in FASST mode) unless another tolerance is entered: 0.0054 Da
+at m/z 181 and 0.03 Da at m/z 1,000. A cluster's representative can be another
+compound's spectrum, and a suspect spectrum's precursor m/z has only three
+decimals, so it would be a poorer reference. Where the row is the representative
+(for most clusters), a tolerance wider than 0.02 Da keeps every match: 0.02 Da is
+110 ppm at m/z 181 and 20 ppm at m/z 1,000. The scans' precursor m/z come from
+`scan_table`, read for the files the matches are in (about 0.3 s more for aspirin's
+18,000 matches in 3,476 files, 1.5 s for caffeine's 210,000 in 26,550) or, past
+50,000 files, for the scans near the library spectra's precursor m/z (5 s more for
+phenylalanine's 1.4 million matches in 274,000 files). A search without a tolerance
+in ppm (an API client's that sends no `prec_ppm`) keeps every match within the 0.02
+Da and does not read the table.
 
 A library spectrum has FASSTrecords matches only through its cluster's
 representative, and not every representative has been searched (release 1.1
@@ -292,14 +309,46 @@ https://<host>/?session=<id>&smiles=CN1C%3DNC2C1C(%3DO)N(C(%3DO)N2C)C&searchtype
 - Search settings: `name`, `smiles`, `class`, `usi`, `spectrum` and `pmz` (a
   pasted spectrum of up to 8,000 characters and its precursor m/z), `massql`
   (what to search for); `searchtype`, `tanimoto`, `formula`, `elements` (library search),
-  `synthesis=include` (library search on the LifeMASST and GeoMASST pages); `mode`,
-  `score`, `reverse`, `cosine` (the minimum score), `peaks`, `rank`, `prectol`,
-  `fragtol`, `modsearch`, `elimination`, `addition`, `analogues`, `modformula`,
-  `modmass`, `modcondition` (raw data search); `source=search` (GeoMASST). A link
-  fills the form in; it never starts a search by itself.
+  `synthesis=include` (library search on the DomainMASST, LifeMASST and GeoMASST
+  pages); `mode`,
+  `score`, `reverse`, `cosine` (the minimum score), `peaks`, `rank`, `ppm` (the
+  precursor m/z tolerance in ppm: FASSTrecords narrows its 0.02 Da with it, FASST
+  searches with it, 30 by default), `fragtol`, `modsearch`, `elimination`,
+  `addition`, `modformula`, `modmass`, `maxmod` (the maximum modification mass),
+  `modcondition` (raw data search; `analogues=1`, only analogues found in a
+  dataset with the unmodified compound, is read as
+  `modcondition=ATTRIBUTE_DatasetAccession`); `findanalogues` and `source=search`
+  (GeoMASST). A link fills the form in; it never starts a search by itself.
 - Whoever has a link with a session in it can see and change that session.
 - **↺ New session** in the menu starts an empty session (results and form); the
   previous session stays available under its address, which the new page links to.
+
+### Usage counts
+
+Every page loads GNPS2's Umami trackers (`static/*.html`): GNPS2's global one, the
+one of its Streamlit apps and StructureMASST's own. They count page views, one per
+page load. The address the pages keep up to date (`syncUrl` in `static/common.js`)
+is written with the browser's own `History.prototype.replaceState`: the trackers
+wrap `history.replaceState` and would count each change of a setting as a visit.
+
+The run buttons are counted by the server, one event per press, when the request
+the button sends arrives (`external::track_event`), on StructureMASST's Umami
+website:
+
+| event | button | request |
+|---|---|---|
+| Get Available Spectra Clicked | 🔍 Get Available Spectra (StructureMASST page) | `POST /api/search/library` |
+| Do Search Button Clicked | 🔍 Search Raw Data (StructureMASST page) | `POST /api/search/raw` |
+| DomainMASST Button Clicked | Run DomainMASST | `POST /api/domainmasst`, `POST /api/domainmasst/run` |
+| LifeMASST Button Clicked | Run LifeMASST | `POST /api/lifemasst/run` |
+| GeoMASST Button Clicked | Run GeoMASST | `POST /api/geomasst` |
+
+A search started on the DomainMASST, LifeMASST or GeoMASST page counts as that
+page's event alone. Events go out with a browser's User-Agent, as the Python
+`umami` package sends them. Umami's bot check (the isbot list) takes an agent that
+names a program - "server", "bot", "http" and the like - for a bot's, answers its
+events with a 200 and counts none of them; the server logs a warning when Umami
+answers so.
 
 ### Downloading a session's results
 
@@ -312,7 +361,9 @@ to show as one ZIP file (`GET /api/session/archive`, built in memory by
   `raw_data_matches/` (with the samples' ReDU information), as CSV with every column
   of the stored tables.
 - `domainmasst/`: the trees as pages (`.html`) and as data (`.json`), and their
-  tables (`.tsv`), `topic_masst_` taken off their names.
+  tables (`.tsv`), `topic_masst_` taken off their names; those of molecules
+  searched on the DomainMASST page in `domainmasst/searched_here/`, with their
+  `library_molecules/` and `library_spectra/`.
 - `lifemasst/`: the tree viewer, plant maps if made, `merged_metadata.tsv`,
   `wikidata_matches.tsv`, `wikidata_summary.tsv`, `lifemasst_input_summary.tsv`.
 - `geomasst/geomasst_map.html`: the last map, with GeoMASST's base map
@@ -321,7 +372,8 @@ to show as one ZIP file (`GET /api/session/archive`, built in memory by
   (ocean depth, ice, reefs, state borders, place names, 10 m land cover) are missing
   there.
 - `lifemasst/searched_here/`, `geomasst/searched_here/`: molecules searched on those
-  pages, `queries.csv` and `raw_data_matches/`. Molecules taken from the
+  pages, `queries.csv`, `library_molecules/`, `library_spectra/` and
+  `raw_data_matches/`. Molecules taken from the
   StructureMASST results are not repeated (nor, in sessions from before origins were
   stored, matches equal to the session's own result of the same name).
 - `README.txt` says what is where, with the session, the date and the ReDU date.
@@ -351,8 +403,8 @@ too; `csv_query_table`). Optional columns:
 In an MGF file, a spectrum's NAME names its molecule (spectra with the same NAME
 are one molecule), PEPMASS is its precursor m/z and SCANS its number
 (`parse_mgf`). Only FASST can search USIs, MGF spectra and MassQL queries: the
-StructureMASST page switches to it for them, and on the LifeMASST and GeoMASST
-pages it is chosen under "Advanced search options".
+StructureMASST page switches to it for them, and on the DomainMASST, LifeMASST
+and GeoMASST pages it is chosen under "Advanced search options".
 
 The popover offers an example of each (`static/examples/`, what each holds on
 hover). The times are this server's, with the database's blocks in memory:
@@ -402,13 +454,34 @@ the set-aside spectra as they are; "Keep only selected spectra" keeps only the
 ones selected, so none stay aside. Removing or splitting molecules takes their
 set-aside spectra along.
 
-On the LifeMASST and GeoMASST pages, whose searches go on to the raw data at once,
-the box is a search option under "Advanced search options", ticked; unticked, a
-link says so with `synthesis=include`. A query whose spectra are all in synthesis
-libraries is named in a note and not searched. Neither page shows the box for a
-USI, a pasted spectrum or a MassQL query, which have no library spectra. The server sets synthesis
-spectra aside only when the search asks for it (`exclude_synthesis`), as the
-pages do.
+The diagram of a query's library spectra (mass analyzer → ion mode → adduct →
+collision energy) chooses the spectra the raw data search takes: a bar clicked
+keeps only its spectra, double-clicked leaves them out, each a chip above the
+diagram whose × lets them back in. The server keeps the filters with the query
+(`Group::filters`; `/api/library/filters`, `workflows::library_filters`) and sets
+the spectra they leave out aside, per molecule and where they were
+(`Group::filtered`), where they are neither listed nor searched. The diagram shows
+the spectra kept, with a note under it ("Filtered to 140 of 392 spectra: Ion Mode =
+positive"), and the query's heading says how many are left out ("…, leaving out 252
+by the filters of the diagram below."). The filters name the diagram's boxes, in
+which ion modes are in lower case and a missing value is "unknown"
+(`plots::library_labels`). Spectra a later search adds for the query, and synthesis
+spectra put back, are sorted by them as they come; "Keep only selected spectra"
+keeps none aside; removing or splitting molecules takes their set-aside spectra
+along, and the queries split off keep the filters.
+
+On the DomainMASST, LifeMASST and GeoMASST pages, whose searches go on to the raw
+data at once, the box is a search option, ticked, under "Advanced search options";
+unticked, a link says so with `synthesis=include`. A query whose spectra are all in
+synthesis libraries is not searched: the raw data search names it in a note, or
+counts them when there are several (a split search can skip hundreds), that says
+where to untick "Exclude synthesis libraries" to search them: under "Advanced
+search options" on these pages, under a molecule's spectra on the StructureMASST
+page (`nothing_to_search_notes`; queries left without spectra for another reason
+get a note of their own). None of these pages
+shows the box for a USI, a pasted spectrum or a MassQL query, which have no library
+spectra. The server sets synthesis spectra aside only when the search asks for it
+(`exclude_synthesis`), as the pages do.
 
 ### The raw data results
 
@@ -419,6 +492,19 @@ which some row has a value, none where every row says "missing value"
 (`emptyColumns` in `static/common.js`, the rule by which the table hides such
 columns: see Big tables). Where a choice kept from before names a column without
 values, the first column offered and not chosen yet takes its place.
+
+A bar of a results diagram clicked shows only its rows, in the diagram and in the
+table under it, and double-clicked all rows but its (the "others" bar: the rows of
+none of the bars beside it). Each filter is a chip above the diagram, removed with
+its ×, and several narrow the rows down together. They stay when the diagram's
+columns change and while the browser tab stays in the session, until the next raw
+data search (`sankeyViews` in `static/app.js`; the server draws and counts the rows
+they keep: `paging::RowFilter`, `/api/results/sankey`, `/api/table/match`). They
+are a view: the table's CSV has the rows shown, while the DomainMASST, LifeMASST and
+GeoMASST pages take all of the molecule's rows. Rows are removed or kept for good ("Remove
+selected rows", "Keep only selected rows": the rows chosen in the table, or those
+with a column's values, for one molecule or for all of them) when several molecules
+were searched; with one, the results have no row actions.
 
 When a raw data search ends, the page shows the Sankey diagram of the tab open,
 with its column choices at the top of the window (`showRawSankey` in
@@ -517,6 +603,44 @@ There, clients that are not FASST collaborators may run only a few searches at a
 time (8 exact, 2 modification searches; `GET /api/v2/limits`). StructureMASST stays
 within that, so large entropy or reverse cosine searches take longer unless the
 server's address is registered with the FASST operators as a collaborator.
+
+### Tolerances in FASST mode
+
+FASST2 takes the precursor and fragment tolerances in Da (`pm_tolerance`,
+`fragment_tolerance`), one value per search; only its MassQL queries take ppm
+(`TOLERANCEPPM`). FASST mode takes the precursor tolerance in ppm (**Precursor m/z
+Tolerance (ppm)**, `prec_ppm`, 30 by default) and turns it into Da query by query:
+each query is searched within that many ppm of its precursor m/z
+(`Params::precursor_window` in `src/fasst.rs`; 30 ppm is 0.0054 Da at m/z 181 and
+0.03 Da at m/z 1,000). FASST2 applies an exact search's `pm_tolerance` twice: to
+the hits' unrounded precursor m/z, and again to the Delta Mass it reports, which it
+rounds to 0.01 Da (both APIs). Where the two disagree the window narrows: a width
+between 0.005 and 0.01 Da keeps the hits within 0.005 Da, one between 0.015 and
+0.02 Da those within 0.015 Da, and so on (measured with an aspirin spectrum against
+the hits' precursor m/z in FASSTrecords' `scan_table`). At 30 ppm that narrows the
+window for precursors at m/z 167–333 (to 0.005 Da, 15–30 ppm), 500–667 and
+833–1,000. FASST2 does not hold a modification search's hits to `pm_tolerance`: the
+app holds them, and their mass shifts, to the window plus the 0.005 Da the rounding
+can hide (`DELTA_MASS_ROUNDING`), so a shift is matched no more finely than that.
+FASST2 centres the window on its own reading of the query's precursor m/z; the app
+sets only its width, from the library row's `Precursor_MZ`, the MassBank record's,
+the uploaded or pasted spectrum's, or, for a USI typed in, what metabolomics-usi
+gives. A search without `prec_ppm` (an API client's) uses `prec_tol`, in Da (0.02
+when not given). The fragment tolerance stays in Da: in ppm it would differ from
+fragment to fragment, which FASST2's single Da value per search cannot express.
+
+A modification search looks for mass shifts up to **Maximum modification mass
+(Da)** either way (`max_modification_mass`, 100 by default, also for an API
+client that gives none). FASST2 takes that window in whole daltons below and above
+the query's precursor m/z (`lower_delta`, `upper_delta`, truncated): the app asks
+for the next whole dalton above the maximum, the query's precursor window and the
+rounding together (`Params::delta_window` in `src/fasst.rs`), and holds the hits to
+the maximum plus the window (`filter_hits`). Modification formula, modification
+mass and maximum modification mass are alternatives, side by side with an "or"
+between them: typing in one clears the others, and the maximum shows 100 again
+when the formula and the mass are left empty. With a formula or a mass the window
+is that shift's, whatever its size (`largest_shift` in `src/workflows.rs`), and the
+page sends the maximum only without one.
 
 ### MassQL queries
 
@@ -685,20 +809,70 @@ class already laid over the map's land colour), so the map draws borders, reefs
 and the circles of latitude over them, and Natural Earth's generalised rivers and
 lakes lie under them.
 
-### Searching from the LifeMASST and GeoMASST pages
+### Searching from the DomainMASST, LifeMASST and GeoMASST pages
 
-Neither page requires a StructureMASST run first: both offer the StructureMASST
-search controls directly — name, SMILES/SMARTS, class label, USI, a pasted
-spectrum or a MassQL query, a batch CSV, and the same advanced options — and run the same search
-behind them. Those controls live in `static/search.js` (keyed by a page prefix)
-and the search behind them in `src/workflows.rs`, so all three pages share one
-implementation instead of each growing its own subset of the options. The
-library search type is offered only where the input leaves a choice: a SMARTS
-pattern is always searched as a substructure, and a class label, a USI, a
-pasted spectrum or a MassQL query has no structure to compare (the class search takes every library
-molecule in the class), so for those the search is stated instead. The fixed
-formula and the allowed element difference show only for substructure searches,
-the one kind that applies them, and only then are they sent.
+Each of these pages starts from this session's StructureMASST results (on the
+GeoMASST and LifeMASST pages all of them or one query, on the DomainMASST page one
+query or the samples all of them matched) or from a search of its own: the results
+page has no buttons for them, a page is opened from the menu and run there. In a
+session without StructureMASST results a page shows its search alone, with no
+choice of source (`sourcePicker` in `static/pages.js`).
+GeoMASST and LifeMASST take the session's results the same way
+(`session_results_for`) and keep them in the session rather than copying them. None
+of the pages requires a StructureMASST run first: each offers the StructureMASST
+search controls directly — name, SMILES/SMARTS, class label, USI, a pasted spectrum
+or a MassQL query, a batch CSV, the library search type and the raw data search
+options — and runs the same search behind them. Those controls live in
+`static/search.js` (keyed by a page prefix) and the search behind them in
+`src/workflows.rs`, so all four pages share one implementation instead of each
+growing its own subset of the options. On every page the library search type sits
+under the input, with the Tanimoto threshold or the substructure filters beside it;
+on these three pages "Advanced search options", collapsed, holds "Exclude synthesis
+libraries" and the raw data search options (`searchControls` in `static/pages.js`).
+On the GeoMASST page "Find chemical analogues" sits beside "Exclude synthesis
+libraries" for an exact structure search. Ticked, it sets FASST, Modification
+search and "Unmodified found in same: Raw file", and keeps them so while it applies
+(`FIND_SETS` in `static/search.js`); unticked, or with another search type, the
+options it replaced come back. A link made while it applies holds what it set, and
+the defaults come back in their place. Its maps give each mass shift a map of its
+own. The LifeMASST and DomainMASST pages do not offer it: their trees count the
+files a molecule was found in, and the analogues it keeps are all in files that
+count already, so neither tree would change.
+The library search type is offered only where the input leaves a choice: a SMARTS
+pattern is always searched as a substructure, and a class label, a USI, a pasted
+spectrum or a MassQL query has no structure to compare (the class search takes
+every library molecule in the class), so for those the search is stated instead.
+The fixed formula and the allowed element difference show only for substructure
+searches, the one kind that applies them, and only then are they sent.
+
+A search from one of these pages runs the library search and the raw data search in
+one go, without stopping at the library entries as the StructureMASST page does.
+The page shows them all the same, under the Run button: "Available Library
+Entries", collapsed, as on the StructureMASST page (one tab per query: its spectra,
+their library Sankey, its molecules, their spectra by InChIKey;
+`SearchUI.libraryTab` in `static/search.js`, which the StructureMASST page uses
+too), but without what changes them there (the Sankey's filters, the Remove, Keep
+and Split buttons, a molecule's synthesis box): the raw data are searched already.
+They are the entries of the molecules searched on the page that it shows, kept with
+its matches (`StoredMatches::library`, beside the matches as
+`matches.library.json`; DomainMASST, whose trees stay for every molecule searched
+there, in `domainmasst/library.json`) and served by `GET /api/<page>/library`. A
+stored search from before searches kept their entries finds them again the first
+time it is reused, without searching raw data again.
+
+The LifeMASST and GeoMASST pages count a query's matches as one molecule: a class,
+substructure or similarity search is one column of the tree and one molecule on the
+map, found wherever any of its molecules was. "Split each molecule into a separate
+search", under the search controls of these two pages (shown for a class, a
+substructure or a similarity search and for a batch file), searches each library
+molecule found on its own instead (`split_queries`, the StructureMASST page's
+"Split each molecule into separate query" before the raw data search), so each is a
+molecule of its own with its own matches: named `<Compound_Name>_<n>`, as that
+button names them, with a further number where a query already has the name. The
+numbers follow the order of the library entries, which is the same each time a
+search runs: substructure and similarity searches, which the library database
+returns in no fixed order, list the molecules with most spectra first
+(`in_stable_order`). A link keeps the split (`split=1`).
 
 The map and the tree carry sliders of their own for the minimum score (Cosine,
 Entropy or Reverse Cosine) and the minimum number of matching peaks, to see how
@@ -736,6 +910,27 @@ the database's blocks in memory both times. A search stored before the page kept
 only these samples is stored again without the others the first time it is
 reused.
 
+The DomainMASST page draws microbe_masst's trees (microbes, microbiomes, tissues,
+foods, plants, personal care products, and all of them combined when two or more
+have matches) of each molecule its search finds, into the session's `domainmasst/`
+folder (`workflows::domainmasst_search`, `POST /api/domainmasst/run`), and those of
+the session's StructureMASST results, of one query or of the samples all of them
+matched (`POST /api/domainmasst`), into the session folder itself, so a name can
+have both. A molecule drawn again gets new trees, the others' stay, and the page
+shows one tree at a time, picked by molecule (a grey "searched here" after one
+searched on the page) and tree; the tree chosen stays for the next molecule and the
+next run.
+
+Under StructureMASST's paper, the menu's "Cite" names the paper of the tree shown
+(`DOMAINS` in `static/pages.js`, `SMA.citeAlso`): microbeMASST (Nature Microbiology
+2024), microbiomeMASST (bioRxiv 2026), tissueMASST (bioRxiv 2025), foodMASST (npj
+Science of Food 2022) and plantMASST (bioRxiv 2024). The trees of personal care
+products and the trees combined have none. While a tree is shown, the menu's
+"Contributors" add its people after Yasin El Abiead (`SMA.contributorsAlso`):
+Simone Zuffa and Robin Schmid for microbeMASST, Vincent Charron-Lamoureux for
+microbiomeMASST, Simone Zuffa for tissueMASST, and Paulo Wender P. Gomes, Helena
+Mannochio-Russo and Robin Schmid for plantMASST.
+
 A search started on these pages is stored in the session and reused while its
 input and settings stay the same. A name typed and not yet looked up is looked
 up on PubChem when Run is clicked, and its first suggestion searched, in the
@@ -748,7 +943,8 @@ typed into the name field (otherwise Input_query), and a name another search
 already uses gets a number (Input_query_2). Repeating a search - the sliders do -
 only refreshes its own molecules. What a page shows is kept in the session folder
 (`geomasst_matches.json`, `lifemasst/matches.json`); the last search run from it
-separately (`geomasst_search.json`, `lifemasst/search.json`). Molecules added
+separately (`geomasst_search.json`, `lifemasst/search.json`,
+`domainmasst/search.json`). Molecules added
 from different kinds of search share the map as they are: one searched without
 modifications counts as exact matches (mass shift 0) beside an analogue
 search's molecule, and with different scores (Cosine, Entropy, Reverse Cosine)
@@ -759,3 +955,80 @@ map, to try out ways of reading one before we settle on some: names for the mass
 shifts from their exact masses, a mass-shift spectrum above the maps, fading by
 score, only analogues found where the parent was, and colouring by kind of
 transformation or by the share of analogues at a site (see the GeoMASST README).
+
+### The AI box
+
+Every page's row of input boxes ends with an "AI" box (`static/ai.js`). It opens a
+chat, docked at the bottom right of the window, in which a visitor describes a search
+in words: GNPS2's AI fills in the page's boxes and settings, presses its buttons and
+says what it did and what the page reported, each step listed in the chat with its
+arguments and result under it. While a page's row of boxes is hidden (a DomainMASST,
+LifeMASST or GeoMASST page taking this session's StructureMASST results), a "✦ AI"
+button at the window's corner opens the chat; the same button brings a minimized
+chat back.
+
+The browser talks to GNPS2's AI service, `https://ai.gnps2.org`, directly, through
+the lab's shared client (`https://apps.gnps2.org/static/gnps2ai/gnps2ai.js`, loaded
+when the chat is first opened), as the AI apps of
+[NextGenWebApps](https://github.com/Wang-Bioinformatics-Lab/NextGenWebApps) do. The
+visitor signs in there with their GNPS2 account, and the replies count against that
+account's hourly AI quota; this server never sees the password, the sign-in or the
+chat. The menu at the top of the chat lists the service's models, one hosted at UCR
+(its model or label starting with "ucr") chosen first, as the lab's apps have it; the
+one picked is remembered. The conversation is kept for the browser tab and page
+(`sessionStorage`) until **Clear**.
+
+`GNPS2_AI_BASE` chooses the service: `https://ai.gnps2.org` when unset, another
+http(s) address for another one, and empty, `off`, `0`, `false` or `no` for none: the
+row of boxes then has no AI box. `GET /api/limits` tells the pages (`"ai"`: the
+address, or null), and the pages' Content-Security-Policy lets them load scripts from
+`https://apps.gnps2.org` and connect to the service only while the box is on.
+
+**The service has to accept this site.** It answers browsers only from the origins in
+its CORS settings (`CORS_ORIGINS` of the service, in WebAgentPrototype), which list
+`https://apps.gnps2.org`. Until `https://structure-masst.gnps2.org` is added there
+(and the address of any other server of StructureMASST that should have the box, such
+as `http://localhost:5077`), the chat says "GNPS2's AI service could not be reached
+from this page".
+
+**The AI can do on a page what its visitor can do there, through the page's own
+controls, and nothing else.** It has no endpoint on this server and no access to the
+session's files: the searches it starts are sent by the page's code, with the same
+checks, limits and usage counts as the visitor's own. The service streams text only,
+so the AI asks for a tool in a fenced block (```` ```tool ```` holding one JSON
+object); the page runs the reply's blocks in order, each on the page as the one
+before left it, skips those after one that failed, sends the results back and asks
+again, at most 8 times for one message:
+
+| tool | what the page does |
+|---|---|
+| `set_input` | fills one input box (name, SMILES/SMARTS, class label, USI, MassQL query, MassQL Compendium query, or spectrum and precursor m/z) through the box's own code: a name is looked up on PubChem as typing it does, and another of PubChem's suggestions can be taken |
+| `set_batch`, `clear_batch` | adds a batch CSV as "Add batch file" does, with its limits; a row's name without a query is looked up on PubChem; the file can be downloaded from the line that names it |
+| `find_class`, `find_massql` | looks through the options of the class label and MassQL Compendium menus |
+| `set` | changes settings: only controls marked `data-ai`, while shown and enabled, to a value the control offers or a number within its limits, through the events a click or typing fires (a collapsed section is opened first) |
+| `run` | presses a run button the page registers (`SearchAI.attach` in `static/app.js` and `static/pages.js`), while it is shown and enabled, at most 4 times for one message, and waits until the page is done |
+
+The prompt (`systemPrompt` in `static/ai.js`) describes StructureMASST, the page,
+the tools, the settings and the buttons, and ends with what the page shows: the input
+boxes, each setting shown with its value and what it allows, the buttons, the results
+in short, and the input and settings each run button was last pressed with (by the AI
+or by hand), so that results are not taken for those of settings changed since. The
+results in short are the library entries and, on the StructureMASST page, the
+matching samples of each molecule with where they are from: the largest bars of the
+results' Sankey diagram for sample type, organism, body part, disease, country,
+environment material, health status and sex, and the number of datasets (of all
+molecules together beyond three); on the other pages, what is on the map or tree.
+The AI is told never to write SMILES, USIs or MassQL queries for a named compound
+from memory, but to let the page look the name up and to check what PubChem found. **Stop** stops waiting for the AI or for a search; a search already sent goes
+on, and the page shows it when it ends.
+
+A setting is offered to the AI by marking its control: `data-ai="<key>"`, with
+`data-ai-value` for an option whose value is an internal one, and `data-ai-min`,
+`data-ai-max` or `data-ai-number` for a text box that takes a number, plus a line for
+the key in `KEY_DOCS` (`static/ai.js`) and the key in the page's `keys`.
+
+To try the box without a GNPS2 account, run the stand-in service
+`tests/gnps2ai_standin.py` (it signs in `tester` with `pw`) and start the server with
+`GNPS2_AI_BASE=http://127.0.0.1:8791`. It replies with text queued by
+`POST /_script`, or, started with `--human <dir>`, with what is written into
+`<dir>/reply_<n>.txt` for each request it saves as `<dir>/req_<n>.json`.

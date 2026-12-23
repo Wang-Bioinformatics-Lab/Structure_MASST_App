@@ -80,7 +80,7 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/health", get(|| async { Json(json!({"ok": true})) }))
         // what the batch file may hold, so the page can say so and check the size first
-        .route("/api/limits", get(|| async { Json(json!({"batch_queries": validate::max_batch(), "batch_mb": validate::max_batch_mb()})) }))
+        .route("/api/limits", get(limits))
         .route("/api/session", post(new_session))
         .route("/api/state", get(state))
         .route("/api/classes", get(classes))
@@ -95,6 +95,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/library/molecules", post(library_molecules))
         .route("/api/library/spectra", post(library_spectra))
         .route("/api/library/synthesis", post(library_synthesis))
+        .route("/api/library/filters", post(library_filters))
         .route("/api/search/raw", post(search_raw))
         .route("/api/results/rows", post(result_rows))
         .route("/api/results/remove-unmatched", post(remove_unmatched))
@@ -105,8 +106,11 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/table/csv", post(table_csv))
         .route("/api/domainmasst", post(domainmasst))
         .route("/api/domainmasst/files", get(domainmasst_files))
+        .route("/api/domainmasst/run", post(domainmasst_run).layer(axum::extract::DefaultBodyLimit::max(upload_limit)))
+        .route("/api/domainmasst/library", get(|sess: Sess| page_library(sess, "domainmasst")))
+        .route("/api/lifemasst/library", get(|sess: Sess| page_library(sess, "lifemasst")))
+        .route("/api/geomasst/library", get(|sess: Sess| page_library(sess, "geomasst")))
         .route("/api/prep/{tool}", get(prep_status).post(prep_run))
-        .route("/api/lifemasst/setup", post(lifemasst_setup))
         .route("/api/lifemasst/status", get(lifemasst_status))
         .route("/api/lifemasst/metadata", get(lifemasst_metadata))
         .route("/api/lifemasst/run", post(lifemasst_run).layer(axum::extract::DefaultBodyLimit::max(upload_limit)))
@@ -146,32 +150,57 @@ async fn new_session(State(app): State<Arc<AppState>>, body: axum::body::Bytes) 
 /// The session for the page. A table of more than TABLE_INLINE_ROWS rows comes
 /// without its rows, which the page asks /api/table/rows for (src/paging.rs),
 /// and a molecule's library spectra only for the InChIKeys the page shows.
+/// A query's "Available Library Entries", as the pages draw them: its molecules,
+/// the spectra of its first IK_TABS InChIKeys (each table as `table` gives it),
+/// and the library Sankey of its spectra with the filters set on it.
+fn group_view(name: &str, g: &crate::session::Group, table: impl Fn(&str, &Table) -> Value) -> Value {
+    let all = Table::concat(&g.spectra.values().collect::<Vec<_>>());
+    // the spectra the library Sankey's filters leave out
+    let filtered = g.filtered.values().map(|a| a.spectra.len()).sum::<usize>();
+    let sankey = (!all.is_empty()).then(|| plots::library_sankey(&all)).flatten().map(|mut fig| {
+        if !g.filters.is_empty() {
+            plots::add_note(&mut fig, &paging::filters_note_of(&g.filters, all.len(), all.len() + filtered, "spectra"));
+        }
+        fig
+    });
+    json!({
+        "name": name,
+        "overview": g.overview,
+        "spectra": g.spectra.iter().take(paging::IK_TABS)
+            .map(|(ik, t)| json!({
+                "ik": ik,
+                "table": table(ik, t),
+                // "Exclude synthesis libraries" of the molecule, where it has such spectra
+                "synthesis": workflows::synthesis_state(g, ik).map(|(excluded, n)| json!({"excluded": excluded, "spectra": n})),
+            }))
+            .collect::<Vec<_>>(),
+        "ik_total": g.spectra.len(),
+        "total_spectra": all.len(),
+        "synthesis_aside": g.synthesis.values().map(Table::len).sum::<usize>(),
+        "sankey": sankey,
+        // its columns' titles, which the filters name, and the filters
+        "sankey_columns": plots::LIBRARY_STAGES.iter().map(|(_, title)| *title).collect::<Vec<_>>(),
+        "filters": g.filters,
+        "filtered": filtered,
+    })
+}
+
+/// The library entries of the molecules searched on the DomainMASST, LifeMASST or
+/// GeoMASST page that it shows, with their tables whole.
+async fn page_library(Sess(_, s): Sess, page: &'static str) -> ApiResult<Json<Value>> {
+    let dir = s.lock().await.dir.clone();
+    let groups = tokio::task::spawn_blocking(move || {
+        workflows::page_library(&dir, page).iter().map(|(name, g)| group_view(name, g, |_, t| json!(t))).collect::<Vec<_>>()
+    })
+    .await
+    .map_err(anyhow::Error::from)?;
+    Ok(Json(json!({"groups": groups})))
+}
+
 async fn state(Sess(sid, s): Sess) -> ApiResult<Json<Value>> {
     let s = s.lock().await;
-    let groups: Vec<Value> = s
-        .data
-        .groups
-        .iter()
-        .map(|(name, g)| {
-            let all = Table::concat(&g.spectra.values().collect::<Vec<_>>());
-            json!({
-                "name": name,
-                "overview": g.overview,
-                "spectra": g.spectra.iter().take(paging::IK_TABS)
-                    .map(|(ik, t)| json!({
-                        "ik": ik,
-                        "table": paging::state_table(t, paging::TableRef::spectra(name, ik)),
-                        // "Exclude synthesis libraries" of the molecule, where it has such spectra
-                        "synthesis": workflows::synthesis_state(g, ik).map(|(excluded, n)| json!({"excluded": excluded, "spectra": n})),
-                    }))
-                    .collect::<Vec<_>>(),
-                "ik_total": g.spectra.len(),
-                "total_spectra": all.len(),
-                "synthesis_aside": g.synthesis.values().map(Table::len).sum::<usize>(),
-                "sankey": if all.is_empty() { None } else { plots::library_sankey(&all) },
-            })
-        })
-        .collect();
+    let groups: Vec<Value> =
+        s.data.groups.iter().map(|(name, g)| group_view(name, g, |ik, t| paging::state_table(t, paging::TableRef::spectra(name, ik)))).collect();
     let raw = s.data.raw_results.as_ref().map(|r| {
         r.iter().map(|(name, t)| json!({"name": name, "table": paging::state_table(t, paging::TableRef::raw(name))})).collect::<Vec<_>>()
     });
@@ -188,6 +217,12 @@ async fn state(Sess(sid, s): Sess) -> ApiResult<Json<Value>> {
         "all_results": all,
         "unmatched_molecules": workflows::unmatched(&s.data).molecules(&s.data),
     })))
+}
+
+/// What the search form needs to know of this server: the batch file limits, and
+/// the AI service its "AI" box calls (null: no AI box).
+async fn limits(State(app): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({"batch_queries": validate::max_batch(), "batch_mb": validate::max_batch_mb(), "ai": app.cfg.ai_base}))
 }
 
 /// ClassyFire class labels for the "Class Label" dropdown (loaded once), with the
@@ -433,6 +468,21 @@ async fn library_synthesis(Sess(_, s): Sess, Json(req): Json<SynthesisReq>) -> A
     Ok(Json(json!({"ok": true})))
 }
 
+#[derive(Deserialize)]
+struct LibraryFiltersReq {
+    name: String,
+    /// all of the query's filters (none: every spectrum back)
+    #[serde(default)]
+    filters: Vec<paging::RowFilter>,
+}
+
+async fn library_filters(Sess(_, s): Sess, Json(req): Json<LibraryFiltersReq>) -> ApiResult<Json<Value>> {
+    let mut s = s.lock().await;
+    workflows::library_filters(&mut s.data.groups, &req.name, req.filters)?;
+    s.save()?;
+    Ok(Json(json!({"ok": true})))
+}
+
 async fn library_spectra(Sess(_, s): Sess, Json(req): Json<RowsReq>) -> ApiResult<Json<Value>> {
     let ik = req.ik.clone().ok_or_else(|| ApiError::bad("missing ik"))?;
     let mut s = s.lock().await;
@@ -587,6 +637,7 @@ struct NameReq {
 }
 
 async fn domainmasst(State(app): State<Arc<AppState>>, Sess(sid, s): Sess, Json(req): Json<NameReq>) -> ApiResult<Json<Value>> {
+    external::track_event(&app.http, "DomainMASST Button Clicked");
     let app2 = app.clone();
     let id = match req.name {
         Some(name) => app.jobs.spawn(&sid, "domainmasst", move |ctx| workflows::domainmasst(app2, s, ctx, name)),
@@ -595,19 +646,24 @@ async fn domainmasst(State(app): State<Arc<AppState>>, Sess(sid, s): Sess, Json(
     Ok(Json(json!({"job": id})))
 }
 
+/// The DomainMASST page's start: its trees and the session's results it can draw
+/// trees of (`workflows::domainmasst_status`).
 async fn domainmasst_files(Sess(_, s): Sess) -> ApiResult<Json<Value>> {
-    let dir = s.lock().await.dir.clone();
-    let mut files: Vec<String> = std::fs::read_dir(&dir)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-                .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|n| n.ends_with(".html") && n.starts_with("topic_masst_"))
-                .collect()
-        })
-        .unwrap_or_default();
-    files.sort();
-    Ok(Json(json!({"files": files})))
+    let s = s.lock().await;
+    Ok(Json(workflows::domainmasst_status(&s.dir, &s.data)))
+}
+
+/// "Run DomainMASST" with a search from the DomainMASST page.
+async fn domainmasst_run(State(app): State<Arc<AppState>>, Sess(sid, s): Sess, mp: Multipart) -> ApiResult<Json<Value>> {
+    let (p, upload): (workflows::DomainRunParams, _) = read_multipart(mp, "params").await?;
+    // one run at a time per session (a second tab would write the same files)
+    if let Some(id) = app.jobs.running(&sid, "domainmasst") {
+        return Ok(Json(json!({"job": id})));
+    }
+    external::track_event(&app.http, "DomainMASST Button Clicked");
+    let app2 = app.clone();
+    let id = app.jobs.spawn(&sid, "domainmasst", move |ctx| workflows::domainmasst_search(app2, s, ctx, p, upload));
+    Ok(Json(json!({"job": id})))
 }
 
 fn check_tool(tool: &str) -> ApiResult<()> {
@@ -631,19 +687,11 @@ async fn prep_run(State(app): State<Arc<AppState>>, Sess(sid, _): Sess, AxPath(t
     Ok(Json(json!({"job": id})))
 }
 
-async fn lifemasst_setup(State(app): State<Arc<AppState>>, Sess(sid, s): Sess, Json(req): Json<NameReq>) -> ApiResult<Json<Value>> {
-    let app2 = app.clone();
-    let id = app.jobs.spawn(&sid, "lifemasst_setup", move |ctx| workflows::lifemasst_setup(app2, s, ctx, req.name));
-    Ok(Json(json!({"job": id})))
-}
-
 async fn lifemasst_status(Sess(_, s): Sess) -> ApiResult<Json<Value>> {
     let s = s.lock().await;
     let dir = s.dir.join("lifemasst");
-    let files_exist = dir.join("structuremasst_input.tsv").exists() && dir.join("lifemasst_input_summary.tsv").exists();
     let status = workflows::LifeStatus {
-        has_results: s.data.raw_results.as_ref().map(|r| !r.is_empty()).unwrap_or(false),
-        prepared_from_structuremasst: files_exist && s.data.lifemasst_prepared_source.as_deref() == Some("structuremasst"),
+        results: s.data.raw_results.as_ref().map(|r| r.keys().cloned().collect()).unwrap_or_default(),
         tree_heatmap: dir.join("tree_heatmap.html").exists(),
         metadata_rows: workflows::count_rows(&dir.join("merged_metadata.tsv")),
         wikidata_matches: dir.join("wikidata_matches.tsv").exists(),
@@ -662,6 +710,9 @@ async fn lifemasst_metadata(Sess(_, s): Sess) -> ApiResult<Json<Value>> {
 
 async fn lifemasst_run(State(app): State<Arc<AppState>>, Sess(sid, s): Sess, mp: Multipart) -> ApiResult<Json<Value>> {
     let (p, upload): (workflows::LifeRunParams, _) = read_multipart(mp, "params").await?;
+    if p.source.as_deref().is_some_and(|src| !["results", "search"].contains(&src)) {
+        return Err(ApiError::bad("invalid source"));
+    }
     if let Some(id) = app.jobs.running(&sid, "lifemasst") {
         return Ok(Json(json!({"job": id})));
     }

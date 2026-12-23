@@ -248,7 +248,7 @@ tree_labels = {
     "trees/mammalian_prepared/Foley2022_Concatenation_HRA_neutral_241_10miss_rooted": "Mammal Tree (molecular tree)",
     "trees/fish_prepared/fish_raxml_12k": "Fish Tree (molecular tree)",
     "trees/fish_prepared/fish_treepl_12k": "Fish Tree (time tree)",
-    "trees/plants_prepared/1kp_astral_alltaxa_FAA": "Plant Tree (molecular tree)",
+    "trees/plants_prepared/1kp_concatenation_alltaxa_FAA": "Plant Tree (molecular tree)",
     "upload": "Custom Uploaded Tree",
 }
 
@@ -343,12 +343,12 @@ elif tree_choice == "trees/fish_prepared/fish_raxml_12k":
         "Source: Rabosky et al. (2018), <i>Nature</i> 559, 392–395. https://doi.org/10.1038/s41586-018-0273-1"
     )
 
-elif tree_choice == "trees/plants_prepared/1kp_astral_alltaxa_FAA":
+elif tree_choice == "trees/plants_prepared/1kp_concatenation_alltaxa_FAA":
     match_id = "Native_tree_label"
     id_prefix = ""
     message = (
-        "Molecular phylogeny from One Thousand Plant Transcriptomes Initiative (1KP, 2019)<br/>"
-        "→ Branch lengths represent molecular substitution distances inferred from large-scale transcriptome data.<br/>"
+        "Concatenated phylogeny (CAML-FAA) from the One Thousand Plant Transcriptomes Initiative (1KP, 2019)<br/>"
+        "→ Branch lengths represent molecular substitution distances from maximum-likelihood inference on the concatenated amino-acid alignment of the transcriptome data.<br/>"
         "Source: One Thousand Plant Transcriptomes Initiative (2019), <i>Nature</i> 574, 679–685. https://doi.org/10.1038/s41586-019-1693-2"
     )
 

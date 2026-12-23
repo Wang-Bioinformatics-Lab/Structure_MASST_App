@@ -122,10 +122,19 @@ pub async fn smarts_image(client: &Client, smarts: &str, api_key: &str, job_id: 
     base64::engine::general_purpose::STANDARD.decode(img).ok()
 }
 
-/// Server-side analytics event (what `umami.new_event(...)` did). Fire and forget.
-pub fn track_event(client: &Client, event_name: &str) {
-    let client = client.clone();
-    let body = json!({
+/// Where GNPS2's Umami takes events.
+const EVENTS_URL: &str = "https://analytics-api.gnps2.org/api/send";
+
+/// The User-Agent events go out with: a browser's, the one the Python `umami` package
+/// sends. Umami's bot check (the isbot list) takes an agent that names a program for a
+/// bot - "server", "bot", "http", "python" and so on - and answers its event with a 200
+/// and counts nothing, so an event sent as this server would be lost without a trace.
+const EVENT_USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
+
+/// What `umami.new_event(event_name=...)` sent.
+fn event_body(event_name: &str) -> Value {
+    json!({
         "type": "event",
         "payload": {
             "hostname": "analytics-api.gnps2.org",
@@ -138,17 +147,57 @@ pub fn track_event(client: &Client, event_name: &str) {
             "name": event_name,
             "data": {}
         }
-    });
+    })
+}
+
+/// Server-side analytics event, one per press of a run button (the table in the
+/// README's "Usage counts"). Fire and forget.
+pub fn track_event(client: &Client, event_name: &str) {
+    let client = client.clone();
+    let name = event_name.to_string();
+    let body = event_body(event_name);
     tokio::spawn(async move {
         let res = client
-            .post("https://analytics-api.gnps2.org/api/send")
-            .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) structure-masst-server")
+            .post(EVENTS_URL)
+            .header("User-Agent", EVENT_USER_AGENT)
             .json(&body)
             .timeout(Duration::from_secs(10))
             .send()
             .await;
-        if let Err(e) = res {
-            tracing::debug!("Error tracking event: {e}");
+        match res {
+            // offline, or the analytics are down: nothing to do about it here
+            Err(e) => tracing::debug!("Error tracking event: {e}"),
+            Ok(r) if !r.status().is_success() => tracing::warn!("Umami refused the event {name:?}: {}", r.status()),
+            // what Umami answers an agent it takes for a bot's: a 200, and nothing counted
+            Ok(r) => {
+                if r.text().await.is_ok_and(|t| t.contains("beep")) {
+                    tracing::warn!("Umami took the event {name:?} for a bot's and did not count it");
+                }
+            }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_go_out_as_a_browser() {
+        // what isbot's list matches in the agents programs send
+        let ua = EVENT_USER_AGENT.to_lowercase();
+        for word in ["server", "bot", "http", "client", "python", "rust", "reqwest", "curl", "fetch", "library", "headless", "crawl", "spider"] {
+            assert!(!ua.contains(word), "{word} in the events' User-Agent");
+        }
+        assert!(ua.starts_with("mozilla/5.0 (") && ua.contains(" chrome/") && ua.contains(" safari/"));
+    }
+
+    #[test]
+    fn an_event_names_its_button_and_the_gnps2_website() {
+        let b = event_body("LifeMASST Button Clicked");
+        assert_eq!(b["type"], "event");
+        assert_eq!(b["payload"]["name"], "LifeMASST Button Clicked");
+        assert_eq!(b["payload"]["website"], "032bfca4-a353-4586-b637-8908d8b71c85");
+        assert_eq!(b["payload"]["hostname"], "analytics-api.gnps2.org");
+    }
 }

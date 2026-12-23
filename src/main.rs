@@ -47,14 +47,50 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 use axum::http::{header, HeaderValue};
 
+/// GNPS2's AI service, which the search form's "AI" box calls from the browser
+/// (static/ai.js) on the visitor's GNPS2 account, unless GNPS2_AI_BASE names
+/// another (a development copy) or turns the box off ("off").
+pub const AI_DEFAULT: &str = "https://ai.gnps2.org";
+/// Where the lab's shared client for it is served (static/gnps2ai/gnps2ai.js there).
+const AI_CLIENT_ORIGIN: &str = "https://apps.gnps2.org";
+
+/// The AI service's address from GNPS2_AI_BASE: the default when unset, None
+/// (no AI box) for "off" or anything that is not an http(s) address.
+fn ai_base_from(v: Option<&str>) -> Option<String> {
+    let v = match v.map(str::trim) {
+        None => return Some(AI_DEFAULT.into()),
+        Some(v) => v,
+    };
+    if matches!(v.to_ascii_lowercase().as_str(), "" | "off" | "0" | "false" | "no") {
+        return None;
+    }
+    match reqwest::Url::parse(v) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() => Some(v.trim_end_matches('/').to_string()),
+        _ => {
+            tracing::warn!("GNPS2_AI_BASE {v:?} is not an http(s) address: the AI box is off");
+            None
+        }
+    }
+}
+
 /// Content Security Policy for the app pages: only this server's scripts, the
-/// pinned CDN libraries (Tabulator, Plotly) and the GNPS analytics may run.
-const PAGE_CSP: &str = "default-src 'self'; \
-script-src 'self' https://unpkg.com https://cdn.jsdelivr.net https://analytics.gnps2.org https://analytics-api.gnps2.org; \
+/// pinned CDN libraries (Tabulator, Plotly) and the GNPS analytics may run; with
+/// the AI box on, also the lab's AI client, which may call the AI service.
+fn page_csp(ai_base: Option<&str>) -> String {
+    let ai = ai_base.and_then(|b| reqwest::Url::parse(b).ok()).map(|u| u.origin().ascii_serialization());
+    let (script, connect) = match &ai {
+        Some(origin) => (format!(" {AI_CLIENT_ORIGIN}"), format!(" {origin}")),
+        None => (String::new(), String::new()),
+    };
+    format!(
+        "default-src 'self'; \
+script-src 'self' https://unpkg.com https://cdn.jsdelivr.net https://analytics.gnps2.org https://analytics-api.gnps2.org{script}; \
 style-src 'self' 'unsafe-inline' https://unpkg.com https://fonts.googleapis.com; \
 font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; \
-connect-src 'self' https://analytics.gnps2.org https://analytics-api.gnps2.org; \
-frame-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'";
+connect-src 'self' https://analytics.gnps2.org https://analytics-api.gnps2.org{connect}; \
+frame-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"
+    )
+}
 
 /// A day as 2026-12-05 (UTC).
 pub fn iso_date(t: std::time::SystemTime) -> String {
@@ -121,6 +157,8 @@ pub struct Config {
     /// LifeMASST's maps of plant distributions (src/lifemasst/plant_map.rs): off
     /// unless LIFEMASST_PLANT_MAPS=1, while it is being decided what they are for
     pub plant_maps: bool,
+    /// the AI service the search form's "AI" box calls (GNPS2_AI_BASE); None: no AI box
+    pub ai_base: Option<String>,
 }
 
 impl Config {
@@ -137,6 +175,7 @@ impl Config {
             session_dir: std::env::var("SESSION_DIR").map(PathBuf::from).unwrap_or_else(|_| root.join("sessionoutput")),
             smarts_api_key: std::env::var("SMARTS_API_KEY").unwrap_or_default(),
             plant_maps: std::env::var("LIFEMASST_PLANT_MAPS").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes")),
+            ai_base: ai_base_from(std::env::var("GNPS2_AI_BASE").ok().as_deref()),
             root,
         }
     }
@@ -443,9 +482,14 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    match &state.cfg.ai_base {
+        Some(base) => tracing::info!("AI box: {base}"),
+        None => tracing::info!("AI box: off"),
+    }
+    let page_csp = HeaderValue::from_str(&page_csp(state.cfg.ai_base.as_deref())).expect("a header value");
     let page = |f: &str| {
         use tower::Layer;
-        let csp = SetResponseHeaderLayer::overriding(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(PAGE_CSP));
+        let csp = SetResponseHeaderLayer::overriding(header::CONTENT_SECURITY_POLICY, page_csp.clone());
         let xfo = SetResponseHeaderLayer::overriding(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
         get_service(xfo.layer(csp.layer(ServeFile::new(static_dir.join(f)))))
     };
@@ -472,4 +516,31 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ai_box_calls_gnps2s_ai_unless_told_otherwise() {
+        assert_eq!(ai_base_from(None).as_deref(), Some("https://ai.gnps2.org"));
+        assert_eq!(ai_base_from(Some("http://localhost:8765/")).as_deref(), Some("http://localhost:8765"));
+        for off in ["off", "OFF", "", "  ", "0", "no", "ftp://ai.gnps2.org", "ai.gnps2.org"] {
+            assert_eq!(ai_base_from(Some(off)), None, "{off:?}");
+        }
+    }
+
+    #[test]
+    fn the_pages_may_reach_the_ai_service_only_when_the_box_is_on() {
+        let on = page_csp(Some("https://ai.gnps2.org"));
+        assert!(on.contains("connect-src 'self' https://analytics.gnps2.org https://analytics-api.gnps2.org https://ai.gnps2.org;"), "{on}");
+        assert!(on.contains("https://analytics-api.gnps2.org https://apps.gnps2.org;"), "{on}");
+        // a development copy: its origin only
+        assert!(page_csp(Some("http://localhost:8765/v1")).contains(" http://localhost:8765;"));
+        let off = page_csp(None);
+        assert!(!off.contains("ai.gnps2.org") && !off.contains("apps.gnps2.org"), "{off}");
+        assert!(off.starts_with("default-src 'self'; script-src 'self' https://unpkg.com"));
+        assert!(HeaderValue::from_str(&on).is_ok());
+    }
 }

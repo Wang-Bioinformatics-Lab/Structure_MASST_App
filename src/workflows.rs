@@ -62,6 +62,11 @@ pub struct SearchInput {
     /// keep their keys)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exclude_synthesis: bool,
+    /// each library molecule a query finds is searched as a query of its own
+    /// (`split_queries`; the GeoMASST and LifeMASST pages' "Split each molecule
+    /// into a separate search"; left out of the stored form when not set)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub split: bool,
     #[serde(default)]
     pub append: bool,
 }
@@ -644,6 +649,8 @@ pub async fn library_groups(
             }
         };
         let lib = match lib {
+            // substructure and similarity searches come back in no fixed order
+            Ok(t) if matches!(searchtype.as_str(), "substructure" | "tanimoto") => in_stable_order(t),
             Ok(t) => t,
             Err(e) => {
                 ctx.warn(format!("Error for {name}: {e:#}"));
@@ -690,11 +697,30 @@ pub async fn library_groups(
     Ok(groups)
 }
 
+/// Library spectra in an order the same search always gives: the molecules with
+/// most spectra first (then by 2D InChIKey), each molecule's spectra by id. Their
+/// molecules are listed, and split ("<Compound_Name>_<n>"), in this order.
+fn in_stable_order(mut t: Table) -> Table {
+    let (Some(ik), id) = (t.col("inchikey_first_block"), t.col("spectrum_id_int")) else { return t };
+    let mut count: HashMap<String, usize> = HashMap::new();
+    for r in &t.rows {
+        *count.entry(value_to_string(&r[ik])).or_default() += 1;
+    }
+    let id_of = |r: &Vec<Value>| id.and_then(|c| value_as_f64(&r[c])).unwrap_or(f64::MAX);
+    t.rows.sort_by(|a, b| {
+        let (ka, kb) = (value_to_string(&a[ik]), value_to_string(&b[ik]));
+        count[&kb].cmp(&count[&ka]).then_with(|| ka.cmp(&kb)).then_with(|| id_of(a).total_cmp(&id_of(b)))
+    });
+    t
+}
+
 /// Adds library spectra of a molecule to a query's entries: `spectra` to search
 /// and `aside`, spectra of synthesis libraries to set aside. Where the query
 /// already holds the molecule, its choice stands: synthesis spectra join the
-/// set-aside ones, or the spectra searched where the page put those back.
+/// set-aside ones, or the spectra searched where the page put those back. The
+/// query's library Sankey filters sort them as the molecule's other spectra.
 fn add_spectra(g: &mut Group, ik: &str, spectra: Table, aside: Table) {
+    unsort(g, ik);
     let (spectra, aside) = if g.synthesis.contains_key(ik) {
         let (other, synthesis) = crate::library::split_synthesis(spectra);
         (other, concat_dedup(&aside, &synthesis))
@@ -715,6 +741,72 @@ fn add_spectra(g: &mut Group, ik: &str, spectra: Table, aside: Table) {
         };
         g.synthesis.insert(ik.to_string(), merged);
     }
+    sort_by_filters(g, ik);
+}
+
+/// The query's library Sankey filters (its bars clicked on the page): the
+/// spectra they leave out are set aside (`Group::filtered`), where they are
+/// neither shown nor searched, and those they keep come back. They name the
+/// diagram's columns and boxes (`plots::library_labels`).
+pub fn library_filters(groups: &mut IndexMap<String, Group>, name: &str, filters: Vec<crate::paging::RowFilter>) -> Result<()> {
+    let g = groups.get_mut(name).ok_or_else(|| anyhow!("unknown query {name}"))?;
+    if let Some(f) = filters.iter().find(|f| !crate::plots::LIBRARY_STAGES.iter().any(|(_, title)| f.column == *title)) {
+        bail!("The library Sankey has no column {}.", f.column);
+    }
+    crate::paging::kept(&Table::default(), &filters)?; // within the limits on filters
+    g.filters = filters;
+    let iks: Vec<String> = g.spectra.keys().cloned().collect();
+    for ik in &iks {
+        sort_by_filters(g, ik);
+    }
+    Ok(())
+}
+
+/// Puts the spectra of a molecule (`ik`) its query's filters set aside back with
+/// its other spectra, where they were (and the others in their order around
+/// them; a spectrum there twice, once).
+fn unsort(g: &mut Group, ik: &str) {
+    let Some(t) = g.spectra.get_mut(ik) else { return };
+    let Some(aside) = g.filtered.shift_remove(ik) else { return };
+    let (shown, n) = (t.len(), t.len() + aside.spectra.len());
+    let all = Table::concat(&[t, &aside.spectra]);
+    let (mut next_shown, mut next_aside) = (0, 0);
+    let order: Vec<usize> = (0..n)
+        .map(|i| {
+            let back = next_aside < aside.spectra.len() && (aside.at.get(next_aside) == Some(&i) || next_shown == shown);
+            if back {
+                next_aside += 1;
+                shown + next_aside - 1
+            } else {
+                next_shown += 1;
+                next_shown - 1
+            }
+        })
+        .collect();
+    let mut out = all.take_rows(&order);
+    if let Some(c) = out.col("query_spectrum_id") {
+        let mut seen = HashSet::new();
+        out.rows.retain(|r| seen.insert(value_to_string(&r[c])));
+    }
+    *t = out;
+}
+
+/// Sorts a molecule's spectra (`ik`) by its query's filters (`Group::filters`):
+/// those they keep stay with its `spectra`, the others go aside (`filtered`).
+fn sort_by_filters(g: &mut Group, ik: &str) {
+    unsort(g, ik);
+    let Some(t) = g.spectra.get_mut(ik) else { return };
+    if g.filters.is_empty() {
+        return;
+    }
+    // filters are checked when set (library_filters): within the limits
+    let keep = crate::paging::kept(&crate::plots::library_labels(t), &g.filters).unwrap_or_else(|_| (0..t.len()).collect());
+    let kept: HashSet<usize> = keep.iter().copied().collect();
+    let at: Vec<usize> = (0..t.len()).filter(|i| !kept.contains(i)).collect();
+    if !at.is_empty() {
+        g.filtered.insert(ik.to_string(), crate::session::Aside { spectra: t.take_rows(&at), at });
+    }
+    *t = t.take_rows(&keep);
 }
 
 /// "Exclude synthesis libraries" of a molecule's spectra: whether its synthesis
@@ -724,16 +816,21 @@ pub fn synthesis_state(g: &Group, ik: &str) -> Option<(bool, usize)> {
     if let Some(t) = g.synthesis.get(ik).filter(|t| !t.is_empty()) {
         return Some((true, t.len()));
     }
-    let n = g.spectra.get(ik).map_or(0, crate::library::synthesis_spectra);
+    let n = [g.spectra.get(ik), g.filtered.get(ik).map(|a| &a.spectra)].into_iter().flatten().map(crate::library::synthesis_spectra).sum::<usize>();
     (n > 0).then_some((false, n))
 }
 
 /// Ticking or unticking "Exclude synthesis libraries" of a molecule's spectra:
 /// sets its synthesis library spectra aside, where they are neither shown nor
-/// searched, or puts them back with its other spectra.
+/// searched, or puts them back with its other spectra (where the query's library
+/// Sankey filters sort them).
 pub fn synthesis_action(groups: &mut IndexMap<String, Group>, name: &str, ik: &str, exclude: bool) -> Result<()> {
     let g = groups.get_mut(name).ok_or_else(|| anyhow!("unknown query {name}"))?;
-    let t = g.spectra.get_mut(ik).ok_or_else(|| anyhow!("unknown InChIKey {ik}"))?;
+    if !g.spectra.contains_key(ik) {
+        bail!("unknown InChIKey {ik}");
+    }
+    unsort(g, ik);
+    let t = g.spectra.get_mut(ik).expect("checked above");
     if exclude {
         let (other, synthesis) = crate::library::split_synthesis(std::mem::take(t));
         *t = other;
@@ -747,6 +844,7 @@ pub fn synthesis_action(groups: &mut IndexMap<String, Group>, name: &str, ik: &s
     } else if let Some(aside) = g.synthesis.shift_remove(ik) {
         *t = concat_dedup(t, &aside);
     }
+    sort_by_filters(g, ik);
     Ok(())
 }
 
@@ -927,6 +1025,7 @@ pub fn remove_unmatched(data: &mut crate::session::SessionData) -> usize {
             let keep: HashSet<String> = overview.unique("inchikey_first_block").iter().map(value_to_string).collect();
             g.spectra.retain(|ik, _| keep.contains(ik));
             g.synthesis.retain(|ik, _| keep.contains(ik));
+            g.filtered.retain(|ik, _| keep.contains(ik));
             g.overview = overview;
         }
     }
@@ -953,30 +1052,22 @@ pub fn molecule_action(data: &mut crate::session::SessionData, name: &str, actio
             let g = data.groups.get_mut(name).unwrap();
             g.spectra.retain(|ik, _| keep.contains(ik));
             g.synthesis.retain(|ik, _| keep.contains(ik));
+            g.filtered.retain(|ik, _| keep.contains(ik));
             g.overview = overview;
         }
         RowAction::Split => {
-            let groups = &mut data.groups;
             if group.overview.len() < 2 {
                 bail!("Splitting needs more than one molecule.");
             }
-            let to_split = if rows.is_empty() { group.overview.clone() } else { group.overview.take_rows(&rows) };
+            let parts = split_molecules(&group, &rows, |n| data.groups.contains_key(n));
             let mut new_rows = Vec::new();
-            for (idx, row) in to_split.rows.iter().enumerate() {
-                let cname = to_split.col("Compound_Name").map(|c| &row[c]).cloned().unwrap_or(Value::Null);
-                let cname = if cname.is_null() { "None".to_string() } else { value_to_string(&cname) };
-                let new_name = format!("{}_{}", cname, idx + 1);
-                let ik = to_split.col("inchikey_first_block").map(|c| value_to_string(&row[c])).unwrap_or_default();
-                let smiles = to_split.col("Smiles").map(|c| value_to_string(&row[c])).unwrap_or_default();
-                let of_molecule = |m: &IndexMap<String, Table>| m.get(&ik).map(|t| IndexMap::from([(ik.clone(), t.clone())])).unwrap_or_default();
-                let (spectra, synthesis) = (of_molecule(&group.spectra), of_molecule(&group.synthesis));
-                let overview = Table { columns: to_split.columns.clone(), rows: vec![row.clone()] };
-                groups.insert(new_name.clone(), Group { overview, spectra, synthesis });
+            for (new_name, smiles, part) in parts {
+                data.groups.insert(new_name.clone(), part);
                 // each split molecule is its own query now (downstream pages look results up by name)
                 new_rows.push(qrow(&smiles, &new_name, "smiles", "exact", "any", "any", &smiles));
                 data.query_by_name.insert(new_name, smiles);
             }
-            groups.shift_remove(name);
+            data.groups.shift_remove(name);
             data.query_by_name.shift_remove(name);
             let add = Table { columns: QCOLS.iter().map(|s| s.to_string()).collect(), rows: new_rows };
             data.query_table = Some(match &data.query_table {
@@ -986,6 +1077,56 @@ pub fn molecule_action(data: &mut crate::session::SessionData, name: &str, actio
         }
     }
     Ok(())
+}
+
+/// A query's molecules (`rows` of its overview; all of them when none are given),
+/// each as a query of its own: named `<Compound_Name>_<n>` (n counting the
+/// molecules split), with a further number where `taken` says a query has that
+/// name, and its SMILES.
+fn split_molecules(group: &Group, rows: &[usize], taken: impl Fn(&str) -> bool) -> Vec<(String, String, Group)> {
+    let to_split = if rows.is_empty() { group.overview.clone() } else { group.overview.take_rows(rows) };
+    let mut out: Vec<(String, String, Group)> = Vec::new();
+    for (idx, row) in to_split.rows.iter().enumerate() {
+        let cname = to_split.col("Compound_Name").map(|c| &row[c]).cloned().unwrap_or(Value::Null);
+        let cname = if cname.is_null() { "None".to_string() } else { value_to_string(&cname) };
+        let base = format!("{}_{}", cname, idx + 1);
+        let new_name = (1..)
+            .map(|i| if i == 1 { base.clone() } else { format!("{base}_{i}") })
+            .find(|n| !taken(n) && !out.iter().any(|(o, _, _)| o == n))
+            .unwrap_or(base);
+        let ik = to_split.col("inchikey_first_block").map(|c| value_to_string(&row[c])).unwrap_or_default();
+        let smiles = to_split.col("Smiles").map(|c| value_to_string(&row[c])).unwrap_or_default();
+        let of_molecule = |m: &IndexMap<String, Table>| m.get(&ik).map(|t| IndexMap::from([(ik.clone(), t.clone())])).unwrap_or_default();
+        let (spectra, synthesis) = (of_molecule(&group.spectra), of_molecule(&group.synthesis));
+        let filtered = group.filtered.get(&ik).map(|a| IndexMap::from([(ik.clone(), a.clone())])).unwrap_or_default();
+        let overview = Table { columns: to_split.columns.clone(), rows: vec![row.clone()] };
+        out.push((new_name, smiles, Group { overview, spectra, synthesis, filters: group.filters.clone(), filtered }));
+    }
+    out
+}
+
+/// "Split each molecule into a separate search" (the GeoMASST and LifeMASST
+/// pages): every query that found several library molecules gives way, in its
+/// place, to a query for each of them, as "Split each molecule into separate
+/// query" does on the StructureMASST page. Its rows of the query table go too.
+fn split_queries(groups: IndexMap<String, Group>, query_table: &mut Table) -> IndexMap<String, Group> {
+    let names: Vec<String> = groups.keys().cloned().collect();
+    let mut out: IndexMap<String, Group> = IndexMap::new();
+    for (name, g) in groups {
+        if g.overview.len() < 2 {
+            out.insert(name, g);
+            continue;
+        }
+        let parts = split_molecules(&g, &[], |n| names.iter().any(|m| m == n) || out.contains_key(n));
+        if let Some(c) = query_table.col("name") {
+            query_table.rows.retain(|r| value_to_string(&r[c]).trim() != name);
+        }
+        for (new_name, smiles, part) in parts {
+            query_table.rows.push(qrow(&smiles, &new_name, "smiles", "exact", "any", "any", &smiles));
+            out.insert(new_name, part);
+        }
+    }
+    out
 }
 
 /// "Remove / Keep only selected spectra" for one InChIKey tab.
@@ -1004,6 +1145,7 @@ pub fn spectra_action(groups: &mut IndexMap<String, Group>, name: &str, ik: &str
     // keeping only the spectra selected leaves none set aside to put back
     if matches!(action, RowAction::Keep) {
         g.synthesis.shift_remove(ik);
+        g.filtered.shift_remove(ik);
     }
     Ok(())
 }
@@ -1271,6 +1413,16 @@ pub struct RawSearchParams {
     pub min_peaks: i64,
     #[serde(default)]
     pub min_rank: i64,
+    /// The most a match's raw data scan may differ from the query spectrum in
+    /// precursor m/z, in ppm of the query's (the pages send 30 by default, in
+    /// either mode). FASSTrecords: none (an API client's) keeps any match within
+    /// the 0.02 Da FASST searched with; FASST: each query's precursor tolerance, in
+    /// place of `prec_tol`. Left out of the search's key when there is none, so the
+    /// key of a search without it stays as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prec_ppm: Option<f64>,
+    /// FASST: the precursor tolerance in Da of a search without `prec_ppm` (an API
+    /// client's; 0.02 when not given).
     #[serde(default)]
     pub prec_tol: Option<String>,
     #[serde(default)]
@@ -1287,6 +1439,12 @@ pub struct RawSearchParams {
     pub modification_mass: Option<String>,
     #[serde(default)]
     pub modification_condition: Option<String>,
+    /// The largest mass shift (Da) a modification search looks for, either way,
+    /// when it asks for no modification formula or mass (`largest_shift`; the
+    /// pages send 100 by default, and only then; none: `DEFAULT_MAX_MODIFICATION_MASS`).
+    /// Left out of the search's key when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_modification_mass: Option<f64>,
     #[serde(default)]
     pub analogues_same_dataset: bool,
     /// What FASST scores matches by (`SCORES`); FASSTrecords holds cosine only.
@@ -1296,6 +1454,16 @@ pub struct RawSearchParams {
     /// data spectrum) or "query".
     #[serde(default)]
     pub reverse: Option<String>,
+}
+
+/// The largest mass shift (Da) a modification search looks for where none is given.
+pub const DEFAULT_MAX_MODIFICATION_MASS: f64 = 100.0;
+
+/// The largest mass shift a modification search keeps (`fasst::Params::max_delta`,
+/// which also sets FASST's window): the shift of the modification formula or mass
+/// asked for (`modimass`), whatever its size, otherwise the maximum asked for.
+fn largest_shift(max_modification_mass: Option<f64>, modimass: Option<f64>) -> f64 {
+    modimass.map_or(max_modification_mass.unwrap_or(DEFAULT_MAX_MODIFICATION_MASS), f64::abs)
 }
 
 /// FASST's similarity scores and the result column each one fills.
@@ -1335,8 +1503,19 @@ impl RawSearchParams {
         if let Some(f) = &self.modification_formula {
             validate::formula_like(f.trim(), "Modification formula")?;
         }
+        if let Some(m) = self.max_modification_mass {
+            if !(m.is_finite() && m > 0.0) {
+                bail!("Maximum modification mass (Da) must be above 0.");
+            }
+        }
         if self.min_rank < 0 || self.min_rank > 10 {
             bail!("Minimum Annotation Rank must be between 0 and 10.");
+        }
+        if let Some(ppm) = self.prec_ppm {
+            // 1,000 ppm is 1 Da at m/z 1,000: wider than any search needs
+            if !(ppm.is_finite() && ppm > 0.0 && ppm <= 1000.0) {
+                bail!("Precursor Tolerance (ppm) must be above 0 and at most 1,000.");
+            }
         }
         Ok(())
     }
@@ -1398,9 +1577,37 @@ pub struct StoredMatches {
     /// removed there since.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub from_session: Vec<String>,
+    /// The library entries of the molecules searched on the page, by their names
+    /// there (the page's "Available Library Entries"), kept next to the matches
+    /// (`library_path`) so the page reads them without the matches
+    #[serde(skip)]
+    pub library: IndexMap<String, Group>,
 }
 
 const FROM_SESSION: &str = "structuremasst:";
+
+/// Where a matches file keeps its library entries (`matches.library.json` for
+/// `matches.json`).
+fn library_path(path: &Path) -> PathBuf {
+    path.with_extension("library.json")
+}
+
+/// The library entries stored with a page's matches (see StoredMatches::library).
+pub fn read_library(path: &Path) -> IndexMap<String, Group> {
+    crate::store::read_json(&library_path(path)).unwrap_or_default()
+}
+
+/// The library entries of molecules a search just added to a page (`library`, by
+/// their names in that search, `origin`) under the names they have on the page,
+/// as new_matches and add_matches gave them.
+pub fn add_library(m: &mut StoredMatches, library: IndexMap<String, Group>, origin: &str) {
+    for (name, g) in library {
+        let id = format!("{origin}:{name}");
+        if let Some(target) = m.origins.iter().find(|(_, o)| **o == id).map(|(t, _)| t.clone()) {
+            m.library.insert(target, g);
+        }
+    }
+}
 
 impl StoredMatches {
     /// The molecules searched on the page itself, with their matches (the others
@@ -1446,7 +1653,7 @@ impl StoredMatches {
 /// A page's molecules after a run: these replace what it showed.
 pub fn new_matches(query_table: Table, results: IndexMap<String, Table>, origin: &str) -> StoredMatches {
     let origins = results.keys().map(|n| (n.clone(), format!("{origin}:{n}"))).collect();
-    StoredMatches { key: String::new(), query_table, results, origins, from_session: Vec::new() }
+    StoredMatches { key: String::new(), query_table, results, origins, from_session: Vec::new(), library: IndexMap::new() }
 }
 
 /// "Add to existing": the new molecules join the current ones as molecules of their
@@ -1496,14 +1703,17 @@ fn rename_molecule(query_table: &mut Table, matches: &mut Table, from: &str, to:
 /// A search for one structure is called Input_query; named after what was typed
 /// into the name field, when something was, it reads as a molecule on the map and
 /// the tree.
-fn name_typed_search(input: &SearchInput, query_table: &mut Table, results: &mut IndexMap<String, Table>) {
+fn name_typed_search(input: &SearchInput, query_table: &mut Table, results: &mut IndexMap<String, Table>, library: &mut IndexMap<String, Group>) {
     let typed = sanitize_batch_name(input.name_query.trim(), Flavor::Shortcut);
     if typed.is_empty() || results.len() != 1 || !results.contains_key("Input_query") || results.contains_key(&typed) {
         return;
     }
     let mut t = results.shift_remove("Input_query").unwrap_or_default();
     rename_molecule(query_table, &mut t, "Input_query", &typed);
-    results.insert(typed, t);
+    results.insert(typed.clone(), t);
+    if let Some(g) = library.shift_remove("Input_query") {
+        library.insert(typed, g);
+    }
 }
 
 /// The names of a matches file's molecules, kept next to it (`matches.names.json`
@@ -1523,7 +1733,9 @@ pub fn current_molecules(path: &Path) -> Vec<String> {
 /// Stored matches as written: the molecules kept in the session (`from_session`)
 /// have no table yet, see `StoredMatches::with_session_results`.
 pub fn read_matches(path: &Path) -> Option<StoredMatches> {
-    crate::store::read_json(path)
+    let mut m: StoredMatches = crate::store::read_json(path)?;
+    m.library = read_library(path);
+    Some(m)
 }
 
 /// Stored matches with the tables of the molecules the session keeps, taken from
@@ -1571,6 +1783,13 @@ pub fn write_matches(path: &Path, m: &StoredMatches) -> Result<()> {
         })
         .collect();
     crate::store::write_json(path, &OnDisk { key: &m.key, query_table: &m.query_table, results, origins: &m.origins, from_session })?;
+    // only the library entries of molecules the page still has
+    let library: IndexMap<&String, &Group> = m.library.iter().filter(|(n, _)| m.results.contains_key(*n)).collect();
+    if library.is_empty() {
+        crate::store::remove_json(&library_path(path));
+    } else {
+        crate::store::write_json(&library_path(path), &library)?;
+    }
     crate::store::write_plain(&names_path(path), &m.results.keys().collect::<Vec<_>>())
 }
 
@@ -1710,7 +1929,19 @@ fn massql_notes(name: &str, o: &fasst::MassqlOutcome) -> Vec<String> {
     notes
 }
 
+/// Where a page has "Exclude synthesis libraries": under each molecule's spectra
+/// (the StructureMASST page), or under "Advanced search options" (the pages whose
+/// search goes on to the raw data at once).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SynthesisBox {
+    PerMolecule,
+    SearchOption,
+}
+
 /// The raw data search for every query group; returns name → ReDU-annotated matches.
+/// `synthesis_box` says where the page lets a query's synthesis spectra back in,
+/// for the note on the queries skipped.
+#[allow(clippy::too_many_arguments)]
 pub async fn raw_results_for(
     app: &AppState,
     ctx: &JobCtx,
@@ -1719,6 +1950,7 @@ pub async fn raw_results_for(
     p: &RawSearchParams,
     output_folder: &Path,
     samples: Samples,
+    synthesis_box: SynthesisBox,
 ) -> Result<IndexMap<String, Table>> {
     p.check()?;
     if p.mode == "FASSTrecords" && has_direct_spectra(groups, mgf) {
@@ -1726,15 +1958,18 @@ pub async fn raw_results_for(
     }
 
     let mut new_results: IndexMap<String, Table> = IndexMap::new();
+    // queries left without library spectra to search: skipped, and named in a note
+    let mut nothing_to_search: Vec<&String> = Vec::new();
     match p.mode.as_str() {
         "FASSTrecords" => {
             ctx.progress("Loading the ReDU metadata…");
             let redu_table = app.redu().await?;
             let library = app.lib_index().await?;
-            let thresholds = records::Thresholds { min_cosine: p.min_cosine, min_peaks: p.min_peaks, min_rank: p.min_rank };
+            let thresholds =
+                records::Thresholds { min_cosine: p.min_cosine, min_peaks: p.min_peaks, min_rank: p.min_rank, max_ppm: p.prec_ppm };
             for (i, (name, group)) in groups.iter().enumerate() {
                 let Some(df_for_name) = frames_for_query(group) else {
-                    ctx.warn(format!("No entries left for **{name}**, skipping."));
+                    nothing_to_search.push(name);
                     continue;
                 };
                 if let Some(note) = not_searched_note(name, group, &library) {
@@ -1798,14 +2033,17 @@ pub async fn raw_results_for(
                 }
             }
             let condition = if p.modification_search { p.modification_condition.clone() } else { None };
+            let max_delta = largest_shift(p.max_modification_mass, modimass);
             let fasst_params = fasst::Params {
                 database: "metabolomicspanrepo_index".into(),
                 analog: p.modification_search,
                 precursor_mz_tol: prec_tol,
                 fragment_mz_tol: frag_tol,
+                precursor_ppm: p.prec_ppm,
                 min_score: p.min_cosine,
                 matching_peaks: p.min_peaks,
                 modimass,
+                max_delta,
                 elimination: p.modification_search && p.elimination,
                 addition: p.modification_search && p.addition,
                 modification_condition: condition.clone(),
@@ -1818,7 +2056,7 @@ pub async fn raw_results_for(
             let mut fasst2_said: HashSet<String> = HashSet::new();
             for (i, (name, group)) in groups.iter().enumerate() {
                 let Some(df_for_name) = frames_for_query(group) else {
-                    ctx.warn(format!("No entries left for **{name}**, skipping."));
+                    nothing_to_search.push(name);
                     continue;
                 };
                 let ids: Vec<String> = df_for_name.column_values("query_spectrum_id").iter().map(value_to_string).collect();
@@ -1920,7 +2158,38 @@ pub async fn raw_results_for(
         }
         other => bail!("unknown mode {other}"),
     }
+    for note in nothing_to_search_notes(&nothing_to_search, groups, synthesis_box) {
+        ctx.warn(note);
+    }
     Ok(new_results)
+}
+
+/// The notes on the queries the raw data search skipped, having no library spectra
+/// left to search: one for those whose spectra are all in synthesis libraries,
+/// saying where to untick "Exclude synthesis libraries" to search them, and one for
+/// the rest (their spectra removed). Each names a single query and counts several,
+/// as a split search can skip hundreds.
+fn nothing_to_search_notes(names: &[&String], groups: &IndexMap<String, Group>, place: SynthesisBox) -> Vec<String> {
+    let (synthesis, other): (Vec<&String>, Vec<&String>) =
+        names.iter().copied().partition(|n| groups.get(*n).is_some_and(|g| g.synthesis.values().any(|t| !t.is_empty())));
+    let who = |names: &[&String]| if names.len() == 1 { format!("**{}**", names[0]) } else { format!("{} molecules", names.len()) };
+    let mut notes = Vec::new();
+    if !synthesis.is_empty() {
+        let one = synthesis.len() == 1;
+        let (has, was, them) = if one { ("has", "was", "it") } else { ("have", "were", "them") };
+        let place = match place {
+            SynthesisBox::PerMolecule => format!("under {} spectra (Molecules by InChIKey)", if one { "its" } else { "their" }),
+            SynthesisBox::SearchOption => "under \"Advanced search options\"".to_string(),
+        };
+        notes.push(format!(
+            "{} {has} library spectra only in synthesis libraries and {was} skipped: untick \"Exclude synthesis libraries\" {place} to search {them}.",
+            who(&synthesis)
+        ));
+    }
+    if !other.is_empty() {
+        notes.push(format!("No library spectra left to search for {}, skipping.", who(&other)));
+    }
+    notes
 }
 
 pub async fn raw_search(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: RawSearchParams) -> Result<Value> {
@@ -1931,7 +2200,7 @@ pub async fn raw_search(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p:
     if groups.is_empty() {
         bail!("Run 'Get Available Spectra' first.");
     }
-    let results = raw_results_for(&app, &ctx, &groups, &mgf, &p, &dir, Samples::All).await?;
+    let results = raw_results_for(&app, &ctx, &groups, &mgf, &p, &dir, Samples::All, SynthesisBox::PerMolecule).await?;
     let mut s = session.lock().await;
     *s.data.raw_results_mut() = Some(results);
     s.data.raw_mode = Some(p.mode.clone());
@@ -1939,9 +2208,34 @@ pub async fn raw_search(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p:
     Ok(json!({"ok": true}))
 }
 
-/// Library + raw data search from the shared controls on the LifeMASST/GeoMASST
-/// pages (run_structuremasst_search), keeping the matched samples the page uses
-/// (`samples`). Does not touch the StructureMASST results.
+/// The library entries a search from the DomainMASST, LifeMASST and GeoMASST pages
+/// finds, the queries split into one per molecule when asked (`input.split`), and
+/// the query table and spectra to search them by.
+async fn shortcut_library(
+    app: &AppState,
+    ctx: &JobCtx,
+    input: &SearchInput,
+    upload: Option<Upload>,
+) -> Result<(Table, IndexMap<String, Group>, IndexMap<String, MgfSpectrum>)> {
+    ctx.progress("Preparing structures…");
+    let tanimoto = Some(tanimoto_threshold(&input)?);
+    let (mut query_table, mgf) = build_query_table(app, input, upload, Flavor::Shortcut).await?;
+    let mut groups = library_groups(app, ctx, &query_table, tanimoto, &mgf, input.exclude_synthesis).await?;
+    // a query whose spectra are all set aside has nothing to search
+    groups.retain(|_, g| g.spectra.values().any(|t| !t.is_empty()));
+    if groups.is_empty() {
+        bail!("No spectra available for this input.");
+    }
+    if input.split {
+        groups = split_queries(groups, &mut query_table);
+    }
+    Ok((query_table, groups, mgf))
+}
+
+/// Library + raw data search from the shared controls on the DomainMASST,
+/// LifeMASST and GeoMASST pages, keeping the matched samples the page uses
+/// (`samples`): the query table, the library entries and the matches of each
+/// query. Does not touch the StructureMASST results.
 pub async fn shortcut_search(
     app: &AppState,
     ctx: &JobCtx,
@@ -1950,18 +2244,20 @@ pub async fn shortcut_search(
     p: &RawSearchParams,
     output_folder: &Path,
     samples: Samples,
-) -> Result<(Table, IndexMap<String, Table>)> {
-    ctx.progress("Preparing structures…");
-    let tanimoto = Some(tanimoto_threshold(&input)?);
-    let (query_table, mgf) = build_query_table(app, input, upload, Flavor::Shortcut).await?;
-    let mut groups = library_groups(app, ctx, &query_table, tanimoto, &mgf, input.exclude_synthesis).await?;
-    // a query whose spectra are all set aside has nothing to search
-    groups.retain(|_, g| g.spectra.values().any(|t| !t.is_empty()));
-    if groups.is_empty() {
-        bail!("No spectra available for this input.");
-    }
-    let results = raw_results_for(app, ctx, &groups, &mgf, p, output_folder, samples).await?;
-    Ok((query_table, results))
+) -> Result<(Table, IndexMap<String, Group>, IndexMap<String, Table>)> {
+    let (query_table, groups, mgf) = shortcut_library(app, ctx, input, upload).await?;
+    let results = raw_results_for(app, ctx, &groups, &mgf, p, output_folder, samples, SynthesisBox::SearchOption).await?;
+    Ok((query_table, groups, results))
+}
+
+/// What a search from a page found and where it came from: the query table, the
+/// matches and the library entries of each query, and the search's key (the
+/// origin of its molecules on the page).
+pub struct PageSearch {
+    pub query_table: Table,
+    pub results: IndexMap<String, Table>,
+    pub library: IndexMap<String, Group>,
+    pub key: String,
 }
 
 /// shortcut_search, unless the matches stored at `store` came from the same search
@@ -1975,7 +2271,7 @@ pub async fn stored_shortcut_search(
     output_folder: &Path,
     store: &Path,
     samples: Samples,
-) -> Result<(Table, IndexMap<String, Table>, String)> {
+) -> Result<PageSearch> {
     let key = search_key(input, p, upload.as_ref());
     if let Some(mut m) = read_matches(store).filter(|m| m.key == key) {
         // stored with samples the page does not keep (before it kept only the
@@ -1984,15 +2280,33 @@ pub async fn stored_shortcut_search(
         for t in m.results.values_mut() {
             *t = keep_samples(std::mem::take(t), samples);
         }
-        if m.results.values().map(Table::len).sum::<usize>() < stored {
+        let mut changed = m.results.values().map(Table::len).sum::<usize>() < stored;
+        // stored before searches kept their library entries: those found again,
+        // without searching raw data again (one query has the name its matches got)
+        if m.library.is_empty() {
+            match shortcut_library(app, ctx, input, upload).await {
+                Ok((_, mut library, _)) => {
+                    if let (1, Some(name)) = (library.len(), m.results.keys().next().filter(|_| m.results.len() == 1)) {
+                        let (_, g) = library.pop().unwrap_or_default();
+                        library.insert(name.clone(), g);
+                    }
+                    library.retain(|n, _| m.results.contains_key(n));
+                    m.library = library;
+                    changed = true;
+                }
+                Err(e) => ctx.log(format!("The library entries of this search could not be found again: {e:#}")),
+            }
+        }
+        if changed {
             write_matches(store, &m)?;
         }
-        return Ok((m.query_table, m.results, key));
+        return Ok(PageSearch { query_table: m.query_table, results: m.results, library: m.library, key });
     }
-    let (mut query_table, mut results) = shortcut_search(app, ctx, input, upload, p, output_folder, samples).await?;
-    name_typed_search(input, &mut query_table, &mut results);
-    write_matches(store, &StoredMatches { key: key.clone(), query_table: query_table.clone(), results: results.clone(), ..Default::default() })?;
-    Ok((query_table, results, key))
+    let (mut query_table, mut library, mut results) = shortcut_search(app, ctx, input, upload, p, output_folder, samples).await?;
+    name_typed_search(input, &mut query_table, &mut results, &mut library);
+    let m = StoredMatches { key: key.clone(), query_table, results, library, ..Default::default() };
+    write_matches(store, &m)?;
+    Ok(PageSearch { query_table: m.query_table, results: m.results, library: m.library, key })
 }
 
 // ---------------------------------------------------------------------------
@@ -2080,6 +2394,18 @@ async fn run_topic_massts(app: &AppState, input_tsv: &Path, out_dir: &Path, quer
     Ok(())
 }
 
+/// microbe_masst's trees of one molecule's (or query's) matches, in `dir`.
+async fn draw_topic_massts(app: &AppState, table: &Table, name: &str, dir: &Path) -> Result<()> {
+    let input = topic_masst_input(table);
+    if input.columns.len() == 1 {
+        bail!("Required columns not present in results (need at least USI).");
+    }
+    let input_path = dir.join(format!("topicMasst_input_{}.tsv", safe_name(name)));
+    write_tsv(&input_path, &input)?;
+    // masst_client puts the name into output file names, so pass a file-safe one
+    run_topic_massts(app, &input_path, dir, &safe_name(name), holds_massql(table)).await
+}
+
 pub async fn domainmasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, name: String) -> Result<Value> {
     let (table, dir) = {
         let s = session.lock().await;
@@ -2089,18 +2415,99 @@ pub async fn domainmasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, n
     if table.is_empty() {
         bail!("No results for {name}");
     }
-    let input = topic_masst_input(&table);
-    if input.columns.len() == 1 {
-        bail!("Required columns not present in results (need at least USI).");
-    }
-    let input_path = dir.join(format!("topicMasst_input_{}.tsv", safe_name(&name)));
-    write_tsv(&input_path, &input)?;
     ctx.progress("Running DomainMASSTs…");
-    // masst_client puts the name into output file names, so pass a file-safe one
-    run_topic_massts(&app, &input_path, &dir, &safe_name(&name), holds_massql(&table)).await?;
+    draw_topic_massts(&app, &table, &name, &dir).await?;
     let root = app.cfg.root.clone();
     tokio::task::spawn_blocking(move || add_tree_exports(&root, &dir)).await?;
     Ok(json!({"message": format!("DomainMASSTs for **{name}** completed.")}))
+}
+
+/// The trees of molecules searched on the DomainMASST page, in the session folder:
+/// apart from those of the session's StructureMASST results (in the folder itself),
+/// whose molecules may have the same names.
+pub const DOMAIN_DIR: &str = "domainmasst";
+/// The library entries of the molecules a page searched (DomainMASST: in DOMAIN_DIR).
+pub const LIBRARY: &str = "library.json";
+
+/// The library entries of the molecules searched on a page that it shows
+/// ("Available Library Entries"): "domainmasst", "lifemasst" or "geomasst".
+pub fn page_library(session_dir: &Path, page: &str) -> IndexMap<String, Group> {
+    match page {
+        "domainmasst" => crate::store::read_json(&session_dir.join(DOMAIN_DIR).join(LIBRARY)).unwrap_or_default(),
+        "lifemasst" => read_library(&session_dir.join("lifemasst").join(MATCHES)),
+        "geomasst" => read_library(&session_dir.join(GEO_MATCHES)),
+        _ => IndexMap::new(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DomainRunParams {
+    pub search: ShortcutSearch,
+}
+
+/// "Run DomainMASST" with a search from the DomainMASST page: the search (stored in
+/// DOMAIN_DIR and reused while input, settings and file stay the same), then
+/// microbe_masst's trees of each of its molecules. A molecule searched again gets
+/// new trees; the others' stay.
+pub async fn domainmasst_search(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: DomainRunParams, upload: Option<Upload>) -> Result<Value> {
+    let session_dir = session.lock().await.dir.clone();
+    let dir = session_dir.join(DOMAIN_DIR);
+    std::fs::create_dir_all(&dir)?;
+    let search = stored_shortcut_search(&app, &ctx, &p.search.input, upload, &p.search.raw, &session_dir, &dir.join(SEARCH), Samples::All).await?;
+    let found: Vec<(&String, &Table)> = search.results.iter().filter(|(_, t)| !t.is_empty()).collect();
+    if found.is_empty() {
+        bail!("That search found no matches in public data.");
+    }
+    // the page's library entries: of every molecule searched there, the latest search's for a name
+    let library_file = dir.join(LIBRARY);
+    let mut library: IndexMap<String, Group> = crate::store::read_json(&library_file).unwrap_or_default();
+    for (name, _) in &found {
+        if let Some(g) = search.library.get(*name) {
+            library.insert((*name).clone(), g.clone());
+        }
+    }
+    crate::store::write_json(&library_file, &library)?;
+    for (i, (name, table)) in found.iter().enumerate() {
+        ctx.progress(if found.len() > 1 { format!("Running DomainMASSTs for {name} ({}/{})…", i + 1, found.len()) } else { "Running DomainMASSTs…".into() });
+        draw_topic_massts(&app, table, name, &dir).await?;
+    }
+    let root = app.cfg.root.clone();
+    let trees = dir.clone();
+    tokio::task::spawn_blocking(move || add_tree_exports(&root, &trees)).await?;
+    let names: Vec<&String> = found.iter().map(|(n, _)| *n).collect();
+    let listed = names.iter().map(|n| format!("**{n}**")).collect::<Vec<_>>().join(", ");
+    Ok(json!({"message": format!("DomainMASSTs for {listed} completed."), "names": names}))
+}
+
+/// The DomainMASST trees of a session: those of its StructureMASST results (in its
+/// folder) and those of molecules searched on the DomainMASST page (`domainmasst/…`).
+pub fn domainmasst_files(session_dir: &Path) -> Vec<String> {
+    let trees = |dir: &Path| -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|n| n.ends_with(".html") && n.starts_with("topic_masst_"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    };
+    let mut files = trees(session_dir);
+    files.extend(trees(&session_dir.join(DOMAIN_DIR)).into_iter().map(|n| format!("{DOMAIN_DIR}/{n}")));
+    files
+}
+
+/// The DomainMASST page's start: its trees, and the session's results it can draw
+/// trees of (a query's, or the samples all of them matched: the main page's
+/// "Molecule Co-occurrence", which needs two queries with more than one match each).
+pub fn domainmasst_status(dir: &Path, data: &crate::session::SessionData) -> Value {
+    let results = data.raw_results.as_ref();
+    let names: Vec<&String> = results.map(|r| r.iter().filter(|(_, t)| !t.is_empty()).map(|(k, _)| k).collect()).unwrap_or_default();
+    let cooccurrence = results.is_some_and(|r| r.len() >= 2 && r.values().all(|t| t.len() > 1));
+    json!({"files": domainmasst_files(dir), "results": names, "cooccurrence": cooccurrence})
 }
 
 /// The script that gives DomainMASST's tree pages "Save SVG" and "Save PNG".
@@ -2224,36 +2631,6 @@ async fn setup_lifemasst_files(_app: &AppState, session_dir: &Path, query_table:
     tokio::task::spawn_blocking(move || crate::lifemasst::setup_files(&dir, &q, &t)).await?
 }
 
-/// "Setup LifeMASST" on the results page, for one query (`name`) or all of them.
-pub async fn lifemasst_setup(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, name: Option<String>) -> Result<Value> {
-    let (query_table, results, dir) = {
-        let s = session.lock().await;
-        (s.data.query_table.clone().unwrap_or_default(), s.data.raw_results.clone().unwrap_or_default(), s.dir.clone())
-    };
-    let (input, tables): (Table, IndexMap<String, Table>) = match &name {
-        Some(n) => {
-            let c = query_table.col("name");
-            let idx: Vec<usize> = (0..query_table.len()).filter(|&r| c.map(|c| value_to_string(&query_table.rows[r][c]).trim() == n).unwrap_or(false)).collect();
-            let mut m = IndexMap::new();
-            if let Some(t) = results.get(n) {
-                m.insert(n.clone(), t.clone());
-            }
-            (query_table.take_rows(&idx), m)
-        }
-        None => (query_table, results),
-    };
-    ctx.progress("Setting up LifeMASSTs…");
-    if !setup_lifemasst_files(&app, &dir, &input, &tables).await? {
-        bail!("No valid tables to process for LifeMASST.");
-    }
-    // the matches themselves, so a LifeMASST run can apply stricter thresholds
-    write_matches(&dir.join("lifemasst").join(MATCHES), &new_matches(input, tables, "structuremasst"))?;
-    let mut s = session.lock().await;
-    s.data.lifemasst_prepared_source = Some("structuremasst".into());
-    s.save()?;
-    Ok(json!({"message": "LifeMASST setup completed."}))
-}
-
 /// Built-in trees and how their tips are matched.
 pub struct TreeInfo {
     pub key: &'static str,
@@ -2271,8 +2648,18 @@ pub const TREES: &[TreeInfo] = &[
     TreeInfo { key: "trees/mammalian_prepared/Foley2022_Concatenation_HRA_neutral_241_10miss_rooted", match_id: "Native_tree_label", id_prefix: "", name: "Mammal_Tree_molecular" },
     TreeInfo { key: "trees/fish_prepared/fish_raxml_12k", match_id: "Native_tree_label", id_prefix: "", name: "Fish_Tree_molecular" },
     TreeInfo { key: "trees/fish_prepared/fish_treepl_12k", match_id: "Native_tree_label", id_prefix: "", name: "Fish_Tree_time" },
-    TreeInfo { key: "trees/plants_prepared/1kp_astral_alltaxa_FAA", match_id: "Native_tree_label", id_prefix: "", name: "Plant_Tree_molecular" },
+    TreeInfo { key: "trees/plants_prepared/1kp_concatenation_alltaxa_FAA", match_id: "Native_tree_label", id_prefix: "", name: "Plant_Tree_molecular" },
 ];
+
+/// Earlier keys of renamed trees, so that a page loaded before the rename still runs.
+const TREE_RENAMED: &[(&str, &str)] = &[
+    ("trees/plants_prepared/1kp_astral_alltaxa_FAA", "trees/plants_prepared/1kp_concatenation_alltaxa_FAA"),
+];
+
+fn find_tree(key: &str) -> Option<&'static TreeInfo> {
+    let key = TREE_RENAMED.iter().find(|(old, _)| *old == key).map_or(key, |(_, new)| *new);
+    TREES.iter().find(|t| t.key == key)
+}
 
 const MIN_SPECIFICITY: &[&str] = &["", "species", "genus", "family", "order", "class", "phylum"];
 
@@ -2349,7 +2736,13 @@ pub struct LifeRunParams {
     pub tree: String,
     #[serde(default)]
     pub min_specificity: String,
-    /// search from the LifeMASST page (instead of the prepared StructureMASST input)
+    /// "results": this session's StructureMASST results (`name`, or all of them);
+    /// "search": `search`, from the LifeMASST page. Without either (an API client
+    /// running another tree), the molecules LifeMASST has now.
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub search: Option<ShortcutSearch>,
     /// stricter thresholds than the search's, set with the sliders
@@ -2369,7 +2762,7 @@ pub const MATCHES: &str = "matches.json";
 const SEARCH: &str = "search.json";
 
 pub async fn lifemasst_run(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: LifeRunParams, upload: Option<Upload>) -> Result<Value> {
-    let tree = TREES.iter().find(|t| t.key == p.tree).ok_or_else(|| anyhow!("Unknown tree {}", p.tree))?;
+    let tree = find_tree(&p.tree).ok_or_else(|| anyhow!("Unknown tree {}", p.tree))?;
     if !MIN_SPECIFICITY.contains(&p.min_specificity.as_str()) {
         bail!("Unknown minimum specificity {}", p.min_specificity);
     }
@@ -2381,20 +2774,22 @@ pub async fn lifemasst_run(app: Arc<AppState>, session: SessionRef, ctx: JobCtx,
     let (in_path, out_path) = (dir.join("structuremasst_input.tsv"), dir.join("lifemasst_input_summary.tsv"));
 
     let store = dir.join(MATCHES);
-    if let Some(search) = &p.search {
-        let (query_table, results, key) = stored_shortcut_search(&app, &ctx, &search.input, upload, &search.raw, &session_dir, &dir.join(SEARCH), Samples::All).await?;
-        let current = match read_matches(&store) {
-            Some(cur) if p.append => add_matches(cur, &query_table, &results, &key),
-            _ => new_matches(query_table, results, &key),
+    // the molecules to place on the tree: this session's results, or a search from this page
+    let added = match (p.source.as_deref(), &p.search) {
+        (Some("results"), _) => Some(session_results_for(&session, p.name.as_deref()).await?),
+        (_, Some(search)) => Some(stored_shortcut_search(&app, &ctx, &search.input, upload, &search.raw, &session_dir, &dir.join(SEARCH), Samples::All).await?),
+        (Some("search"), None) => bail!("Enter a name, SMILES/SMARTS, class, USI, spectrum or MassQL query to search for."),
+        _ => None,
+    };
+    if let Some(added) = added {
+        let mut current = match read_matches(&store) {
+            Some(cur) if p.append => add_matches(cur, &added.query_table, &added.results, &added.key),
+            _ => new_matches(added.query_table, added.results, &added.key),
         };
+        add_library(&mut current, added.library, &added.key);
         write_matches(&store, &current)?;
-        if !p.append {
-            let mut s = session.lock().await;
-            s.data.lifemasst_prepared_source = Some("lifemasst_shortcut".into());
-            s.save()?;
-        }
     } else if !store.exists() && (!in_path.exists() || !out_path.exists()) {
-        bail!("No search input was provided, and no prepared StructureMASST LifeMASST input files were found. Either enter input above or run StructureMASST first.");
+        bail!("Nothing to place on the tree yet: choose this session's StructureMASST results or search above.");
     }
     // the input files from the matches, at the thresholds chosen (input prepared
     // before matches were stored is used as it is)
@@ -2495,8 +2890,8 @@ async fn plant_maps(ctx: &JobCtx, data_dir: &Path, cwd: &Path) {
 
 #[derive(Serialize)]
 pub struct LifeStatus {
-    pub has_results: bool,
-    pub prepared_from_structuremasst: bool,
+    /// this session's StructureMASST results, to place on the tree
+    pub results: Vec<String>,
     pub tree_heatmap: bool,
     /// rows of merged_metadata.tsv (the table itself comes with `lifemasst_metadata`)
     pub metadata_rows: Option<usize>,
@@ -2566,6 +2961,28 @@ pub struct GeoParams {
 /// What GeoMASST maps now (StoredMatches), in the session folder.
 pub const GEO_MATCHES: &str = "geomasst_matches.json";
 
+/// This session's StructureMASST results as a page adds them (GeoMASST, LifeMASST):
+/// one query's (`name`) or all of them (ALL_MOLECULES), with their rows of the
+/// query table, kept in the session rather than copied (origin "structuremasst").
+/// Their library entries are the StructureMASST page's, not the page's.
+async fn session_results_for(session: &SessionRef, name: Option<&str>) -> Result<PageSearch> {
+    let s = session.lock().await;
+    let all = s.data.raw_results.clone().unwrap_or_default();
+    if all.is_empty() {
+        bail!("This session has no StructureMASST results yet: run a raw data search on the StructureMASST page, or search here.");
+    }
+    let qt = s.data.query_table.clone().unwrap_or_default();
+    let key = "structuremasst".to_string();
+    let name = name.unwrap_or(ALL_MOLECULES);
+    if name == ALL_MOLECULES {
+        return Ok(PageSearch { query_table: qt, results: all, library: IndexMap::new(), key });
+    }
+    let t = all.get(name).cloned().ok_or_else(|| anyhow!("No results for {name}"))?;
+    let c = qt.col("name");
+    let idx: Vec<usize> = (0..qt.len()).filter(|&r| c.map(|c| value_to_string(&qt.rows[r][c]).trim() == name).unwrap_or(false)).collect();
+    Ok(PageSearch { query_table: qt.take_rows(&idx), results: IndexMap::from([(name.to_string(), t)]), library: IndexMap::new(), key })
+}
+
 fn concat_results(results: &IndexMap<String, Table>) -> (Table, usize) {
     let mut frames = Vec::new();
     for (name, t) in results {
@@ -2634,34 +3051,24 @@ pub async fn geomasst(app: Arc<AppState>, session: SessionRef, ctx: JobCtx, p: G
     ensure_ready(&app, &ctx, "geomasst", false).await?;
     let session_dir = session.lock().await.dir.clone();
     // the molecules to add: a search from this page, or this session's results
-    let (query_table, results, origin) = if p.source == "search" {
+    let added = if p.source == "search" {
         let search = p.search.as_ref().ok_or_else(|| anyhow!("Enter a name, SMILES/SMARTS, class, USI, spectrum or MassQL query to search for."))?;
         let store = session_dir.join(format!("geomasst_{SEARCH}"));
-        let (query_table, results, key) = stored_shortcut_search(&app, &ctx, &search.input, upload, &search.raw, &session_dir, &store, Samples::Mappable).await?;
-        if concat_results(&results).0.is_empty() {
+        let found = stored_shortcut_search(&app, &ctx, &search.input, upload, &search.raw, &session_dir, &store, Samples::Mappable).await?;
+        if concat_results(&found.results).0.is_empty() {
             bail!("That search found no samples to map: the map shows the samples with coordinates and an environment material in ReDU.");
         }
-        (query_table, results, key)
+        found
     } else {
-        let s = session.lock().await;
-        let all = s.data.raw_results.clone().unwrap_or_default();
-        let qt = s.data.query_table.clone().unwrap_or_default();
-        let name = p.name.clone().unwrap_or_else(|| ALL_MOLECULES.into());
-        if name == ALL_MOLECULES {
-            (qt, all, "structuremasst".to_string())
-        } else {
-            let t = all.get(&name).cloned().ok_or_else(|| anyhow!("No results for {name}"))?;
-            let c = qt.col("name");
-            let idx: Vec<usize> = (0..qt.len()).filter(|&r| c.map(|c| value_to_string(&qt.rows[r][c]).trim() == name).unwrap_or(false)).collect();
-            (qt.take_rows(&idx), IndexMap::from([(name.clone(), t)]), "structuremasst".to_string())
-        }
+        session_results_for(&session, p.name.as_deref()).await?
     };
     // with "Add to existing", what was mapped before as well
     let store = session_dir.join(GEO_MATCHES);
     let mut current = match read_matches(&store) {
-        Some(cur) if p.append => add_matches(resolve_matches(&session, cur).await, &query_table, &results, &origin),
-        _ => new_matches(query_table, results, &origin),
+        Some(cur) if p.append => add_matches(resolve_matches(&session, cur).await, &added.query_table, &added.results, &added.key),
+        _ => new_matches(added.query_table, added.results, &added.key),
     };
+    add_library(&mut current, added.library, &added.key);
     // the samples the map can draw: of the session's results too, and of what
     // was mapped before the page kept only these
     for t in current.results.values_mut() {
@@ -2746,6 +3153,23 @@ pub fn geomasst_status(dir: &Path, data: &crate::session::SessionData) -> Value 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renamed_tree_keys_find_their_tree() {
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("external/LifeMASST/data");
+        for t in TREES {
+            assert_eq!(find_tree(t.key).map(|f| f.key), Some(t.key));
+        }
+        for (old, new) in TREE_RENAMED {
+            assert_eq!(find_tree(old).map(|f| f.key), Some(*new));
+            if data.is_dir() {
+                for ext in ["nwk", "tsv"] {
+                    assert!(data.join(format!("{new}.{ext}")).is_file(), "{new}.{ext} is missing");
+                }
+            }
+        }
+        assert!(find_tree("trees/none").is_none());
+    }
 
     /// The input of a session's last GeoMASST map, for comparing with the Python
     /// package's map (GEO_SESSION=<session folder> GEO_DB=<database> GEO_CACHE=<cache
@@ -2998,8 +3422,10 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
         let input: SearchInput = serde_json::from_value(json!({"smiles": "C", "name_query": " theo bromine! "})).unwrap();
         let mut qt = t(&["name", "query"], vec![vec![json!("Input_query"), json!("C")]]);
         let mut res = IndexMap::from([("Input_query".to_string(), t(&["USI", "query_name"], vec![vec![json!("u"), json!("Input_query")]]))]);
-        name_typed_search(&input, &mut qt, &mut res);
+        let mut lib = IndexMap::from([("Input_query".to_string(), query_of_two())]);
+        name_typed_search(&input, &mut qt, &mut res, &mut lib);
         assert_eq!(res.keys().collect::<Vec<_>>(), ["theo_bromine"]);
+        assert_eq!(lib.keys().collect::<Vec<_>>(), ["theo_bromine"], "its library entries too");
         assert_eq!(qt.column_values("name"), [json!("theo_bromine")]);
         assert_eq!(res["theo_bromine"].column_values("query_name"), [json!("theo_bromine")]);
     }
@@ -3247,6 +3673,25 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
     }
 
     #[test]
+    fn the_largest_mass_shift_is_checked_and_only_keyed_when_given() {
+        let stored = serde_json::to_string(&raw_params(json!({}))).unwrap();
+        assert!(!stored.contains("max_modification_mass"), "a search without one keeps its key: {stored}");
+        let input: SearchInput = serde_json::from_value(json!({"smiles": "CCO"})).unwrap();
+        let with = |m: f64| raw_params(json!({"modification_search": true, "max_modification_mass": m}));
+        assert_ne!(search_key(&input, &with(100.0), None), search_key(&input, &with(150.0), None));
+        assert!(with(100.0).check().is_ok() && with(0.5).check().is_ok());
+        assert!(with(0.0).check().is_err() && with(-5.0).check().is_err());
+    }
+
+    #[test]
+    fn a_shift_asked_for_takes_the_place_of_the_maximum() {
+        assert_eq!(largest_shift(None, None), DEFAULT_MAX_MODIFICATION_MASS);
+        assert_eq!(largest_shift(Some(42.0), None), 42.0);
+        assert_eq!(largest_shift(Some(100.0), Some(162.0528)), 162.0528, "a hexose above the maximum is searched");
+        assert_eq!(largest_shift(Some(100.0), Some(-15.9949)), 15.9949, "an O narrows FASST's window to it");
+    }
+
+    #[test]
     fn scores_are_checked() {
         let p = raw_params(json!({}));
         assert_eq!((p.score(), p.reverse()), ("cosine", "index"));
@@ -3259,6 +3704,16 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
         let err = raw_params(json!({"mode": "FASSTrecords", "score": "entropy"})).check().unwrap_err().to_string();
         assert!(err.contains("Use FASST"), "{err}");
         assert!(raw_params(json!({"mode": "FASSTrecords", "score": "cosine"})).check().is_ok());
+        // a precursor tolerance in ppm, in either mode: above 0, at most 1,000
+        assert!(raw_params(json!({"mode": "FASSTrecords", "prec_ppm": 5.0})).check().is_ok());
+        assert!(raw_params(json!({"mode": "FASST", "prec_ppm": 5.0})).check().is_ok());
+        assert!(raw_params(json!({"mode": "FASSTrecords", "prec_ppm": null})).check().is_ok());
+        assert!(raw_params(json!({"mode": "FASSTrecords", "prec_ppm": 0.0})).check().is_err());
+        assert!(raw_params(json!({"mode": "FASSTrecords", "prec_ppm": 1000.0})).check().is_ok());
+        assert!(raw_params(json!({"mode": "FASST", "prec_ppm": 1001.0})).check().is_err());
+        // a search without one keeps the key it had
+        let key = serde_json::to_string(&raw_params(json!({"mode": "FASSTrecords"}))).unwrap();
+        assert!(!key.contains("prec_ppm"), "{key}");
         let err = raw_params(json!({"score": "entropy", "min_cosine": 0.1})).check().unwrap_err().to_string();
         assert!(err.starts_with("Minimum Entropy must be between"), "{err}");
     }
@@ -3464,6 +3919,90 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
         assert_eq!(synthesis_state(&groups["q"], "A"), None, "no box without synthesis spectra");
     }
 
+    /// Library spectra of molecule `ik`, each with an ion mode, an adduct and a
+    /// library (the library Sankey's other columns alike).
+    fn spectra_of(ik: &str, rows: &[(&str, &str, &str, &str)]) -> Table {
+        t(&["query_spectrum_id", "inchikey_first_block", "GNPS_library_membership", "msMassAnalyzer", "Ion_Mode", "Adduct", "collision_energy"],
+            rows.iter().map(|(id, mode, adduct, lib)| vec![json!(id), json!(ik), json!(lib), json!("orbitrap"), json!(mode), json!(adduct), json!(30)]).collect())
+    }
+
+    fn box_filter(column: &str, value: &str, exclude: bool) -> crate::paging::RowFilter {
+        crate::paging::RowFilter { column: column.into(), values: vec![value.into()], exclude }
+    }
+
+    /// A query of molecules A (positive and negative spectra) and B (negative).
+    fn query_of_two() -> Group {
+        let mut g = Group { overview: t(&["Compound_Name", "inchikey_first_block"], vec![vec![json!("mol A"), json!("A")], vec![json!("mol B"), json!("B")]]), ..Default::default() };
+        add_spectra(&mut g, "A", spectra_of("A", &[("a1", "Positive", "[M+H]+", "GNPS-LIBRARY"), ("a2", "negative", "[M-H]-", "GNPS-LIBRARY"), ("a3", "positive", "[M+Na]+", "GNPS-LIBRARY")]), Table::default());
+        add_spectra(&mut g, "B", spectra_of("B", &[("b1", "negative", "[M-H]-", "GNPS-LIBRARY")]), Table::default());
+        g
+    }
+
+    #[test]
+    fn library_sankey_filters_set_spectra_aside_and_back() {
+        let mut groups = IndexMap::from([("q".to_string(), query_of_two())]);
+        // positive only: "Positive" and "positive" are one box
+        library_filters(&mut groups, "q", vec![box_filter("Ion Mode", "positive", false)]).unwrap();
+        let g = &groups["q"];
+        assert_eq!(ids(&g.spectra["A"]), ["a1", "a3"]);
+        assert_eq!(ids(&g.filtered["A"].spectra), ["a2"]);
+        assert!(g.spectra["B"].is_empty() && g.spectra["B"].has("query_spectrum_id"), "a molecule left without spectra keeps its table");
+        assert_eq!(ids(&g.filtered["B"].spectra), ["b1"]);
+        assert_eq!(frames_for_query(g).map(|t| ids(&t)), Some(vec!["a1".to_string(), "a3".to_string()]), "the search takes the spectra kept");
+        // and not [M+Na]+: the filters together
+        library_filters(&mut groups, "q", vec![box_filter("Ion Mode", "positive", false), box_filter("Adduct", "[M+Na]+", true)]).unwrap();
+        assert_eq!(ids(&groups["q"].spectra["A"]), ["a1"]);
+        // a later search's spectra are sorted by them too, without doubles of those set aside
+        add_spectra(groups.get_mut("q").unwrap(), "A", spectra_of("A", &[("a2", "negative", "[M-H]-", "GNPS-LIBRARY"), ("a4", "positive", "[M+H]+", "GNPS-LIBRARY")]), Table::default());
+        assert_eq!(ids(&groups["q"].spectra["A"]), ["a1", "a4"]);
+        assert_eq!(ids(&groups["q"].filtered["A"].spectra), ["a2", "a3"]);
+        // without filters every spectrum is back, in its place
+        library_filters(&mut groups, "q", vec![]).unwrap();
+        let g = &groups["q"];
+        assert!(g.filtered.is_empty());
+        assert_eq!(ids(&g.spectra["A"]), ["a1", "a2", "a3", "a4"]);
+        assert_eq!(ids(&g.spectra["B"]), ["b1"]);
+        // only the diagram's columns, of a query there is
+        assert!(library_filters(&mut groups, "q", vec![box_filter("Ion_Mode", "positive", false)]).is_err());
+        assert!(library_filters(&mut groups, "nope", vec![]).is_err());
+    }
+
+    #[test]
+    fn library_sankey_filters_and_the_other_spectra_actions() {
+        // a synthesis spectrum listed (its box unticked) and filtered out keeps its box;
+        // ticked, it goes with the synthesis spectra; unticked, the filters sort it again
+        let mut g = Group { overview: t(&["Compound_Name", "inchikey_first_block"], vec![vec![json!("mol A"), json!("A")]]), ..Default::default() };
+        add_spectra(&mut g, "A", spectra_of("A", &[("a1", "positive", "[M+H]+", "GNPS-LIBRARY"), ("a2", "negative", "[M-H]-", SYNTHESIS)]), Table::default());
+        let mut groups = IndexMap::from([("q".to_string(), g)]);
+        library_filters(&mut groups, "q", vec![box_filter("Ion Mode", "positive", false)]).unwrap();
+        assert_eq!(synthesis_state(&groups["q"], "A"), Some((false, 1)));
+        synthesis_action(&mut groups, "q", "A", true).unwrap();
+        assert_eq!(ids(&groups["q"].synthesis["A"]), ["a2"]);
+        assert!(!groups["q"].filtered.contains_key("A"));
+        synthesis_action(&mut groups, "q", "A", false).unwrap();
+        assert_eq!(ids(&groups["q"].spectra["A"]), ["a1"]);
+        assert_eq!(ids(&groups["q"].filtered["A"].spectra), ["a2"]);
+        // "Keep only selected spectra" leaves none aside
+        spectra_action(&mut groups, "q", "A", RowAction::Keep, &[0]).unwrap();
+        assert!(!groups["q"].filtered.contains_key("A"));
+
+        // split molecules keep the filters and take their spectra set aside along;
+        // a molecule removed takes its own
+        let mut d = session_with(vec![], vec![]);
+        d.groups.insert("q".into(), query_of_two());
+        d.query_by_name.insert("q".into(), "q_q".into());
+        d.raw_results = None;
+        library_filters(&mut d.groups, "q", vec![box_filter("Ion Mode", "positive", false)]).unwrap();
+        let mut kept = d.clone();
+        molecule_action(&mut d, "q", RowAction::Split, &[]).unwrap();
+        assert_eq!(d.groups.keys().collect::<Vec<_>>(), ["mol A_1", "mol B_2"]);
+        assert_eq!(d.groups["mol B_2"].filters, [box_filter("Ion Mode", "positive", false)]);
+        assert_eq!(ids(&d.groups["mol A_1"].filtered["A"].spectra), ["a2"]);
+        assert_eq!(ids(&d.groups["mol B_2"].filtered["B"].spectra), ["b1"]);
+        molecule_action(&mut kept, "q", RowAction::Remove, &[1]).unwrap();
+        assert_eq!(kept.groups["q"].filtered.keys().collect::<Vec<_>>(), ["A"]);
+    }
+
     #[test]
     fn molecules_take_their_set_aside_spectra_along() {
         let mut d = session_with(vec![], vec![]);
@@ -3506,6 +4045,145 @@ BEGIN IONS\nPEPMASS=100\nEND IONS\nbegin ions\nPEPMASS=x\n1 2\nend ions\nBEGIN I
         assert!(done.find("<script data-sm-export>").unwrap() > done.find("<script>tree()").unwrap(), "after the tree's own script");
         assert!(done.contains("Save PNG") && done.ends_with("</script>\n</body>\n</html>"));
         assert_eq!(std::fs::read_to_string(dir.join("geomasst.html")).unwrap(), page, "only DomainMASST's pages");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_queries_skipped_for_want_of_spectra_make_one_note_each_kind() {
+        let with = |spectra: bool, synthesis: bool| {
+            let mut g = Group::default();
+            let t = t(&["spectrum_id_int"], vec![vec![json!(1)]]);
+            if spectra {
+                g.spectra.insert("IK".into(), t.clone());
+            }
+            if synthesis {
+                g.synthesis.insert("IK".into(), t);
+            }
+            g
+        };
+        let groups: IndexMap<String, Group> = [("a_1", with(false, true)), ("b_2", with(false, true)), ("c_3", with(false, false)), ("d_4", with(true, false))]
+            .into_iter()
+            .map(|(n, g)| (n.to_string(), g))
+            .collect();
+        let n: Vec<String> = groups.keys().cloned().collect();
+        let notes = |names: &[&String], place| nothing_to_search_notes(names, &groups, place);
+        assert!(notes(&[], SynthesisBox::SearchOption).is_empty());
+        assert_eq!(
+            notes(&[&n[0]], SynthesisBox::SearchOption),
+            ["**a_1** has library spectra only in synthesis libraries and was skipped: untick \"Exclude synthesis libraries\" under \"Advanced search options\" to search it."]
+        );
+        assert_eq!(
+            notes(&[&n[0], &n[1]], SynthesisBox::PerMolecule),
+            ["2 molecules have library spectra only in synthesis libraries and were skipped: untick \"Exclude synthesis libraries\" under their spectra (Molecules by InChIKey) to search them."]
+        );
+        // spectra removed: a line of its own
+        assert_eq!(
+            notes(&[&n[0], &n[1], &n[2]], SynthesisBox::SearchOption),
+            [
+                "2 molecules have library spectra only in synthesis libraries and were skipped: untick \"Exclude synthesis libraries\" under \"Advanced search options\" to search them.",
+                "No library spectra left to search for **c_3**, skipping."
+            ]
+        );
+    }
+
+    #[test]
+    fn a_structure_search_lists_its_molecules_in_one_order() {
+        let row = |ik: &str, id: i64| vec![json!(ik), json!(id)];
+        let shuffled = t(&["inchikey_first_block", "spectrum_id_int"], vec![row("B", 9), row("A", 5), row("C", 2), row("B", 3), row("C", 1), row("A", 4)]);
+        let again = t(&["inchikey_first_block", "spectrum_id_int"], vec![row("C", 1), row("A", 4), row("B", 3), row("C", 2), row("A", 5), row("B", 9)]);
+        let (one, two) = (in_stable_order(shuffled), in_stable_order(again));
+        assert_eq!(one.rows, two.rows);
+        let order: Vec<String> = one.unique("inchikey_first_block").iter().map(value_to_string).collect();
+        assert_eq!(order, ["A", "B", "C"], "as many spectra each: by InChIKey");
+        let more = in_stable_order(t(&["inchikey_first_block", "spectrum_id_int"], vec![row("A", 1), row("C", 7), row("C", 2)]));
+        assert_eq!(more.rows, vec![row("C", 2), row("C", 7), row("A", 1)], "most spectra first, each molecule's by id");
+    }
+
+    #[test]
+    fn a_split_search_gives_each_molecule_a_query_of_its_own_in_its_place() {
+        // a query of two molecules, then one of one whose name the split would give
+        let mut single = query_of_two();
+        single.overview = single.overview.take_rows(&[0]);
+        single.spectra.shift_remove("B");
+        let groups = IndexMap::from([("q".to_string(), query_of_two()), ("mol A_1".to_string(), single)]);
+        let cols: Vec<&str> = QCOLS.to_vec();
+        let mut qt = t(&cols, vec![qrow("CC*", "q", "smarts", "substructure", "any", "any", ""), qrow("C", "mol A_1", "smiles", "exact", "any", "any", "C")]);
+        let split = split_queries(groups, &mut qt);
+        assert_eq!(split.keys().collect::<Vec<_>>(), ["mol A_1_2", "mol B_2", "mol A_1"]);
+        assert_eq!(split["mol A_1_2"].spectra.keys().collect::<Vec<_>>(), ["A"]);
+        assert_eq!(split["mol B_2"].spectra.keys().collect::<Vec<_>>(), ["B"]);
+        let names: Vec<String> = qt.column_values("name").iter().map(value_to_string).collect();
+        assert_eq!(names, ["mol A_1", "mol A_1_2", "mol B_2"], "the split query's row gives way to its molecules'");
+        assert_eq!(value_to_string(&qt.rows[1][2]), "smiles");
+
+        // the StructureMASST page's split never takes a name a query has
+        let mut d = session_with(vec![], vec![]);
+        d.raw_results = None;
+        d.groups.insert("mol A_1".into(), split["mol A_1"].clone());
+        d.groups.insert("q".into(), query_of_two());
+        molecule_action(&mut d, "q", RowAction::Split, &[]).unwrap();
+        assert_eq!(d.groups.keys().collect::<Vec<_>>(), ["mol A_1", "mol A_1_2", "mol B_2"]);
+        assert_eq!(d.groups["mol A_1"].spectra.keys().collect::<Vec<_>>(), ["A"], "the query of that name is left as it was");
+    }
+
+    #[test]
+    fn a_page_keeps_the_library_entries_of_the_molecules_it_shows() {
+        let dir = std::env::temp_dir().join(format!("sm_page_library_{}", crate::session::new_sid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join(MATCHES);
+        let rows = |v: &str| t(&["USI"], vec![vec![json!(v)]]);
+        let qt = |n: &str| t(&["name", "query"], vec![vec![json!(n), json!("C")]]);
+        let entry = |ik: &str| {
+            let mut g = query_of_two();
+            g.overview = g.overview.take_rows(&[if ik == "A" { 0 } else { 1 }]);
+            g.spectra.retain(|k, _| k == ik);
+            g
+        };
+        // a search: its molecule and its library entry
+        let mut m = new_matches(qt("Input_query"), IndexMap::from([("Input_query".to_string(), rows("a"))]), "s1");
+        add_library(&mut m, IndexMap::from([("Input_query".to_string(), entry("A"))]), "s1");
+        write_matches(&store, &m).unwrap();
+        assert_eq!(read_library(&store).keys().collect::<Vec<_>>(), ["Input_query"]);
+        // another search of that name added: its entry under the name the molecule got
+        let cur = read_matches(&store).unwrap();
+        assert_eq!(cur.library.keys().collect::<Vec<_>>(), ["Input_query"], "read with the matches");
+        let mut both = add_matches(cur, &qt("Input_query"), &IndexMap::from([("Input_query".to_string(), rows("b"))]), "s2");
+        add_library(&mut both, IndexMap::from([("Input_query".to_string(), entry("B"))]), "s2");
+        write_matches(&store, &both).unwrap();
+        let lib = read_library(&store);
+        assert_eq!(lib.keys().collect::<Vec<_>>(), ["Input_query", "Input_query_2"]);
+        assert_eq!(lib["Input_query_2"].spectra.keys().collect::<Vec<_>>(), ["B"]);
+        assert_eq!(page_library(&dir, "nothing").len(), 0);
+        // the session's results instead: nothing of the page's own, and no file left
+        let results = new_matches(qt("caffeine"), IndexMap::from([("caffeine".to_string(), rows("c"))]), "structuremasst");
+        write_matches(&store, &results).unwrap();
+        assert!(read_library(&store).is_empty());
+        assert!(!crate::store::zst_path(&library_path(&store)).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_domainmasst_page_lists_the_trees_of_results_and_of_its_own_searches() {
+        let dir = std::env::temp_dir().join(format!("sm_domain_files_{}", crate::session::new_sid()));
+        std::fs::create_dir_all(dir.join(DOMAIN_DIR)).unwrap();
+        for f in ["topic_masst__caffeine_food.html", "topic_masst__caffeine_food.json", "topicMasst_input_caffeine.tsv", "geomasst.html",
+                  "domainmasst/topic_masst__aspirin_microbe.html", "domainmasst/topic_masst__aspirin_analog_microbe.html", "domainmasst/topicMasst_input_aspirin.tsv"] {
+            std::fs::write(dir.join(f), "<html></html>").unwrap();
+        }
+        assert_eq!(
+            domainmasst_files(&dir),
+            ["topic_masst__caffeine_food.html", "domainmasst/topic_masst__aspirin_analog_microbe.html", "domainmasst/topic_masst__aspirin_microbe.html"]
+        );
+        let rows = |n: usize| Table { columns: vec!["USI".into()], rows: (0..n).map(|i| vec![json!(format!("mzspec:{i}"))]).collect() };
+        let mut data = crate::session::SessionData {
+            raw_results: Some(IndexMap::from([("caffeine".to_string(), rows(3)), ("water".to_string(), Table::default())])),
+            ..Default::default()
+        };
+        let st = domainmasst_status(&dir, &data);
+        assert_eq!(st["results"], json!(["caffeine"]), "queries with matches only");
+        assert_eq!(st["cooccurrence"], json!(false), "co-occurrence needs two queries with more than one match each");
+        data.raw_results = Some(IndexMap::from([("caffeine".to_string(), rows(3)), ("aspirin".to_string(), rows(2))]));
+        assert_eq!(domainmasst_status(&dir, &data)["cooccurrence"], json!(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
